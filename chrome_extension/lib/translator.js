@@ -131,7 +131,9 @@ BẮT BUỘC:
 2. PHÁT HIỆN HẾT mọi bong bóng thoại, suy nghĩ, tên chiêu thức, khung thuyết minh, VÀ chữ dẫn truyện viết trên nền tranh/nền tối không viền.
 3. BỎ QUA âm thanh SFX (clank, keng, clang, boom, bang, crack, swoosh, slash, thud, whoosh, tep, fidg, climb, mmngh, ドン, んっ, よじ, そわ, とっ, 두근, 콰앙, 철컹, 챙, 탁...), watermark/logo, trang credit/donate (Ko-fi, Patreon, Discord, Master/Servant, cảm ơn ủng hộ -> trả về "bubbles":[]).
 
-Tọa độ box_2d = [ymin,xmin,ymax,xmax] thang 0..1000: BẮT BUỘC ôm trọn TOÀN BỘ khối chữ từ ký tự ngoài cùng bên trái đến ngoài cùng bên phải, trên cùng đến dưới cùng bên trong bong bóng.
+Tọa độ box_2d = [ymin,xmin,ymax,xmax] thang 0..1000:
+- CHỈ ôm sát khối chữ bên trong (từ ký tự ngoài cùng trái đến phải, trên đến dưới). TUYỆT ĐỐI KHÔNG bao trùm ra đường viền đen của bong bóng.
+- Nếu 2 khối chữ nằm cạnh nhau trong khung nối/chữ L hoặc chia 2 cột riêng, BẮT BUỘC tách thành 2 phần tử bubbles riêng biệt (mỗi phần tử đúng 1 ô chữ).
 style: "dialogue" | "action" | "skill" | "narration".
 bg_type: "solid_bubble" | "action_overlay" | "narration_box".
 

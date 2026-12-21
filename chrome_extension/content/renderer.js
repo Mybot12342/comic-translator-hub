@@ -179,15 +179,15 @@
   }
 
   function drawCleanSolidBubble(ctx, x, y, w, h, r, g, b, luma) {
-    // Keep white manga bubbles crisp white instead of tinted gray from anti-aliased lines
-    const fr = luma >= 210 ? 255 : r;
-    const fg = luma >= 210 ? 255 : g;
-    const fb = luma >= 210 ? 255 : b;
+    // Keep white manga bubbles crisp white without bleeding over black bubble outlines
+    const fr = luma >= 205 ? 255 : r;
+    const fg = luma >= 205 ? 255 : g;
+    const fb = luma >= 205 ? 255 : b;
     ctx.save();
-    drawRoundedRect(ctx, x, y, w, h, Math.min(w, h) * 0.24);
+    // Tight inset rounded fill strictly within the text box (never destroys outer bubble border)
+    const rx = Math.min(w, h) * 0.22;
+    drawRoundedRect(ctx, x, y, w, h, rx);
     ctx.fillStyle = `rgb(${fr},${fg},${fb})`;
-    ctx.shadowColor = `rgba(${fr},${fg},${fb},0.9)`;
-    ctx.shadowBlur = 2;
     ctx.fill();
     ctx.restore();
   }
@@ -303,24 +303,41 @@
     return lines.length ? lines : [text];
   }
 
+  function wrapLinesBalanced(ctx, text, maxWidth) {
+    const rawLines = wrapLines(ctx, text, maxWidth);
+    if (rawLines.length <= 1) return rawLines;
+    // If last line is a tiny orphan word (e.g. "EM...") while earlier lines are wide, re-wrap tighter
+    const widths = rawLines.map((ln) => ctx.measureText(ln).width);
+    const maxW = Math.max(...widths);
+    const lastW = widths[widths.length - 1];
+    if (lastW < maxW * 0.42 && rawLines.length >= 2) {
+      const targetW = Math.max(maxW * 0.72, maxWidth * 0.68);
+      const balanced = wrapLines(ctx, text, targetW);
+      if (balanced.length <= rawLines.length + 1) {
+        return balanced;
+      }
+    }
+    return rawLines;
+  }
+
   function fitTextToBox(ctx, text, spec, maxW, maxH, globalScale = 1.0, bubbleScale = 1.0, imgW = 900, isEmphasis = false) {
-    // Allow larger crisp lettering for skill/action titles (like Images 2 & 3), compact for normal bubbles
+    // Allow larger crisp lettering for skill/action titles, compact for normal bubbles
     const capRatio = isEmphasis ? 0.044 : 0.03;
     const capMax = isEmphasis ? 44 : 34;
     const pageCap = Math.max(16, Math.min(capMax, Math.round(imgW * capRatio)));
-    const areaFactor = isEmphasis ? 0.96 : 0.78;
+    const areaFactor = isEmphasis ? 0.96 : 0.84;
     const areaEstimate = Math.round(Math.sqrt((maxW * maxH) / Math.max(8, text.length * 0.88)) * areaFactor);
     const startSize = Math.max(
       11,
       Math.min(pageCap, areaEstimate) * globalScale * bubbleScale
     );
     const roundedStart = Math.max(11, Math.round(startSize));
-    const minSize = isEmphasis ? 12 : 9;
+    const minSize = isEmphasis ? 11 : 8;
 
     let best = { size: minSize, lines: [text], lineH: Math.round(minSize * spec.lineHeightRatio) };
     for (let size = roundedStart; size >= minSize; size--) {
       ctx.font = makeFontString(spec, size);
-      const lines = wrapLines(ctx, text, maxW);
+      const lines = wrapLinesBalanced(ctx, text, maxW);
       const lineH = size * spec.lineHeightRatio;
       const totalH = lines.length * lineH;
       const widest = lines.reduce((m, ln) => Math.max(m, ctx.measureText(ln).width), 0);
@@ -375,18 +392,15 @@
       const bg = sampleBorderColor(srcCtx, rawX, rawY, rawW, rawH, imgW, imgH);
       const bgType = b.bg_type || "solid_bubble";
 
-      // Expand bounds safely inside bubble outline so no stray edge characters remain
-      const box =
-        bgType === "solid_bubble"
-          ? expandBubbleBounds(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH, bg)
-          : { x: rawX, y: rawY, w: rawW, h: rawH };
+      // Strictly respect AI's tight text box (do NOT bloat over thin oval borders or adjacent L-shaped boxes)
+      const box = { x: rawX, y: rawY, w: rawW, h: rawH };
 
-      // 1. Clean original text
+      // 1. Clean original text strictly inside the text box
       if (bgType === "action_overlay") {
         cleanActionOverlay(ctx, srcCanvas, box.x, box.y, box.w, box.h, bg);
       } else if (bgType === "narration_box") {
         ctx.save();
-        drawRoundedRect(ctx, box.x - 2, box.y - 2, box.w + 4, box.h + 4, 4);
+        drawRoundedRect(ctx, box.x, box.y, box.w, box.h, 3);
         ctx.fillStyle = `rgb(${bg.r},${bg.g},${bg.b})`;
         ctx.fill();
         ctx.restore();
@@ -394,19 +408,24 @@
         drawCleanSolidBubble(ctx, box.x, box.y, box.w, box.h, bg.r, bg.g, bg.b, bg.luma);
       }
 
-      // 2. Render crisp Vietnamese text centered inside the CLEANED bubble box
+      // 2. Render crisp Vietnamese text strictly clipped & centered inside its own box
       const spec = pickFontSpec(b, settings);
       const displayText = spec.uppercase || b.uppercase ? rawText.toLocaleUpperCase("vi-VN") : rawText;
 
       const isEmphasis = b.style === "skill" || b.style === "action" || bgType === "action_overlay";
-      const padX = bgType === "solid_bubble" ? box.w * 0.14 : box.w * 0.03;
-      const padY = bgType === "solid_bubble" ? box.h * 0.14 : box.h * 0.03;
-      const maxW = Math.max(24, box.w - padX * 2);
-      const maxH = Math.max(20, box.h - padY * 2);
+      const padX = bgType === "solid_bubble" ? Math.max(3, box.w * 0.06) : Math.max(2, box.w * 0.03);
+      const padY = bgType === "solid_bubble" ? Math.max(3, box.h * 0.06) : Math.max(2, box.h * 0.03);
+      const maxW = Math.max(18, box.w - padX * 2);
+      const maxH = Math.max(16, box.h - padY * 2);
 
       const fitted = fitTextToBox(ctx, displayText, spec, maxW, maxH, globalScale, Number(b.font_scale || 1.0), imgW, isEmphasis);
 
       ctx.save();
+      // Hard clip so text can NEVER overflow outside its speech/narration box
+      ctx.beginPath();
+      ctx.rect(box.x, box.y, box.w, box.h);
+      ctx.clip();
+
       ctx.font = makeFontString(spec, fitted.size);
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
@@ -427,8 +446,9 @@
           ctx.lineWidth = Math.max(4, fitted.size * 0.24);
           ctx.strokeStyle = strokeColor;
           ctx.strokeText(line, cx, ly);
-        } else if (!isLightBg) {
-          ctx.lineWidth = Math.max(2.5, fitted.size * 0.16);
+        } else {
+          // Subtle crisp halo keeps dialogue legible even over lightly shaded bubbles
+          ctx.lineWidth = Math.max(2, fitted.size * 0.12);
           ctx.strokeStyle = strokeColor;
           ctx.strokeText(line, cx, ly);
         }
