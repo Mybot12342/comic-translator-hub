@@ -9,7 +9,7 @@ from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from core.config import AppConfig
-from core.translator import translate_single_overlay_image
+from core.translator import translate_full_screen_image, translate_single_overlay_image
 
 
 def _pixmap_to_pil(pixmap) -> Image.Image:
@@ -218,3 +218,171 @@ class ScreenOverlaySelector(QWidget):
         if event.key() == Qt.Key.Key_Escape:
             self.hide()
             event.accept()
+
+
+class _FullScreenWorker(QThread):
+    finishedOk = Signal(list, int, str)
+    failed = Signal(str)
+
+    def __init__(self, cfg: AppConfig, pil_img: Image.Image) -> None:
+        super().__init__()
+        self._cfg = cfg
+        self._pil_img = pil_img
+
+    def run(self) -> None:
+        try:
+            bubbles, tokens, model = translate_full_screen_image(self._cfg, self._pil_img)
+            self.finishedOk.emit(bubbles, tokens, model)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class FloatingDesktopBar(QWidget):
+    """Extension-style always-on-top draggable toolbar for translating web/screen comics on Windows."""
+
+    def __init__(
+        self,
+        selector: ScreenOverlaySelector,
+        cfg_getter: Callable[[], AppConfig],
+        on_open_hub: Callable[[], None],
+        on_tokens_used: Callable[[int, str], None] | None = None,
+    ) -> None:
+        super().__init__()
+        self._selector = selector
+        self._get_cfg = cfg_getter
+        self._on_open_hub = on_open_hub
+        self._on_tokens_used = on_tokens_used
+        self._drag_offset: QPoint | None = None
+        self._bubbles_visible = True
+        self._workers: list[_FullScreenWorker] = []
+
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setStyleSheet(
+            """
+            FloatingDesktopBar {
+                background-color: #0F172A;
+                border: 1px solid #334155;
+                border-radius: 14px;
+            }
+            QPushButton {
+                background-color: #1E293B;
+                color: #F8FAFC;
+                border: none;
+                border-radius: 8px;
+                padding: 6px 11px;
+                font-weight: bold;
+                font-size: 12px;
+            }
+            QPushButton:hover { background-color: #334155; }
+            """
+        )
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 7, 10, 7)
+        lay.setSpacing(6)
+
+        self.full_btn = QPushButton("⚡ Dịch màn hình")
+        self.full_btn.setStyleSheet("background-color: #2563EB; color: white;")
+        self.full_btn.clicked.connect(self._translate_full_screen)
+        lay.addWidget(self.full_btn)
+
+        self.region_btn = QPushButton("⌖ Từng khung")
+        self.region_btn.clicked.connect(self._open_region_selector)
+        lay.addWidget(self.region_btn)
+
+        self.toggle_btn = QPushButton("Dịch")
+        self.toggle_btn.setStyleSheet("background-color: #16A34A; color: white;")
+        self.toggle_btn.clicked.connect(self._toggle_bubbles)
+        lay.addWidget(self.toggle_btn)
+
+        clear_btn = QPushButton("Xóa khung")
+        clear_btn.clicked.connect(self._selector.clear_all_bubbles)
+        lay.addWidget(clear_btn)
+
+        hub_btn = QPushButton("Hub")
+        hub_btn.clicked.connect(self._on_open_hub)
+        lay.addWidget(hub_btn)
+
+        close_btn = QPushButton("✕")
+        close_btn.setFixedWidth(28)
+        close_btn.setStyleSheet("background-color: #1E293B; color: #FCA5A5;")
+        close_btn.clicked.connect(self.hide)
+        lay.addWidget(close_btn)
+
+        self.adjustSize()
+        screen = QGuiApplication.primaryScreen()
+        if screen:
+            geo = screen.availableGeometry()
+            self.move(geo.right() - self.width() - 24, geo.bottom() - self.height() - 24)
+
+    def _open_region_selector(self) -> None:
+        self._selector.showFullScreen()
+        self._selector.raise_()
+        self._selector.activateWindow()
+
+    def _toggle_bubbles(self) -> None:
+        self._bubbles_visible = not self._bubbles_visible
+        for b in self._selector._bubbles:
+            b.setVisible(self._bubbles_visible)
+        self.toggle_btn.setText("Dịch" if self._bubbles_visible else "Gốc")
+        self.toggle_btn.setStyleSheet(
+            "background-color: #16A34A; color: white;" if self._bubbles_visible else "background-color: #334155; color: #E2E8F0;"
+        )
+
+    def _translate_full_screen(self) -> None:
+        screen = QGuiApplication.primaryScreen()
+        if not screen:
+            return
+        self._selector.clear_all_bubbles()
+        self.hide()
+        QGuiApplication.processEvents()
+        geo = screen.geometry()
+        grabbed = screen.grabWindow(0, geo.x(), geo.y(), geo.width(), geo.height())
+        pil_img = _pixmap_to_pil(grabbed)
+        self.show()
+
+        self.full_btn.setEnabled(False)
+        self.full_btn.setText("Đang dịch...")
+        worker = _FullScreenWorker(self._get_cfg(), pil_img)
+        worker.finishedOk.connect(self._on_full_done)
+        worker.failed.connect(self._on_full_err)
+        self._workers.append(worker)
+        worker.start()
+
+    def _on_full_done(self, bubbles: list, tokens: int, model: str) -> None:
+        self.full_btn.setEnabled(True)
+        self.full_btn.setText("⚡ Dịch màn hình")
+        for b in bubbles:
+            rect = QRect(int(b["x"]), int(b["y"]), int(b["w"]), int(b["h"]))
+            ov = FloatingOverlayBubble(rect)
+            ov.set_result(str(b.get("text_vi", "")), tokens, model)
+            ov.show()
+            self._selector._bubbles.append(ov)
+        if self._on_tokens_used:
+            self._on_tokens_used(tokens, model)
+
+    def _on_full_err(self, err: str) -> None:
+        self.full_btn.setEnabled(True)
+        self.full_btn.setText("⚡ Dịch màn hình")
+        rect = QRect(self.x(), max(20, self.y() - 90), 320, 75)
+        ov = FloatingOverlayBubble(rect)
+        ov.set_error(err)
+        ov.show()
+        self._selector._bubbles.append(ov)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_offset is not None:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_offset = None

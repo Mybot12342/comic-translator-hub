@@ -77,11 +77,16 @@ class Database:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     provider TEXT NOT NULL,
                     model TEXT NOT NULL,
+                    tokens INTEGER DEFAULT 0,
                     day TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
                 """
             )
+            # Safe migration for existing databases without tokens column
+            cols = [r["name"] for r in conn.execute("PRAGMA table_info(usage_logs)").fetchall()]
+            if "tokens" not in cols:
+                conn.execute("ALTER TABLE usage_logs ADD COLUMN tokens INTEGER DEFAULT 0")
 
     # --- Series ---
     def create_series(
@@ -274,12 +279,12 @@ class Database:
             return [dict(r) for r in rows]
 
     # --- Usage ---
-    def record_usage(self, provider: str, model: str) -> None:
+    def record_usage(self, provider: str, model: str, tokens: int = 0) -> None:
         now = datetime.now()
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO usage_logs (provider, model, day, created_at) VALUES (?, ?, ?, ?)",
-                (provider, model, now.strftime("%Y-%m-%d"), now.strftime("%Y-%m-%d %H:%M:%S")),
+                "INSERT INTO usage_logs (provider, model, tokens, day, created_at) VALUES (?, ?, ?, ?, ?)",
+                (provider, model, max(0, int(tokens)), now.strftime("%Y-%m-%d"), now.strftime("%Y-%m-%d %H:%M:%S")),
             )
 
     def count_usage_today(self) -> int:
@@ -287,3 +292,12 @@ class Database:
         with self._connect() as conn:
             row = conn.execute("SELECT COUNT(*) AS cnt FROM usage_logs WHERE day = ?", (day,)).fetchone()
             return int(row["cnt"]) if row else 0
+
+    def get_tokens_today_by_model(self) -> dict[str, int]:
+        day = datetime.now().strftime("%Y-%m-%d")
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT model, COALESCE(SUM(tokens), 0) AS total FROM usage_logs WHERE day = ? GROUP BY model",
+                (day,),
+            ).fetchall()
+            return {str(r["model"]): int(r["total"]) for r in rows}

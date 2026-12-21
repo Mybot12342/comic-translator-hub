@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -31,7 +32,7 @@ from core.updater import APP_VERSION, check_for_update
 from core.usage_tracker import UsageTracker
 from ui.editor_view import EditorView
 from ui.hub_view import HubView
-from ui.overlay_window import ScreenOverlaySelector
+from ui.overlay_window import FloatingDesktopBar, ScreenOverlaySelector
 
 
 class MainWindow(QMainWindow):
@@ -44,6 +45,12 @@ class MainWindow(QMainWindow):
         self.db = Database()
         self.tracker = UsageTracker(self.db)
         self.overlay = ScreenOverlaySelector(lambda: self.cfg, self._on_overlay_tokens)
+        self.floating_bar = FloatingDesktopBar(
+            self.overlay,
+            lambda: self.cfg,
+            self._bring_hub_to_front,
+            self._on_overlay_tokens,
+        )
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -63,7 +70,7 @@ class MainWindow(QMainWindow):
         tb_lay.addWidget(brand)
         tb_lay.addStretch()
 
-        self.overlay_btn = QPushButton("⌖ Bật Overlay dịch màn hình")
+        self.overlay_btn = QPushButton("⌖ Thanh dịch nổi (Web/Màn hình)")
         self.overlay_btn.setStyleSheet(
             "background-color: #2563EB; color: white; font-weight: bold; padding: 6px 14px; border-radius: 8px;"
         )
@@ -144,7 +151,11 @@ class MainWindow(QMainWindow):
         scan_btn.clicked.connect(self._discover_models)
         top.addWidget(scan_btn)
 
-        studio_btn = QPushButton("🔗 Xem quota thật AI Studio")
+        enable_all_btn = QPushButton("✓ Bật tất cả model")
+        enable_all_btn.clicked.connect(self._enable_all_models)
+        top.addWidget(enable_all_btn)
+
+        studio_btn = QPushButton("🔗 Xem token & quota thật trên AI Studio")
         studio_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl("https://aistudio.google.com/rate-limit")))
         top.addWidget(studio_btn)
         lay.addLayout(top)
@@ -187,26 +198,81 @@ class MainWindow(QMainWindow):
                 seen.add(mid)
                 models.append((mid, d.get("label") or mid))
 
+        rpm_badges = {
+            "gemini-3.5-flash-lite": "15 RPM • Nhanh nhất",
+            "gemini-helium": "5 RPM • Dịch mượt",
+            "gemini-4-hydrogen": "5 RPM • Ngữ cảnh tốt",
+            "gemini-3.1-flash-lite": "Dự phòng",
+        }
+        tokens_by_model = self.db.get_tokens_today_by_model()
         enabled = set(self.cfg.enabled_models or FREE_GEMINI_MODELS[:3])
-        for mid, label in models:
-            card = QFrame()
-            card.setStyleSheet("background: #1E293B; border: 1px solid #334155; border-radius: 10px; padding: 8px;")
-            row = QHBoxLayout(card)
-            cb = QCheckBox(f"{label}  ({mid})")
-            cb.setChecked(mid in enabled)
-            cb.setStyleSheet("font-weight: bold; color: #F8FAFC; border: none;")
-            row.addWidget(cb, 1)
 
-            row.addWidget(QLabel("Hạn mức token/ngày:"))
+        for mid, label in models:
+            used = int(tokens_by_model.get(mid, 0))
+            limit = max(1000, int((self.cfg.model_token_limits or {}).get(mid, 250000)))
+            pct = min(100, int(round((used / limit) * 100)))
+            is_reached = used >= limit
+            is_warn = (not is_reached) and pct >= int(self.cfg.warn_threshold_percent or 80)
+
+            card = QFrame()
+            card.setStyleSheet("background: #1E293B; border: 1px solid #334155; border-radius: 10px; padding: 10px;")
+            card_lay = QVBoxLayout(card)
+            card_lay.setSpacing(6)
+
+            head = QHBoxLayout()
+            cb = QCheckBox(label)
+            cb.setChecked(mid in enabled)
+            cb.setStyleSheet("font-weight: bold; font-size: 13px; color: #F8FAFC; border: none;")
+            head.addWidget(cb, 1)
+
+            rpm_lbl = QLabel(rpm_badges.get(mid, "AI Studio"))
+            rpm_lbl.setStyleSheet("background: #0F172A; color: #93C5FD; font-size: 11px; padding: 2px 8px; border-radius: 9px; border: none;")
+            head.addWidget(rpm_lbl)
+            card_lay.addLayout(head)
+
+            lim_row = QHBoxLayout()
+            lim_lbl = QLabel("Hạn mức token / ngày:")
+            lim_lbl.setStyleSheet("color: #94A3B8; font-size: 11px; border: none;")
+            lim_row.addWidget(lim_lbl)
             sp = QSpinBox()
             sp.setRange(1000, 50_000_000)
             sp.setSingleStep(50000)
-            sp.setValue(int((self.cfg.model_token_limits or {}).get(mid, 250000)))
-            row.addWidget(sp)
+            sp.setValue(limit)
+            sp.setFixedWidth(130)
+            lim_row.addWidget(sp)
+            lim_row.addStretch()
+            card_lay.addLayout(lim_row)
+
+            status_txt = " ⛔ Đã hết" if is_reached else (" ⚠ Sắp hết" if is_warn else "")
+            meta_row = QHBoxLayout()
+            used_lbl = QLabel(f"Đã dùng: {used:,} / {limit:,}{status_txt}")
+            used_lbl.setStyleSheet("color: #CBD5E1; font-size: 11px; border: none;")
+            pct_lbl = QLabel(f"{pct}%")
+            pct_lbl.setStyleSheet("color: #CBD5E1; font-size: 11px; border: none;")
+            meta_row.addWidget(used_lbl)
+            meta_row.addStretch()
+            meta_row.addWidget(pct_lbl)
+            card_lay.addLayout(meta_row)
+
+            bar = QProgressBar()
+            bar.setRange(0, 100)
+            bar.setValue(pct)
+            bar.setTextVisible(False)
+            bar.setFixedHeight(7)
+            bar_color = "#EF4444" if is_reached else ("#F59E0B" if is_warn else "#3B82F6")
+            bar.setStyleSheet(
+                f"QProgressBar {{ background: #0F172A; border-radius: 3px; border: none; }}"
+                f"QProgressBar::chunk {{ background: {bar_color}; border-radius: 3px; }}"
+            )
+            card_lay.addWidget(bar)
 
             self._ai_checks[mid] = cb
             self._ai_limits[mid] = sp
             self.ai_list_layout.addWidget(card)
+
+    def _enable_all_models(self) -> None:
+        for cb in self._ai_checks.values():
+            cb.setChecked(True)
 
     def _discover_models(self) -> None:
         try:
@@ -299,12 +365,18 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Thiếu API Key", "Hãy vào tab 'Cài đặt & Font' dán Gemini API Key miễn phí trước nhé!")
             self.tabs.setCurrentWidget(self.settings_tab)
             return
-        self.overlay.showFullScreen()
-        self.overlay.raise_()
-        self.overlay.activateWindow()
+        self.floating_bar.show()
+        self.floating_bar.raise_()
+        self.floating_bar.activateWindow()
+
+    def _bring_hub_to_front(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
 
     def _on_overlay_tokens(self, tokens: int, model: str) -> None:
-        self.tracker.record(self.cfg)
+        self.db.record_usage(self.cfg.provider, model or self.cfg.gemini_model, tokens)
+        self._rebuild_ai_rows()
         self._update_quota_badge()
 
     def _quick_upload_comic(self) -> None:

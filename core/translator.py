@@ -240,6 +240,42 @@ def _call_gemini_pool(cfg: AppConfig, prompt: str, mime: str, img_b64: str, sing
     raise last_err or QuotaExceededError("Tất cả model miễn phí đang tạm nghỉ/hết lượt. Hãy thử lại sau 1 phút.")
 
 
+def translate_full_screen_image(cfg: AppConfig, pil_image: Image.Image) -> tuple[list[dict[str, Any]], int, str]:
+    """Auto-detect & translate all comic speech bubbles on a captured Windows screen."""
+    mime, img_b64, orig_w, orig_h = _compress_image_to_base64(pil_image=pil_image, max_width=960, quality=74)
+    order = cfg.default_reading_order or "RTL"
+    type_hint = COMIC_TYPE_HINTS.get(cfg.comic_type, COMIC_TYPE_HINTS["manga"])
+    prompt = (
+        f"Dịch TOÀN BỘ lời thoại truyện tranh trên màn hình sang TIẾNG VIỆT ({type_hint}; thể loại: {cfg.default_genre}; đọc {order}).\n"
+        "Chỉ dịch bong bóng thoại & khung thuyết minh truyện (bỏ qua giao diện trình duyệt, SFX, watermark).\n"
+        "box_2d = [ymin,xmin,ymax,xmax] thang 0..1000 ôm sát khối chữ.\n"
+        'Trả DUY NHẤT JSON: {"bubbles":[{"id":"1","box_2d":[y1,x1,y2,x2],"text_vi":"..."}]}'
+    )
+    raw, tokens, model = _call_gemini_pool(cfg, prompt, mime, img_b64, single_bubble=False)
+    parsed = _extract_json_object(raw)
+    out: list[dict[str, Any]] = []
+    for idx, b in enumerate(parsed.get("bubbles") or [], start=1):
+        box = b.get("box_2d")
+        txt = str(b.get("text_vi") or "").strip()
+        if not txt or not isinstance(box, list) or len(box) != 4:
+            continue
+        ymin, xmin, ymax, xmax = [max(0, min(1000, float(n))) for n in box]
+        if ymax < ymin:
+            ymin, ymax = ymax, ymin
+        if xmax < xmin:
+            xmin, xmax = xmax, xmin
+        out.append(
+            {
+                "x": int(round((xmin / 1000.0) * orig_w)),
+                "y": int(round((ymin / 1000.0) * orig_h)),
+                "w": max(80, int(round(((xmax - xmin) / 1000.0) * orig_w))),
+                "h": max(40, int(round(((ymax - ymin) / 1000.0) * orig_h))),
+                "text_vi": txt,
+            }
+        )
+    return out, tokens, model
+
+
 def translate_single_overlay_image(cfg: AppConfig, pil_image: Image.Image) -> tuple[str, int, str]:
     """Translate a single screen-captured speech bubble image for the Windows Overlay mode."""
     mime, img_b64, _, _ = _compress_image_to_base64(pil_image=pil_image, max_width=384, quality=75)
