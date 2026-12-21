@@ -119,35 +119,27 @@ const COMIC_TYPE_HINTS = {
 };
 
 function buildAutoScanPrompt({ comicType, genre, readingOrder, sourceLang, glossary, prevContext, pageIndex, totalPages }) {
-  // Cap glossary & context tightly to save input tokens
   const glossaryLines = (glossary || [])
     .filter((g) => g.source && g.target)
-    .slice(-15)
-    .map((g) => `${g.source}=>${g.target}`)
-    .join("; ");
+    .slice(-10)
+    .map((g) => `${g.source}=${g.target}`)
+    .join(",");
 
-  const shortCtx = String(prevContext || "").slice(0, 140);
-  const orderLabel = readingOrder === "RTL" ? "Phải→Trái" : "Trái→Phải";
-  const typeHint = COMIC_TYPE_HINTS[comicType] || COMIC_TYPE_HINTS.manga;
+  const shortCtx = String(prevContext || "").slice(0, 90);
+  const orderLabel = readingOrder === "RTL" ? "R→L" : "L→R";
 
-  return `Dịch TOÀN BỘ lời thoại trong trang truyện tranh sang TIẾNG VIỆT (${typeHint}; thể loại: ${genre}; nguồn ${sourceLang}; đọc ${orderLabel}; trang ${pageIndex}/${totalPages}).
-Ngữ cảnh trước: ${shortCtx || "Trang đầu"}.
-Xưng hô/tên: ${glossaryLines || "Tự giữ nhất quán"}.
-
-BẮT BUỘC:
-1. 100% giá trị "text_vi" PHẢI ĐƯỢC DỊCH SANG TIẾNG VIỆT tự nhiên, giàu nghĩa, hợp ngữ cảnh truyện (KHÔNG dịch thô kệch từng chữ; tên chiêu thức dịch hay/gọn kiểu manga/game fantasy). TUYỆT ĐỐI KHÔNG chép lại nguyên văn tiếng nước ngoài vào "text_vi".
-2. PHÁT HIỆN HẾT mọi bong bóng thoại, suy nghĩ, tên chiêu thức, khung thuyết minh, VÀ chữ dẫn truyện viết trên nền tranh/nền tối không viền.
-3. BỎ QUA âm thanh SFX (clank, keng, clang, boom, bang, crack, swoosh, slash, thud, whoosh, tep, fidg, climb, mmngh, ドン, んっ, よじ, そわ, とっ, 두근, 콰앙, 철컹, 챙, 탁...), watermark/logo, trang credit/donate (Ko-fi, Patreon, Discord, Master/Servant, cảm ơn ủng hộ -> trả về "bubbles":[]).
-
-Tọa độ box_2d = [ymin,xmin,ymax,xmax] thang 0..1000:
-- CHỈ ôm sát khối chữ bên trong (từ ký tự ngoài cùng trái đến phải, trên đến dưới). TUYỆT ĐỐI KHÔNG bao trùm ra đường viền đen của bong bóng.
-- Nếu 2 khối chữ nằm cạnh nhau trong khung nối/chữ L hoặc chia 2 cột riêng, BẮT BUỘC tách thành 2 phần tử bubbles riêng biệt (mỗi phần tử đúng 1 ô chữ).
-style: "dialogue" | "action" | "skill" | "narration".
-bg_type: "solid_bubble" | "action_overlay" | "narration_box".
-
-Trả DUY NHẤT JSON (dùng dấu nháy đơn ' bên trong lời thoại thay vì dấu nháy kép "):
-{"bubbles":[{"id":"1","box_2d":[y1,x1,y2,x2],"style":"dialogue","bg_type":"solid_bubble","text_vi":"..."}],"context_summary":"1 câu ngắn","glossary_updates":[]}`;
+  // Ultra-compact prompt + short JSON keys cut prompt & output tokens by ~50%!
+  return `Dịch lời thoại ${comicType || "manga"} (${genre}, ${sourceLang}, đọc ${orderLabel}, p${pageIndex}/${totalPages}) sang TIẾNG VIỆT tự nhiên (không giữ tiếng gốc).
+Ngữ cảnh:${shortCtx || "đầu"}. Tên:${glossaryLines || "nhất quán"}.
+Dịch bong bóng thoại, suy nghĩ, chiêu thức, thuyết minh, chữ dẫn nền tối. Bỏ SFX (clank,keng,boom,climb,ドン,んっ,두근...), watermark, credit/Ko-fi.
+r=[y1,x1,y2,x2] (0..1000) ôm sát chữ trong khung, tách riêng khung nối/chữ L.
+s: d(thoại)|a(hét/hành động)|k(chiêu thức)|n(thuyết minh). g: s(bong bóng)|o(nền tranh/tối)|n(khung vuông).
+JSON duy nhất (dùng ' trong thoại):
+{"b":[{"r":[y1,x1,y2,x2],"s":"d","g":"s","t":"..."}],"c":"tóm tắt ngắn"}`;
 }
+
+const STYLE_SHORT_MAP = { d: "dialogue", a: "action", k: "skill", n: "narration" };
+const BG_SHORT_MAP = { s: "solid_bubble", o: "action_overlay", n: "narration_box" };
 
 function normalizeBubbles(rawBubbles) {
   if (!Array.isArray(rawBubbles)) return [];
@@ -155,28 +147,37 @@ function normalizeBubbles(rawBubbles) {
   const validBg = new Set(["solid_bubble", "action_overlay", "narration_box"]);
 
   return rawBubbles
-    .filter((b) => b && Array.isArray(b.box_2d) && b.box_2d.length === 4 && String(b.text_vi || "").trim())
-    .map((b, idx) => {
-      let [ymin, xmin, ymax, xmax] = b.box_2d.map((n) => Math.max(0, Math.min(1000, Number(n) || 0)));
+    .map((b) => {
+      if (!b) return null;
+      const box = Array.isArray(b.r) ? b.r : Array.isArray(b.box_2d) ? b.box_2d : null;
+      const txt = String(b.t ?? b.text_vi ?? "").trim();
+      if (!box || box.length !== 4 || !txt) return null;
+      const rawStyle = STYLE_SHORT_MAP[b.s] || b.style || "dialogue";
+      const rawBg = BG_SHORT_MAP[b.g] || b.bg_type;
+      return { raw: b, box, txt, rawStyle, rawBg };
+    })
+    .filter(Boolean)
+    .map(({ raw, box, txt, rawStyle, rawBg }, idx) => {
+      let [ymin, xmin, ymax, xmax] = box.map((n) => Math.max(0, Math.min(1000, Number(n) || 0)));
       if (ymax < ymin) [ymin, ymax] = [ymax, ymin];
       if (xmax < xmin) [xmin, xmax] = [xmax, xmin];
-      const style = validStyles.has(b.style) ? b.style : "dialogue";
-      const bgType = validBg.has(b.bg_type)
-        ? b.bg_type
+      const style = validStyles.has(rawStyle) ? rawStyle : "dialogue";
+      const bgType = validBg.has(rawBg)
+        ? rawBg
         : style === "action"
           ? "action_overlay"
           : style === "narration"
             ? "narration_box"
             : "solid_bubble";
       return {
-        id: String(b.id || `b${idx + 1}`),
+        id: String(raw.id || `b${idx + 1}`),
         order: idx + 1,
         box_2d: [ymin, xmin, ymax, xmax],
         style,
         bg_type: bgType,
-        text_orig: String(b.text_orig || "").trim(),
-        text_vi: String(b.text_vi || "").trim(),
-        uppercase: Boolean(b.uppercase || style === "action"),
+        text_orig: "",
+        text_vi: txt,
+        uppercase: Boolean(raw.uppercase || style === "action" || style === "dialogue"),
         font_scale: 1.0
       };
     })
@@ -247,8 +248,8 @@ export async function translateComicImage({
   }
 
   return {
-    bubbles: normalizeBubbles(parsed.bubbles),
-    context_summary: String(parsed.context_summary || prevContext || "").trim(),
+    bubbles: normalizeBubbles(parsed.b || parsed.bubbles),
+    context_summary: String(parsed.c ?? parsed.context_summary ?? prevContext ?? "").trim(),
     glossary_updates: Array.isArray(parsed.glossary_updates) ? parsed.glossary_updates : [],
     tokensUsed: result.tokensUsed || 0,
     usedModel: result.usedModel || ""
@@ -420,17 +421,15 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
   const generationConfig = {
     temperature: 0.2,
     responseMimeType: "application/json",
-    maxOutputTokens: singleBubble ? 256 : 1024
+    maxOutputTokens: singleBubble ? 220 : 850
   };
   if (thinkMode === "level_minimal") {
-    // Gemini 3.x / 4.x uses thinkingLevel: "minimal" to stop burning 500-1000 hidden thought tokens!
     generationConfig.thinkingConfig = { thinkingLevel: "minimal" };
   } else if (thinkMode === "budget_zero") {
-    // Gemini 2.5 uses thinkingBudget: 0
     generationConfig.thinkingConfig = { thinkingBudget: 0 };
   }
-  if (useLowMedia) {
-    generationConfig.mediaResolution = "MEDIA_RESOLUTION_LOW";
+  if (!_noMediaResModels.has(model)) {
+    generationConfig.mediaResolution = singleBubble ? "MEDIA_RESOLUTION_LOW" : "MEDIA_RESOLUTION_MEDIUM";
   }
 
   const res = await fetch(url, {

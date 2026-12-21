@@ -153,18 +153,24 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
     raise TranslationError(f"Không đọc được kết quả JSON từ AI:\n{raw_text[:300]}")
 
 
+_NO_MEDIA_RES_MODELS: set[str] = set()
+
+
 def _call_gemini_single(api_key: str, model: str, prompt: str, mime: str, img_b64: str, single_bubble: bool = False) -> tuple[str, int]:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     think_mode = _MODEL_THINKING_MODE.get(model, "level_minimal")
+    use_media_res = model not in _NO_MEDIA_RES_MODELS
     gen_cfg: dict[str, Any] = {
         "temperature": 0.2,
         "responseMimeType": "application/json",
-        "maxOutputTokens": 256 if single_bubble else 1024,
+        "maxOutputTokens": 220 if single_bubble else 850,
     }
     if think_mode == "level_minimal":
         gen_cfg["thinkingConfig"] = {"thinkingLevel": "minimal"}
     elif think_mode == "budget_zero":
         gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+    if use_media_res:
+        gen_cfg["mediaResolution"] = "MEDIA_RESOLUTION_LOW" if single_bubble else "MEDIA_RESOLUTION_MEDIUM"
 
     payload = {
         "contents": [
@@ -183,11 +189,17 @@ def _call_gemini_single(api_key: str, model: str, prompt: str, mime: str, img_b6
         raise TranslationError(f"Lỗi kết nối Gemini API: {exc}") from exc
 
     if resp.status_code == 400:
+        if use_media_res and "mediaResolution" in resp.text:
+            _NO_MEDIA_RES_MODELS.add(model)
+            return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble)
         if think_mode == "level_minimal":
             _MODEL_THINKING_MODE[model] = "budget_zero"
             return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble)
         if think_mode == "budget_zero":
             _MODEL_THINKING_MODE[model] = "none"
+            return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble)
+        if use_media_res:
+            _NO_MEDIA_RES_MODELS.add(model)
             return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble)
 
     if resp.status_code == 429 or "RESOURCE_EXHAUSTED" in resp.text:
@@ -296,25 +308,25 @@ def auto_detect_and_translate_page(
     reading_order: str = "",
     prev_context: str = "",
 ) -> tuple[list[dict[str, Any]], str, int, str]:
-    """Auto-detect all speech bubbles + translate into Vietnamese (exact parity with Chrome Extension)."""
-    mime, img_b64, orig_w, orig_h = _compress_image_to_base64(image_path=image_path, max_width=768, quality=72)
+    """Auto-detect all speech bubbles + translate into Vietnamese (compact JSON for ~50% fewer tokens)."""
+    mime, img_b64, orig_w, orig_h = _compress_image_to_base64(image_path=image_path, max_width=640, quality=66)
     order = reading_order or cfg.default_reading_order or "RTL"
-    type_hint = COMIC_TYPE_HINTS.get(cfg.comic_type, COMIC_TYPE_HINTS["manga"])
-    order_label = "Phải→Trái" if order.upper() == "RTL" else "Trái→Phải"
+    order_label = "R→L" if order.upper() == "RTL" else "L→R"
     prompt = (
-        f"Dịch TOÀN BỘ lời thoại trang truyện tranh sang TIẾNG VIỆT ({type_hint}; thể loại: {genre or cfg.default_genre}; đọc {order_label}).\n"
-        f"Ngữ cảnh trước: {prev_context[:140] or 'Trang đầu'}.\n"
-        "100% text_vi PHẢI LÀ TIẾNG VIỆT tự nhiên, bỏ qua SFX (clank, keng, boom...), watermark và trang credit.\n"
-        "box_2d = [ymin,xmin,ymax,xmax] thang 0..1000 ôm sát khối chữ bên trong bong bóng.\n"
-        'Trả DUY NHẤT JSON: {"bubbles":[{"id":"1","box_2d":[y1,x1,y2,x2],"style":"dialogue","bg_type":"solid_bubble","text_vi":"..."}],"context_summary":"1 câu ngắn"}'
+        f"Dịch lời thoại {cfg.comic_type} ({genre or cfg.default_genre}, đọc {order_label}) sang TIẾNG VIỆT tự nhiên (không giữ tiếng gốc).\n"
+        f"Ngữ cảnh:{prev_context[:90] or 'đầu'}.\n"
+        "Bỏ SFX (clank,keng,boom,climb,ドン,んっ,두근...), watermark, credit/Ko-fi.\n"
+        "r=[y1,x1,y2,x2] (0..1000) ôm sát chữ trong bong bóng.\n"
+        'JSON duy nhất: {"b":[{"r":[y1,x1,y2,x2],"g":"s","t":"..."}],"c":"tóm tắt ngắn"}'
     )
     raw, tokens, model = _call_gemini_pool(cfg, prompt, mime, img_b64, single_bubble=False)
     parsed = _extract_json_object(raw)
 
     bubbles: list[dict[str, Any]] = []
-    for idx, b in enumerate(parsed.get("bubbles") or [], start=1):
-        box = b.get("box_2d")
-        text_vi = str(b.get("text_vi") or "").strip()
+    raw_items = parsed.get("b") or parsed.get("bubbles") or []
+    for idx, b in enumerate(raw_items, start=1):
+        box = b.get("r") or b.get("box_2d")
+        text_vi = str(b.get("t") or b.get("text_vi") or "").strip()
         if not text_vi or not isinstance(box, list) or len(box) != 4:
             continue
         ymin, xmin, ymax, xmax = [max(0, min(1000, float(n))) for n in box]
@@ -326,6 +338,7 @@ def auto_detect_and_translate_page(
         y = int(round((ymin / 1000.0) * orig_h))
         w = max(24, int(round(((xmax - xmin) / 1000.0) * orig_w)))
         h = max(20, int(round(((ymax - ymin) / 1000.0) * orig_h)))
+        bg_code = b.get("g") or b.get("bg_type")
         bubbles.append(
             {
                 "id": str(b.get("id") or f"b{idx}"),
@@ -336,13 +349,13 @@ def auto_detect_and_translate_page(
                 "h": h,
                 "text_orig": "",
                 "text_vi": text_vi,
-                "bg_mode": "white" if b.get("bg_type") == "solid_bubble" else "auto",
+                "bg_mode": "white" if bg_code in ("s", "solid_bubble") else "auto",
                 "font_size": cfg.default_font_size,
                 "color": "#0A0A0A",
             }
         )
 
-    summary = str(parsed.get("context_summary") or prev_context).strip()
+    summary = str(parsed.get("c") or parsed.get("context_summary") or prev_context).strip()
     return bubbles, summary, tokens, model
 
 

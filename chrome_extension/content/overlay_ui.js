@@ -377,10 +377,10 @@
   }
 
   /**
-   * Compress & resize image sent to AI (maxWidth 768px, JPEG 0.70) to drastically cut Vision tokens
-   * while keeping the FULL-RESOLUTION image for on-screen display & crisp text overlay.
+   * Compress & resize image sent to AI (maxWidth 640px, JPEG 0.66) to cut Vision tokens & upload time
+   * while keeping FULL-RESOLUTION display & crisp HiDPI text rendering.
    */
-  function compressForAI(im, maxWidth = 768, quality = 0.7) {
+  function compressForAI(im, maxWidth = 640, quality = 0.66) {
     const srcW = im.naturalWidth || im.width;
     const srcH = im.naturalHeight || im.height;
     const scale = srcW > maxWidth ? maxWidth / srcW : 1;
@@ -432,8 +432,8 @@
       };
     }
 
-    if (h <= 3000 || h / Math.max(1, w) <= 3.0) {
-      const aiDataUrl = compressForAI(im, 768, 0.7);
+    if (h <= 3200 || h / Math.max(1, w) <= 3.2) {
+      const aiDataUrl = compressForAI(im, 640, 0.66);
       const resp = await sendBg({
         type: "TRANSLATE_PAGE",
         imageUrl: p.url.startsWith("blob:") ? "" : p.url,
@@ -449,8 +449,8 @@
       return { ...resp, imageDataUrl: dataUrl };
     }
 
-    // Slice into ~2400px tall compressed segments (fewer calls, lower tokens!)
-    const sliceH = 2400;
+    // Slice into ~2600px tall compressed segments (even fewer API calls & tokens!)
+    const sliceH = 2600;
     const numSlices = Math.ceil(h / sliceH);
     const mergedBubbles = [];
     let runningCtx = prevContext;
@@ -463,7 +463,7 @@
       if (state.cancelRequested) break;
       const sy = s * sliceH;
       const sh = Math.min(sliceH, h - sy);
-      const dstScale = w > 768 ? 768 / w : 1;
+      const dstScale = w > 640 ? 640 / w : 1;
       tmpCanvas.width = Math.max(1, Math.round(w * dstScale));
       tmpCanvas.height = Math.max(1, Math.round(sh * dstScale));
       tmpCtx.clearRect(0, 0, tmpCanvas.width, tmpCanvas.height);
@@ -473,7 +473,7 @@
       if (isBlankSlice(tmpCtx, tmpCanvas.width, tmpCanvas.height)) {
         continue;
       }
-      const sliceDataUrl = tmpCanvas.toDataURL("image/jpeg", 0.7);
+      const sliceDataUrl = tmpCanvas.toDataURL("image/jpeg", 0.66);
 
       setPageBadge(rec, `Đang dịch lát ${s + 1}/${numSlices} (Trang ${pageIndex}/${totalPages})...`);
       setStatus(`Long Strip: đang dịch lát ${s + 1}/${numSlices} của trang ${pageIndex}/${totalPages}...`);
@@ -592,11 +592,10 @@
     let cachedCount = 0;
     let limitHit = false;
 
-    const workerModels = [
-      state.settings.geminiModel || "gemini-3.5-flash-lite",
-      "gemini-helium",
-      "gemini-4-hydrogen"
-    ];
+    const workerModels =
+      Array.isArray(state.settings.enabledModels) && state.settings.enabledModels.length > 0
+        ? state.settings.enabledModels
+        : [state.settings.geminiModel || "gemini-3.5-flash-lite", "gemini-helium", "gemini-4-hydrogen"];
 
     try {
       // STEP 2: Fetch images in parallel batches of 5
@@ -743,7 +742,8 @@
       let translatedCount = 0;
       const transQueue = [...toTranslate];
 
-      const transWorkers = Array.from({ length: Math.min(3, toTranslate.length) }, async (_, workerIdx) => {
+      const concurrency = Math.min(4, Math.max(1, workerModels.length), toTranslate.length);
+      const transWorkers = Array.from({ length: concurrency }, async (_, workerIdx) => {
         const preferredModel = workerModels[workerIdx % workerModels.length];
         while (transQueue.length > 0 && !state.cancelRequested && !limitHit) {
           const it = transQueue.shift();
@@ -921,10 +921,10 @@
       const img = p.img;
       const w = img.naturalWidth || img.getBoundingClientRect().width || 800;
       const h = img.naturalHeight || img.getBoundingClientRect().height || 1200;
-      const estSlices = mode === "long_strip" && h > 3000 && h / Math.max(1, w) > 3.0 ? Math.ceil(h / 2400) : 1;
+      const estSlices = mode === "long_strip" && h > 3200 && h / Math.max(1, w) > 3.2 ? Math.ceil(h / 2600) : 1;
       slicesTotal += estSlices;
-      // With thinkingBudget=0 + 768px JPEG 0.70 + compact JSON: ~780 tokens per slice
-      totalEstTokens += estSlices * 780;
+      // With compact JSON keys + thinkingLevel=minimal + MEDIA_RESOLUTION_MEDIUM + 640px JPEG: ~550 tokens/slice
+      totalEstTokens += estSlices * 550;
     }
     const uncachedPages = Math.max(0, pages.length - cachedCount);
     const avgPerPage = uncachedPages > 0 ? Math.round(totalEstTokens / uncachedPages) : 780;

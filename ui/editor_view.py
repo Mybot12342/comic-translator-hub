@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 from pathlib import Path
 from typing import Any
@@ -7,6 +8,7 @@ from typing import Any
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -27,7 +29,13 @@ from PySide6.QtWidgets import (
 from core.config import AppConfig
 from core.database import Database
 from core.renderer import render_translated_image
-from core.translator import QuotaExceededError, TranslationError, sort_bubbles_reading_order, translate_page_bubbles
+from core.translator import (
+    QuotaExceededError,
+    TranslationError,
+    auto_detect_and_translate_page,
+    sort_bubbles_reading_order,
+    translate_page_bubbles,
+)
 from core.usage_tracker import UsageTracker
 from ui.canvas_view import ComicCanvasView
 
@@ -97,6 +105,11 @@ class EditorView(QWidget):
         self.translate_btn.setStyleSheet("background-color: #2563EB; color: white; font-weight: bold; padding: 6px 14px; border-radius: 6px;")
         self.translate_btn.clicked.connect(self._translate_current_page)
         bar.addWidget(self.translate_btn)
+
+        self.translate_all_btn = QPushButton("⚡ Dịch cả chapter")
+        self.translate_all_btn.setStyleSheet("background-color: #4F46E5; color: white; font-weight: bold; padding: 6px 12px; border-radius: 6px;")
+        self.translate_all_btn.clicked.connect(self._translate_whole_chapter)
+        bar.addWidget(self.translate_all_btn)
 
         self.preview_btn = QPushButton("Xem bản dịch")
         self.preview_btn.setCheckable(True)
@@ -415,6 +428,60 @@ class EditorView(QWidget):
         finally:
             self.translate_btn.setEnabled(True)
             self.translate_btn.setText("Dịch trang này")
+
+    def _translate_whole_chapter(self) -> None:
+        if not self.current_series or not self.current_chapter_id:
+            return
+        pages = self.db.list_pages(self.current_chapter_id)
+        pending = [p for p in pages if not p.get("translated")]
+        if not pending:
+            QMessageBox.information(self, "Đã dịch hết", "Tất cả trang trong chapter này đều đã được dịch (cache sẵn)!")
+            return
+
+        cfg: AppConfig = self._get_cfg()
+        genre = self.current_series.get("genre", cfg.default_genre)
+        order = self.current_series.get("reading_order", cfg.default_reading_order)
+
+        self.translate_all_btn.setEnabled(False)
+        self.translate_btn.setEnabled(False)
+        done = 0
+        total_tokens = 0
+        errors = 0
+
+        try:
+            workers = min(3, max(1, len(cfg.enabled_models or [])), len(pending))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                fut_map = {
+                    pool.submit(auto_detect_and_translate_page, cfg, p["image_path"], genre, order, ""): p
+                    for p in pending
+                }
+                for fut in as_completed(fut_map):
+                    p = fut_map[fut]
+                    try:
+                        bubbles, summary, tokens, model = fut.result()
+                        self.db.save_page_bubbles(int(p["id"]), bubbles, context_summary=summary, translated=True)
+                        self.db.record_usage(cfg.provider, model, tokens)
+                        total_tokens += tokens
+                        done += 1
+                    except Exception:
+                        errors += 1
+                    self.translate_all_btn.setText(f"Đang dịch {done}/{len(pending)}...")
+                    QApplication.processEvents()
+
+            self.db.log_history(int(self.current_series["id"]), self.current_chapter_id, f"Dịch cả chapter ({done} trang)")
+            self._load_pages()
+            self.usageUpdated.emit()
+            QMessageBox.information(
+                self,
+                "Hoàn tất",
+                f"Đã dịch song song xong {done}/{len(pending)} trang!\n"
+                f"Tổng token tiêu thụ: {total_tokens:,} token"
+                + (f"\nTrang lỗi bỏ qua: {errors}" if errors else ""),
+            )
+        finally:
+            self.translate_all_btn.setEnabled(True)
+            self.translate_btn.setEnabled(True)
+            self.translate_all_btn.setText("⚡ Dịch cả chapter")
 
     def _toggle_preview(self, checked: bool) -> None:
         self.preview_mode = checked
