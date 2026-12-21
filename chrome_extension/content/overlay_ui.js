@@ -341,22 +341,35 @@
 
   async function scanFullChapter() {
     mountFab();
-    setStatus("Đang cuộn nhanh để phát hiện toàn bộ trang truyện trong chap...");
-    const pages = await window.CTHScanner.triggerLazyLoadAll((pct) => {
-      setStatus(`Đang quét danh sách ảnh... ${pct}%`);
-    });
-    await translatePagesList(pages);
+    try {
+      setStatus("Đang cuộn nhanh để phát hiện toàn bộ trang truyện trong chap...");
+      const pages = await window.CTHScanner.triggerLazyLoadAll((pct) => {
+        setStatus(`Đang quét danh sách ảnh... ${pct}%`);
+      });
+      setStatus(`Đã tìm thấy ${pages.length} trang truyện. Bắt đầu dịch...`);
+      await translatePagesList(pages);
+    } catch (err) {
+      state.scanning = false;
+      updateFabButtons();
+      setStatus(`Lỗi khi quét chap: ${err?.message || err}`, "error");
+    }
   }
 
   async function scanVisiblePageOnly() {
     mountFab();
-    const pages = window.CTHScanner.scanComicPages();
-    const visible = window.CTHScanner.findVisiblePage(pages);
-    if (!visible) {
-      setStatus("Không thấy trang truyện nào trong màn hình hiện tại.", "warn");
-      return;
+    try {
+      const pages = window.CTHScanner.scanComicPages();
+      const visible = window.CTHScanner.findVisiblePage(pages);
+      if (!visible) {
+        setStatus("Không thấy trang truyện nào trong màn hình hiện tại.", "warn");
+        return;
+      }
+      await translatePagesList([visible]);
+    } catch (err) {
+      state.scanning = false;
+      updateFabButtons();
+      setStatus(`Lỗi khi dịch trang: ${err?.message || err}`, "error");
     }
-    await translatePagesList([visible]);
   }
 
   async function restoreCachedPagesIfAny() {

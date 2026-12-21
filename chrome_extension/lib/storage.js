@@ -1,8 +1,8 @@
 export const DEFAULT_SETTINGS = {
   provider: "gemini", // "gemini" | "openai"
   geminiApiKey: "",
-  geminiModel: "gemini-2.5-flash",
-  geminiFallbackModel: "gemini-2.5-flash-lite",
+  geminiModel: "gemini-3.5-flash-lite",
+  geminiFallbackModel: "gemini-3.1-flash-lite",
   openaiApiKey: "",
   openaiBaseUrl: "https://api.openai.com/v1",
   openaiModel: "gpt-4o-mini",
@@ -18,6 +18,8 @@ export const DEFAULT_SETTINGS = {
   customFontTarget: "dialogue" // "all" | "dialogue" | "action" | "skill"
 };
 
+const DEPRECATED_MODELS = new Set(["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-1.5-flash"]);
+
 function todayKey() {
   const now = new Date();
   const y = now.getFullYear();
@@ -28,7 +30,20 @@ function todayKey() {
 
 export async function getSettings() {
   const { settings } = await chrome.storage.local.get("settings");
-  return { ...DEFAULT_SETTINGS, ...(settings || {}) };
+  const merged = { ...DEFAULT_SETTINGS, ...(settings || {}) };
+  let migrated = false;
+  if (!merged.geminiModel || DEPRECATED_MODELS.has(merged.geminiModel)) {
+    merged.geminiModel = DEFAULT_SETTINGS.geminiModel;
+    migrated = true;
+  }
+  if (!merged.geminiFallbackModel || DEPRECATED_MODELS.has(merged.geminiFallbackModel)) {
+    merged.geminiFallbackModel = DEFAULT_SETTINGS.geminiFallbackModel;
+    migrated = true;
+  }
+  if (migrated && settings) {
+    await chrome.storage.local.set({ settings: merged });
+  }
+  return merged;
 }
 
 export async function saveSettings(partial) {

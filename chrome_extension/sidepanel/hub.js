@@ -118,8 +118,8 @@ function populateSettings(s) {
   currentSettings = { ...s };
   document.getElementById("set-provider").value = s.provider || "gemini";
   document.getElementById("set-gemini-key").value = s.geminiApiKey || "";
-  document.getElementById("set-gemini-model").value = s.geminiModel || "gemini-2.5-flash";
-  document.getElementById("set-gemini-fallback").value = s.geminiFallbackModel || "gemini-2.5-flash-lite";
+  document.getElementById("set-gemini-model").value = s.geminiModel || "gemini-3.5-flash-lite";
+  document.getElementById("set-gemini-fallback").value = s.geminiFallbackModel || "gemini-3.1-flash-lite";
   document.getElementById("set-openai-key").value = s.openaiApiKey || "";
   document.getElementById("set-openai-base").value = s.openaiBaseUrl || "https://api.openai.com/v1";
   document.getElementById("set-openai-model").value = s.openaiModel || "gpt-4o-mini";
@@ -191,8 +191,8 @@ document.getElementById("btn-save-settings").addEventListener("click", async () 
   const next = {
     provider: document.getElementById("set-provider").value,
     geminiApiKey: document.getElementById("set-gemini-key").value.trim(),
-    geminiModel: document.getElementById("set-gemini-model").value.trim() || "gemini-2.5-flash",
-    geminiFallbackModel: document.getElementById("set-gemini-fallback").value.trim() || "gemini-2.5-flash-lite",
+    geminiModel: document.getElementById("set-gemini-model").value.trim() || "gemini-3.5-flash-lite",
+    geminiFallbackModel: document.getElementById("set-gemini-fallback").value.trim() || "gemini-3.1-flash-lite",
     openaiApiKey: document.getElementById("set-openai-key").value.trim(),
     openaiBaseUrl: document.getElementById("set-openai-base").value.trim() || "https://api.openai.com/v1",
     openaiModel: document.getElementById("set-openai-model").value.trim() || "gpt-4o-mini",

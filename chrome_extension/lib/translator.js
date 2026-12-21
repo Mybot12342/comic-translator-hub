@@ -174,8 +174,8 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     );
   }
 
-  const primary = (settings.geminiModel || "gemini-2.5-flash").trim();
-  const fallback = (settings.geminiFallbackModel || "gemini-2.5-flash-lite").trim();
+  const primary = (settings.geminiModel || "gemini-3.5-flash-lite").trim();
+  const fallback = (settings.geminiFallbackModel || "gemini-3.1-flash-lite").trim();
   const modelsToTry = [primary];
   if (fallback && fallback !== primary) {
     modelsToTry.push(fallback);

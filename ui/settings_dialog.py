@@ -93,7 +93,7 @@ class SettingsDialog(QDialog):
         return AppConfig(
             provider=self.provider_combo.currentData(),
             gemini_api_key=self.gemini_key.text().strip(),
-            gemini_model=self.gemini_model.text().strip() or "gemini-2.5-flash",
+            gemini_model=self.gemini_model.text().strip() or "gemini-3.5-flash-lite",
             openai_api_key=self.openai_key.text().strip(),
             openai_base_url=self.openai_base.text().strip() or "https://api.openai.com/v1",
             openai_model=self.openai_model.text().strip() or "gpt-4o-mini",

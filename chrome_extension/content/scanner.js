@@ -70,16 +70,25 @@
 
   async function triggerLazyLoadAll(onProgress) {
     const startY = window.scrollY;
-    const step = Math.max(500, Math.floor(window.innerHeight * 0.85));
-    const maxScroll = Math.max(document.documentElement.scrollHeight, document.body.scrollHeight);
+    const maxScroll = Math.max(
+      0,
+      Math.max(document.documentElement.scrollHeight, document.body.scrollHeight) - window.innerHeight
+    );
 
-    for (let y = 0; y <= maxScroll; y += step) {
-      window.scrollTo({ top: y, behavior: "instant" });
-      if (onProgress) onProgress(Math.min(100, Math.round((y / Math.max(1, maxScroll)) * 100)));
-      await new Promise((r) => setTimeout(r, 120));
+    if (maxScroll > 100) {
+      const steps = Math.min(20, Math.max(4, Math.ceil(maxScroll / Math.max(600, window.innerHeight))));
+      for (let i = 1; i <= steps; i++) {
+        const y = Math.round((maxScroll * i) / steps);
+        window.scrollTo({ top: y, behavior: "instant" });
+        if (onProgress) onProgress(Math.round((i / steps) * 100));
+        await new Promise((r) => setTimeout(r, 90));
+      }
+      window.scrollTo({ top: startY, behavior: "instant" });
+      await new Promise((r) => setTimeout(r, 180));
+    } else if (onProgress) {
+      onProgress(100);
     }
-    window.scrollTo({ top: startY, behavior: "instant" });
-    await new Promise((r) => setTimeout(r, 250));
+
     return scanComicPages();
   }
 
