@@ -298,6 +298,30 @@ export async function getCachedPage(imageUrl) {
   return pageCache[imageUrl] || null;
 }
 
+export async function getChapterCache(pageUrl) {
+  if (!pageUrl) return null;
+  const { chapterCache = {} } = await chrome.storage.local.get("chapterCache");
+  return chapterCache[pageUrl] || null;
+}
+
+export async function setChapterCache(pageUrl, entry) {
+  if (!pageUrl) return;
+  const { chapterCache = {} } = await chrome.storage.local.get("chapterCache");
+  chapterCache[pageUrl] = {
+    ...entry,
+    cachedAt: Date.now()
+  };
+  // Keep up to 120 recent chapters cached
+  const entries = Object.entries(chapterCache);
+  if (entries.length > 120) {
+    entries.sort((a, b) => (a[1].cachedAt || 0) - (b[1].cachedAt || 0));
+    const trimmed = Object.fromEntries(entries.slice(entries.length - 120));
+    await chrome.storage.local.set({ chapterCache: trimmed });
+  } else {
+    await chrome.storage.local.set({ chapterCache });
+  }
+}
+
 export async function setCachedPage(imageUrl, data) {
   const { pageCache = {} } = await chrome.storage.local.get("pageCache");
   pageCache[imageUrl] = { ...data, cachedAt: Date.now() };
@@ -313,13 +337,14 @@ export async function setCachedPage(imageUrl, data) {
 }
 
 export async function clearTranslationCache() {
-  await chrome.storage.local.set({ pageCache: {} });
+  await chrome.storage.local.set({ pageCache: {}, chapterCache: {} });
 }
 
 export async function deleteHistoryItem(pageUrl, deleteChapterCache = false) {
-  const { history = [], pageCache = {}, seriesLibrary = {} } = await chrome.storage.local.get([
+  const { history = [], pageCache = {}, chapterCache = {}, seriesLibrary = {} } = await chrome.storage.local.get([
     "history",
     "pageCache",
+    "chapterCache",
     "seriesLibrary"
   ]);
 
@@ -327,6 +352,10 @@ export async function deleteHistoryItem(pageUrl, deleteChapterCache = false) {
 
   let removedCacheCount = 0;
   if (deleteChapterCache && pageUrl) {
+    if (chapterCache[pageUrl]) {
+      delete chapterCache[pageUrl];
+      removedCacheCount++;
+    }
     for (const [imgUrl, entry] of Object.entries(pageCache)) {
       if (entry && entry.pageUrl === pageUrl) {
         delete pageCache[imgUrl];
@@ -341,17 +370,22 @@ export async function deleteHistoryItem(pageUrl, deleteChapterCache = false) {
     }
   }
 
-  await chrome.storage.local.set({ history: nextHistory, pageCache, seriesLibrary });
+  await chrome.storage.local.set({ history: nextHistory, pageCache, chapterCache, seriesLibrary });
   return { history: nextHistory, seriesLibrary, removedCacheCount };
 }
 
 export async function deleteChapterTranslationCache(pageUrl) {
-  const { pageCache = {}, seriesLibrary = {} } = await chrome.storage.local.get([
+  const { pageCache = {}, chapterCache = {}, seriesLibrary = {} } = await chrome.storage.local.get([
     "pageCache",
+    "chapterCache",
     "seriesLibrary"
   ]);
   let removedCacheCount = 0;
   if (pageUrl) {
+    if (chapterCache[pageUrl]) {
+      delete chapterCache[pageUrl];
+      removedCacheCount++;
+    }
     for (const [imgUrl, entry] of Object.entries(pageCache)) {
       if (entry && entry.pageUrl === pageUrl) {
         delete pageCache[imgUrl];
@@ -364,7 +398,7 @@ export async function deleteChapterTranslationCache(pageUrl) {
       }
     }
   }
-  await chrome.storage.local.set({ pageCache, seriesLibrary });
+  await chrome.storage.local.set({ pageCache, chapterCache, seriesLibrary });
   return { removedCacheCount, seriesLibrary };
 }
 
@@ -372,6 +406,7 @@ export async function clearAllHistory(deleteAllCache = false) {
   const payload = { history: [] };
   if (deleteAllCache) {
     payload.pageCache = {};
+    payload.chapterCache = {};
   }
   await chrome.storage.local.set(payload);
   return { cleared: true };

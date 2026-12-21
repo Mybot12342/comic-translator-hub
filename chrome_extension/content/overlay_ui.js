@@ -605,12 +605,64 @@
       stepFetch.pct = 100;
       stepFetch.sec = Math.max(1, Math.round((Date.now() - stepFetch.startAt) / 1000));
 
-      // STEP 3: Filter B&W manga color credit pages + check cache
+      // STEP 3: Check CHAPTER-level cache first (works even for MangaDex blob: URLs!)
       stepFilter.status = "running";
       stepFilter.startAt = Date.now();
       emitPipeline(pipe, true);
 
       const validLoaded = loadedItems.filter(Boolean);
+      const chapCacheResp = !bypassCache
+        ? await sendBg({ type: "GET_CHAPTER_CACHE", pageUrl: window.location.href }).catch(() => null)
+        : null;
+      const chapEntry = chapCacheResp?.entry || null;
+
+      if (chapEntry && chapEntry.pagesByIndex && Object.keys(chapEntry.pagesByIndex).length > 0) {
+        let restored = 0;
+        for (const it of validLoaded) {
+          const saved = chapEntry.pagesByIndex[String(it.idx)];
+          if (!saved || !Array.isArray(saved.bubbles)) continue;
+          cachedCount++;
+          const rec = ensureCanvasForPage(it.p.img, it.p.url);
+          rec.bubbles = saved.bubbles;
+          rec.context_summary = saved.context_summary || "";
+          rec.sourceDataUrl = it.dataUrl;
+          totalBubbles += rec.bubbles.length;
+          if (rec.bubbles.length > 0) {
+            await window.CTHRenderer.renderOverlayForPage({
+              canvas: rec.canvas,
+              sourceDataUrl: rec.sourceDataUrl,
+              bubbles: rec.bubbles,
+              settings: state.settings
+            });
+            syncCanvasPosition(rec);
+          }
+          restored++;
+        }
+
+        if (restored > 0) {
+          stepFilter.status = "done";
+          stepFilter.pct = 100;
+          stepFilter.detail = `Đã có cache chap (${restored} trang = 0 token)`;
+          stepTrans.status = "done";
+          stepTrans.pct = 100;
+          stepTrans.detail = `Dùng lại ${totalBubbles} vùng chữ (0 token)`;
+          stepRender.status = "done";
+          stepRender.pct = 100;
+          stepRender.detail = `Xong ${restored}/${pages.length} trang`;
+          stepDone.status = "done";
+          stepDone.pct = 100;
+          stepDone.sec = Math.max(1, Math.round((Date.now() - pipe.startedAt) / 1000));
+          stepDone.detail = `Đã nạp từ cache (không dịch lại)`;
+          pipe.active = false;
+          emitPipeline(pipe, true);
+
+          setStatus(
+            `✓ Truyện/chap này đã được dịch trước đó — đã nạp lại ${restored} trang từ cache (0 token). Muốn dịch mới: Hub → Lịch sử → Xóa bản dịch chap.`
+          );
+          return;
+        }
+      }
+
       const bwSamples = validLoaded.slice(0, 4).filter((it) => !it.isColor).length;
       state.chapterIsGrayscale =
         state.settings.skipColorCreditInManga !== false &&
@@ -769,6 +821,30 @@
       });
 
       await Promise.all(transWorkers);
+
+      // Save full chapter cache by page index (so MangaDex blob: pages ALSO hit cache with 0 token!)
+      if (!limitHit) {
+        const pagesByIndex = {};
+        for (const it of validLoaded) {
+          const rec = state.pageRecords.get(it.p.img);
+          if (rec && Array.isArray(rec.bubbles) && rec.bubbles.length > 0) {
+            pagesByIndex[String(it.idx)] = {
+              bubbles: rec.bubbles,
+              context_summary: rec.context_summary || ""
+            };
+          }
+        }
+        if (Object.keys(pagesByIndex).length > 0) {
+          await sendBg({
+            type: "SAVE_CHAPTER_CACHE",
+            pageUrl: window.location.href,
+            title: document.title,
+            pagesByIndex,
+            totalPages: pages.length,
+            totalBubbles
+          }).catch(() => {});
+        }
+      }
 
       stepTrans.status = limitHit ? "error" : "done";
       stepTrans.pct = 100;

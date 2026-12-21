@@ -9,6 +9,7 @@ import {
   deleteHistoryItem,
   deleteSeries,
   getCachedPage,
+  getChapterCache,
   getErrorLogs,
   getHistory,
   getQuotaStatus,
@@ -18,6 +19,7 @@ import {
   normalizeSeriesKey,
   saveSettings,
   setCachedPage,
+  setChapterCache,
   upsertSeriesProgress
 } from "./lib/storage.js";
 import { QuotaExceededError, translateComicImage } from "./lib/translator.js";
@@ -220,6 +222,21 @@ async function handleMessage(msg, sender) {
         if (c) hits[u] = c;
       }
       return { hits };
+    }
+
+    case "GET_CHAPTER_CACHE": {
+      const entry = await getChapterCache(msg.pageUrl);
+      return { entry };
+    }
+
+    case "SAVE_CHAPTER_CACHE": {
+      await setChapterCache(msg.pageUrl, {
+        title: msg.title || "",
+        pagesByIndex: msg.pagesByIndex || {},
+        totalPages: msg.totalPages || 0,
+        totalBubbles: msg.totalBubbles || 0
+      });
+      return { saved: true };
     }
 
     case "SAVE_MANUAL_EDIT": {
