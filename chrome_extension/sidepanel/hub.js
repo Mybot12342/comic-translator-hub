@@ -255,10 +255,13 @@ function renderPipeline(pipe) {
 }
 
 const AI_MODEL_CATALOG = [
-  { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite", rpm: "15 RPM • Nhanh nhất" },
-  { id: "gemini-helium", label: "Gemini Helium", rpm: "5 RPM • Dịch mượt" },
-  { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", rpm: "5 RPM • Ngữ cảnh tốt" },
-  { id: "gemini-3.1-flash-lite", label: "Gemini 3.1 Flash Lite", rpm: "Dự phòng" }
+  { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite", rpm: "15 RPM • 250K TPM • Nhanh nhất" },
+  { id: "gemini-3.1-flash-lite", label: "Gemini 3.1 Flash Lite", rpm: "15 RPM • 250K TPM • Nhanh" },
+  { id: "gemini-helium", label: "Gemini Helium", rpm: "5 RPM • 250K TPM • 20 RPD" },
+  { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", rpm: "5 RPM • 250K TPM • 20 RPD" },
+  { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", rpm: "5 RPM • 250K TPM • 20 RPD" },
+  { id: "gemini-3.6-flash", label: "Gemini 3.6 Flash", rpm: "5 RPM • 250K TPM • 20 RPD" },
+  { id: "gemini-3-flash", label: "Gemini 3 Flash", rpm: "5 RPM • 250K TPM • 20 RPD" }
 ];
 
 let discoveredModelsCache = [];
@@ -289,7 +292,7 @@ function renderAiModelsTab(settings, quota) {
   const enabled = new Set(
     Array.isArray(settings.enabledModels) && settings.enabledModels.length
       ? settings.enabledModels
-      : ["gemini-3.5-flash-lite", "gemini-helium", "gemini-4-hydrogen"]
+      : AI_MODEL_CATALOG.map((m) => m.id)
   );
   const limits = settings.modelTokenLimits || {};
   const modelQuotas = quota?.modelQuotas || {};

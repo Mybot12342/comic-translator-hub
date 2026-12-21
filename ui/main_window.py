@@ -199,10 +199,13 @@ class MainWindow(QMainWindow):
                 models.append((mid, d.get("label") or mid))
 
         rpm_badges = {
-            "gemini-3.5-flash-lite": "15 RPM • Nhanh nhất",
-            "gemini-helium": "5 RPM • Dịch mượt",
-            "gemini-4-hydrogen": "5 RPM • Ngữ cảnh tốt",
-            "gemini-3.1-flash-lite": "Dự phòng",
+            "gemini-3.5-flash-lite": "15 RPM • 250K TPM • Nhanh nhất",
+            "gemini-3.1-flash-lite": "15 RPM • 250K TPM • Nhanh",
+            "gemini-helium": "5 RPM • 250K TPM • 20 RPD",
+            "gemini-4-hydrogen": "5 RPM • 250K TPM • 20 RPD",
+            "gemini-3.8-flash": "5 RPM • 250K TPM • 20 RPD",
+            "gemini-3.6-flash": "5 RPM • 250K TPM • 20 RPD",
+            "gemini-3-flash": "5 RPM • 250K TPM • 20 RPD",
         }
         tokens_by_model = self.db.get_tokens_today_by_model()
         enabled = set(self.cfg.enabled_models or FREE_GEMINI_MODELS[:3])

@@ -8,17 +8,15 @@ from pathlib import Path
 
 FREE_GEMINI_MODELS = [
     "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
     "gemini-helium",
     "gemini-4-hydrogen",
-    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3-flash",
 ]
 
-DEFAULT_MODEL_LIMITS = {
-    "gemini-3.5-flash-lite": 250000,
-    "gemini-helium": 250000,
-    "gemini-4-hydrogen": 250000,
-    "gemini-3.1-flash-lite": 250000,
-}
+DEFAULT_MODEL_LIMITS = {m: 250000 for m in FREE_GEMINI_MODELS}
 
 
 def get_app_data_dir() -> Path:
@@ -32,14 +30,14 @@ def get_app_data_dir() -> Path:
 class AppConfig:
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
-    enabled_models: list[str] = field(default_factory=lambda: ["gemini-3.5-flash-lite", "gemini-helium", "gemini-4-hydrogen"])
+    enabled_models: list[str] = field(default_factory=lambda: list(FREE_GEMINI_MODELS))
     model_token_limits: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_MODEL_LIMITS))
     discovered_models: list[dict[str, str]] = field(default_factory=list)
     provider: str = "gemini"  # "gemini" | "openai"
     openai_api_key: str = ""
     openai_base_url: str = "https://api.openai.com/v1"
     openai_model: str = "gpt-4o-mini"
-    daily_free_limit: int = 750000  # daily token limit
+    daily_free_limit: int = 1750000  # 7 models x 250K token limit
     warn_threshold_percent: int = 80
     comic_type: str = "manga"  # "manga" | "manhwa" | "manhua" | "comic"
     default_genre: str = "Hành động / Fantasy"

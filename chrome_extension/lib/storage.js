@@ -1,15 +1,21 @@
 export const FREE_GEMINI_MODELS = [
   "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
   "gemini-helium",
   "gemini-4-hydrogen",
-  "gemini-3.1-flash-lite"
+  "gemini-3.8-flash",
+  "gemini-3.6-flash",
+  "gemini-3-flash"
 ];
 
 export const DEFAULT_MODEL_TOKEN_LIMITS = {
   "gemini-3.5-flash-lite": 250000,
+  "gemini-3.1-flash-lite": 250000,
   "gemini-helium": 250000,
   "gemini-4-hydrogen": 250000,
-  "gemini-3.1-flash-lite": 250000,
+  "gemini-3.8-flash": 250000,
+  "gemini-3.6-flash": 250000,
+  "gemini-3-flash": 250000,
   "gpt-4o-mini": 200000
 };
 
@@ -17,8 +23,8 @@ export const DEFAULT_SETTINGS = {
   provider: "gemini", // "gemini" | "openai"
   geminiApiKey: "",
   geminiModel: "gemini-3.5-flash-lite",
-  geminiFallbackModel: "gemini-helium, gemini-4-hydrogen, gemini-3.1-flash-lite",
-  enabledModels: ["gemini-3.5-flash-lite", "gemini-helium", "gemini-4-hydrogen"],
+  geminiFallbackModel: "gemini-3.1-flash-lite, gemini-helium, gemini-4-hydrogen, gemini-3.8-flash, gemini-3.6-flash, gemini-3-flash",
+  enabledModels: [...FREE_GEMINI_MODELS],
   modelTokenLimits: { ...DEFAULT_MODEL_TOKEN_LIMITS },
   openaiApiKey: "",
   openaiBaseUrl: "https://api.openai.com/v1",
