@@ -220,12 +220,20 @@ def _call_gemini_single(api_key: str, model: str, prompt: str, mime: str, img_b6
     return out_text, tokens
 
 
-def _call_gemini_pool(cfg: AppConfig, prompt: str, mime: str, img_b64: str, single_bubble: bool = False) -> tuple[str, int, str]:
+def _call_gemini_pool(cfg: AppConfig, prompt: str, mime: str, img_b64: str, single_bubble: bool = False, model_usage_today: dict[str, int] | None = None) -> tuple[str, int, str]:
     api_key = cfg.gemini_api_key.strip()
     if not api_key:
         raise TranslationError("Chưa nhập Gemini API Key trong tab Cài đặt.")
 
-    chain = list(dict.fromkeys([*(cfg.enabled_models or []), cfg.gemini_model, *FREE_GEMINI_MODELS]))
+    base_chain = list(dict.fromkeys([*(cfg.enabled_models or []), cfg.gemini_model, *FREE_GEMINI_MODELS]))
+    limits = cfg.model_token_limits or {}
+    usage = model_usage_today or {}
+
+    # Prioritize models strictly below 90% of their daily token limit to avoid 429
+    under_90 = [m for m in base_chain if m and (usage.get(m, 0) / max(1000, limits.get(m, 250000))) < 0.90]
+    between_90_100 = [m for m in base_chain if m and m not in under_90 and (usage.get(m, 0) / max(1000, limits.get(m, 250000))) < 1.0]
+    chain = under_90 + between_90_100 if (under_90 or between_90_100) else base_chain
+
     last_err: Exception | None = None
     now = time.time()
 

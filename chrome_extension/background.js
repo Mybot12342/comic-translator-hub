@@ -376,12 +376,20 @@ async function handleMessage(msg, sender) {
         ? await fetchImageAsBase64(inlineDataUrl)
         : await fetchImageAsBase64(imageUrl, refUrl);
 
-      // 4. Call Vision AI with full-chapter rolling context + series glossary (skip models out of token quota)
+      // 4. Proactively skip models that already used >= 90% of their daily token quota to avoid 429
+      const modelQuotasList = Object.values(quotaBefore.modelQuotas || {});
       const exhaustedModels = new Set(
-        Object.values(quotaBefore.modelQuotas || {})
-          .filter((mq) => mq.isReached)
+        modelQuotasList
+          .filter((mq) => mq.isReached || mq.percent >= 90)
           .map((mq) => mq.model)
       );
+      // If EVERY model is >= 90% (but not yet 100%), still allow using the remaining <100% ones
+      const hasAnyBelow90 = modelQuotasList.some((mq) => !mq.isReached && mq.percent < 90);
+      if (!hasAnyBelow90) {
+        for (const mq of modelQuotasList) {
+          if (!mq.isReached) exhaustedModels.delete(mq.model);
+        }
+      }
       const glossary = await getSeriesGlossary(seriesTitle);
       const result = await translateComicImage({
         settings,
