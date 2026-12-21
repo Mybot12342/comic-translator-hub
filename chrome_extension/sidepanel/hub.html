@@ -17,7 +17,7 @@
     </div>
     <div id="quota-box" class="quota-box">
       <div class="quota-top">
-        <span id="quota-label">Hôm nay: 0/100 lượt miễn phí</span>
+        <span id="quota-label">Token hôm nay: 0 / 250.000</span>
         <span id="quota-pct">0%</span>
       </div>
       <div class="quota-bar"><div id="quota-fill" class="quota-fill"></div></div>
@@ -73,8 +73,10 @@
       <div id="gemini-fields">
         <label>Gemini API Key (miễn phí tại Google AI Studio)</label>
         <input id="set-gemini-key" type="password" placeholder="AIza..." />
-        <label>Gemini Model</label>
+        <label>Gemini Model chính</label>
         <input id="set-gemini-model" type="text" placeholder="gemini-2.5-flash" />
+        <label>Model dự phòng (tự chuyển khi gặp lỗi 503 quá tải)</label>
+        <input id="set-gemini-fallback" type="text" placeholder="gemini-2.5-flash-lite" />
       </div>
 
       <div id="openai-fields" style="display:none;">
@@ -88,8 +90,8 @@
 
       <div class="grid-2">
         <div>
-          <label>Giới hạn miễn phí / ngày</label>
-          <input id="set-limit" type="number" min="1" max="5000" />
+          <label>Hạn mức token / ngày (hết sẽ khóa dịch)</label>
+          <input id="set-limit" type="number" min="1000" step="10000" max="50000000" />
         </div>
         <div>
           <label>Nhắc sớm khi đạt (%)</label>

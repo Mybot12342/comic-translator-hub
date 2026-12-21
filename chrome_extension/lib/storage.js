@@ -2,10 +2,11 @@ export const DEFAULT_SETTINGS = {
   provider: "gemini", // "gemini" | "openai"
   geminiApiKey: "",
   geminiModel: "gemini-2.5-flash",
+  geminiFallbackModel: "gemini-2.5-flash-lite",
   openaiApiKey: "",
   openaiBaseUrl: "https://api.openai.com/v1",
   openaiModel: "gpt-4o-mini",
-  dailyFreeLimit: 100,
+  dailyTokenLimit: 250000,
   warnThresholdPercent: 80,
   readingOrder: "RTL", // "RTL" | "LTR"
   defaultGenre: "Hành động / Fantasy",
@@ -39,27 +40,28 @@ export async function saveSettings(partial) {
 
 export async function getQuotaStatus(settingsOverride = null) {
   const settings = settingsOverride || (await getSettings());
-  const { usageByDay = {} } = await chrome.storage.local.get("usageByDay");
+  const { tokensByDay = {} } = await chrome.storage.local.get("tokensByDay");
   const key = todayKey();
-  const usedToday = Number(usageByDay[key] || 0);
-  const dailyLimit = Math.max(1, Number(settings.dailyFreeLimit || 100));
+  const usedTokens = Number(tokensByDay[key] || 0);
+  const dailyTokenLimit = Math.max(1000, Number(settings.dailyTokenLimit || 250000));
   const warnPercent = Math.max(10, Math.min(99, Number(settings.warnThresholdPercent || 80)));
-  const percent = Math.min(100, Math.round((usedToday / dailyLimit) * 100));
-  const isReached = usedToday >= dailyLimit;
-  const isWarning = !isReached && usedToday >= Math.floor((dailyLimit * warnPercent) / 100);
-  return { usedToday, dailyLimit, warnPercent, percent, isWarning, isReached, day: key };
+  const percent = Math.min(100, Math.round((usedTokens / dailyTokenLimit) * 100));
+  const isReached = usedTokens >= dailyTokenLimit;
+  const isWarning = !isReached && usedTokens >= Math.floor((dailyTokenLimit * warnPercent) / 100);
+  return { usedTokens, dailyTokenLimit, warnPercent, percent, isWarning, isReached, day: key };
 }
 
-export async function incrementUsage() {
-  const { usageByDay = {} } = await chrome.storage.local.get("usageByDay");
+export async function addTokenUsage(tokensUsed) {
+  const delta = Math.max(0, Math.round(Number(tokensUsed) || 0));
+  const { tokensByDay = {} } = await chrome.storage.local.get("tokensByDay");
   const key = todayKey();
-  usageByDay[key] = Number(usageByDay[key] || 0) + 1;
+  tokensByDay[key] = Number(tokensByDay[key] || 0) + delta;
   // Keep only last 14 days
-  const keys = Object.keys(usageByDay).sort();
+  const keys = Object.keys(tokensByDay).sort();
   while (keys.length > 14) {
-    delete usageByDay[keys.shift()];
+    delete tokensByDay[keys.shift()];
   }
-  await chrome.storage.local.set({ usageByDay });
+  await chrome.storage.local.set({ tokensByDay });
   return getQuotaStatus();
 }
 

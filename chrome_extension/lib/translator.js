@@ -145,22 +145,28 @@ export async function translateComicImage({
     totalPages
   });
 
-  let rawText = "";
+  let result;
   if (settings.provider === "openai") {
-    rawText = await callOpenAI(settings, prompt, mimeType, base64Data);
+    result = await callOpenAI(settings, prompt, mimeType, base64Data);
   } else {
-    rawText = await callGemini(settings, prompt, mimeType, base64Data);
+    result = await callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data);
   }
 
-  const parsed = extractJson(rawText);
+  const parsed = extractJson(result.rawText);
   return {
     bubbles: normalizeBubbles(parsed.bubbles),
     context_summary: String(parsed.context_summary || prevContext || "").trim(),
-    glossary_updates: Array.isArray(parsed.glossary_updates) ? parsed.glossary_updates : []
+    glossary_updates: Array.isArray(parsed.glossary_updates) ? parsed.glossary_updates : [],
+    tokensUsed: result.tokensUsed || 0,
+    usedModel: result.usedModel || ""
   };
 }
 
-async function callGemini(settings, prompt, mimeType, base64Data) {
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data) {
   const apiKey = (settings.geminiApiKey || "").trim();
   if (!apiKey) {
     throw new TranslationError(
@@ -168,7 +174,41 @@ async function callGemini(settings, prompt, mimeType, base64Data) {
     );
   }
 
-  const model = (settings.geminiModel || "gemini-2.5-flash").trim();
+  const primary = (settings.geminiModel || "gemini-2.5-flash").trim();
+  const fallback = (settings.geminiFallbackModel || "gemini-2.5-flash-lite").trim();
+  const modelsToTry = [primary];
+  if (fallback && fallback !== primary) {
+    modelsToTry.push(fallback);
+  }
+
+  const retryDelays = [2000, 4000, 6000];
+  let lastError = null;
+
+  for (const model of modelsToTry) {
+    for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+      try {
+        return await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data);
+      } catch (err) {
+        lastError = err;
+        // Never retry quota exceeded or auth errors on same model
+        if (err instanceof QuotaExceededError) {
+          throw err;
+        }
+        const isOverloaded = Boolean(err?.isOverloaded);
+        if (!isOverloaded) {
+          throw err;
+        }
+        if (attempt < retryDelays.length) {
+          await sleep(retryDelays[attempt]);
+        }
+      }
+    }
+  }
+
+  throw lastError || new TranslationError("Máy chủ Gemini đang quá tải. Vui lòng thử lại sau ít phút.");
+}
+
+async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
   const res = await fetch(url, {
@@ -196,6 +236,11 @@ async function callGemini(settings, prompt, mimeType, base64Data) {
       "Đã chạm giới hạn miễn phí của Gemini API (429 / RESOURCE_EXHAUSTED). Hãy nghỉ vài phút hoặc đợi sang ngày mai — không bật thanh toán nếu bạn chỉ muốn dùng miễn phí."
     );
   }
+  if (res.status === 503 || res.status === 500 || text.includes("UNAVAILABLE")) {
+    const err = new TranslationError(`Model ${model} đang quá tải (503).`);
+    err.isOverloaded = true;
+    throw err;
+  }
   if (!res.ok) {
     throw new TranslationError(`Gemini API lỗi (${res.status}): ${text.slice(0, 260)}`);
   }
@@ -205,7 +250,13 @@ async function callGemini(settings, prompt, mimeType, base64Data) {
   if (!out) {
     throw new TranslationError("Gemini không trả về nội dung (có thể bị bộ lọc an toàn chặn trang này).");
   }
-  return out;
+  const usage = json?.usageMetadata || {};
+  const tokensUsed =
+    Number(usage.totalTokenCount) ||
+    Number(usage.promptTokenCount || 0) + Number(usage.candidatesTokenCount || 0) ||
+    Math.round((prompt.length + out.length) / 4 + 258);
+
+  return { rawText: out, tokensUsed, usedModel: model };
 }
 
 async function callOpenAI(settings, prompt, mimeType, base64Data) {
@@ -215,6 +266,7 @@ async function callOpenAI(settings, prompt, mimeType, base64Data) {
   }
 
   const baseUrl = (settings.openaiBaseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
+  const model = settings.openaiModel || "gpt-4o-mini";
   const res = await fetch(`${baseUrl}/chat/completions`, {
     method: "POST",
     headers: {
@@ -222,7 +274,7 @@ async function callOpenAI(settings, prompt, mimeType, base64Data) {
       Authorization: `Bearer ${apiKey}`
     },
     body: JSON.stringify({
-      model: settings.openaiModel || "gpt-4o-mini",
+      model,
       temperature: 0.25,
       messages: [
         {
@@ -249,5 +301,9 @@ async function callOpenAI(settings, prompt, mimeType, base64Data) {
   if (!out) {
     throw new TranslationError("API không trả về kết quả hợp lệ.");
   }
-  return out;
+  const tokensUsed =
+    Number(json?.usage?.total_tokens) ||
+    Math.round((prompt.length + out.length) / 4 + 258);
+
+  return { rawText: out, tokensUsed, usedModel: model };
 }

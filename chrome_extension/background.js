@@ -1,4 +1,5 @@
 import {
+  addTokenUsage,
   clearTranslationCache,
   deleteSeries,
   getCachedPage,
@@ -7,7 +8,6 @@ import {
   getSeriesGlossary,
   getSeriesLibrary,
   getSettings,
-  incrementUsage,
   normalizeSeriesKey,
   saveSettings,
   setCachedPage,
@@ -136,8 +136,7 @@ async function handleMessage(msg, sender) {
         pageIndex = 1,
         totalPages = 1,
         prevContext = "",
-        bypassCache = false,
-        forceOverLimit = false
+        bypassCache = false
       } = msg;
 
       const settings = await getSettings();
@@ -160,9 +159,9 @@ async function handleMessage(msg, sender) {
         }
       }
 
-      // 2. Check free-tier daily quota guard
+      // 2. Hard stop when daily token limit is exhausted
       const quotaBefore = await getQuotaStatus(settings);
-      if (quotaBefore.isReached && !forceOverLimit) {
+      if (quotaBefore.isReached) {
         return {
           limitReached: true,
           quota: quotaBefore
@@ -189,14 +188,14 @@ async function handleMessage(msg, sender) {
         totalPages
       });
 
-      // 5. Save cache, usage counter, and series/history Hub
+      // 5. Save cache, token usage counter, and series/history Hub
       if (imageUrl) {
         await setCachedPage(imageUrl, {
           bubbles: result.bubbles,
           context_summary: result.context_summary
         });
       }
-      const quotaAfter = await incrementUsage();
+      const quotaAfter = await addTokenUsage(result.tokensUsed);
       await upsertSeriesProgress({
         seriesTitle,
         chapterTitle: pageTitle || seriesTitle,
@@ -212,6 +211,8 @@ async function handleMessage(msg, sender) {
         bubbles: result.bubbles,
         context_summary: result.context_summary,
         imageDataUrl: img.dataUrl,
+        tokensUsed: result.tokensUsed,
+        usedModel: result.usedModel,
         quota: quotaAfter
       };
     }

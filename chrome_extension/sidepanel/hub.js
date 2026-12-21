@@ -30,15 +30,18 @@ function renderQuota(quota) {
   const pct = document.getElementById("quota-pct");
   const fill = document.getElementById("quota-fill");
 
+  const used = Number(quota.usedTokens || 0).toLocaleString("vi-VN");
+  const limit = Number(quota.dailyTokenLimit || 250000).toLocaleString("vi-VN");
+
   box.className = "quota-box";
   if (quota.isReached) {
     box.classList.add("reached");
-    label.textContent = `⚠ Đã đạt giới hạn miễn phí: ${quota.usedToday}/${quota.dailyLimit} lượt`;
+    label.textContent = `⛔ Đã hết hạn mức token (đã khóa): ${used} / ${limit}`;
   } else if (quota.isWarning) {
     box.classList.add("warn");
-    label.textContent = `⚠ Sắp chạm giới hạn miễn phí: ${quota.usedToday}/${quota.dailyLimit} lượt`;
+    label.textContent = `⚠ Sắp hết token: ${used} / ${limit}`;
   } else {
-    label.textContent = `Hôm nay: ${quota.usedToday}/${quota.dailyLimit} lượt miễn phí`;
+    label.textContent = `Token hôm nay: ${used} / ${limit}`;
   }
   pct.textContent = `${quota.percent}%`;
   fill.style.width = `${quota.percent}%`;
@@ -116,10 +119,11 @@ function populateSettings(s) {
   document.getElementById("set-provider").value = s.provider || "gemini";
   document.getElementById("set-gemini-key").value = s.geminiApiKey || "";
   document.getElementById("set-gemini-model").value = s.geminiModel || "gemini-2.5-flash";
+  document.getElementById("set-gemini-fallback").value = s.geminiFallbackModel || "gemini-2.5-flash-lite";
   document.getElementById("set-openai-key").value = s.openaiApiKey || "";
   document.getElementById("set-openai-base").value = s.openaiBaseUrl || "https://api.openai.com/v1";
   document.getElementById("set-openai-model").value = s.openaiModel || "gpt-4o-mini";
-  document.getElementById("set-limit").value = s.dailyFreeLimit || 100;
+  document.getElementById("set-limit").value = s.dailyTokenLimit || 250000;
   document.getElementById("set-warn").value = s.warnThresholdPercent || 80;
   document.getElementById("set-order").value = s.readingOrder || "RTL";
   document.getElementById("set-genre").value = s.defaultGenre || "Hành động / Fantasy";
@@ -188,10 +192,11 @@ document.getElementById("btn-save-settings").addEventListener("click", async () 
     provider: document.getElementById("set-provider").value,
     geminiApiKey: document.getElementById("set-gemini-key").value.trim(),
     geminiModel: document.getElementById("set-gemini-model").value.trim() || "gemini-2.5-flash",
+    geminiFallbackModel: document.getElementById("set-gemini-fallback").value.trim() || "gemini-2.5-flash-lite",
     openaiApiKey: document.getElementById("set-openai-key").value.trim(),
     openaiBaseUrl: document.getElementById("set-openai-base").value.trim() || "https://api.openai.com/v1",
     openaiModel: document.getElementById("set-openai-model").value.trim() || "gpt-4o-mini",
-    dailyFreeLimit: Number(document.getElementById("set-limit").value) || 100,
+    dailyTokenLimit: Math.max(1000, Number(document.getElementById("set-limit").value) || 250000),
     warnThresholdPercent: Number(document.getElementById("set-warn").value) || 80,
     readingOrder: document.getElementById("set-order").value,
     defaultGenre: document.getElementById("set-genre").value,

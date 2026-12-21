@@ -253,7 +253,6 @@
     updateFabButtons();
 
     let prevContext = "";
-    let forceOverLimit = false;
     let warned80 = false;
     let doneCount = 0;
 
@@ -277,35 +276,22 @@
           pageIndex: i + 1,
           totalPages: pages.length,
           prevContext,
-          bypassCache,
-          forceOverLimit
+          bypassCache
         });
 
         if (resp.limitReached) {
           setPageBadge(rec, "");
           const q = resp.quota;
-          const okContinue = window.confirm(
-            `⚠️ ĐÃ ĐẠT GIỚI HẠN MIỄN PHÍ TRONG NGÀY (${q.usedToday}/${q.dailyLimit} lượt).\n\n` +
-              `App đã tạm dừng để tránh bạn bị chuyển sang trả phí.\n` +
-              `Bấm Cancel để dừng lại (Khuyên dùng), hoặc OK nếu bạn vẫn muốn dịch tiếp.`
+          window.alert(
+            `⛔ ĐÃ HẾT HẠN MỨC TOKEN TRONG NGÀY (${q.usedTokens.toLocaleString("vi-VN")}/${q.dailyTokenLimit.toLocaleString("vi-VN")} token).\n\n` +
+              `Extension đã khóa dịch để tránh vượt sang trả phí.\n` +
+              `Bạn có thể đợi sang ngày mai để tự reset hoặc tự tăng hạn mức token trong tab Cài đặt & Font.`
           );
-          if (!okContinue) {
-            setStatus(`Đã dừng bảo vệ giới hạn miễn phí (${q.usedToday}/${q.dailyLimit} lượt).`, "warn");
-            break;
-          }
-          forceOverLimit = true;
-          setPageBadge(rec, `Đang quét trang ${i + 1}/${pages.length}...`);
-          resp = await sendBg({
-            type: "TRANSLATE_PAGE",
-            imageUrl: p.url,
-            pageTitle: document.title,
-            pageUrl: window.location.href,
-            pageIndex: i + 1,
-            totalPages: pages.length,
-            prevContext,
-            bypassCache,
-            forceOverLimit: true
-          });
+          setStatus(
+            `⛔ Đã hết hạn mức token (${q.usedTokens.toLocaleString("vi-VN")}/${q.dailyTokenLimit.toLocaleString("vi-VN")}) — đã khóa dịch.`,
+            "error"
+          );
+          break;
         }
 
         state.quota = resp.quota;
@@ -333,7 +319,7 @@
         if (!resp.fromCache && state.quota?.isWarning && !warned80) {
           warned80 = true;
           setStatus(
-            `⚠️ Sắp chạm giới hạn miễn phí: ${state.quota.usedToday}/${state.quota.dailyLimit} lượt (${state.quota.percent}%). Đang dịch tiếp (${doneCount}/${pages.length})...`,
+            `⚠ Sắp hết hạn mức token: ${state.quota.usedTokens.toLocaleString("vi-VN")}/${state.quota.dailyTokenLimit.toLocaleString("vi-VN")} token (${state.quota.percent}%). Đang dịch tiếp (${doneCount}/${pages.length})...`,
             "warn"
           );
         }
@@ -341,7 +327,7 @@
 
       if (!state.cancelRequested && doneCount > 0) {
         const q = state.quota;
-        const qText = q ? ` • Hôm nay: ${q.usedToday}/${q.dailyLimit} lượt` : "";
+        const qText = q ? ` • Hôm nay: ${q.usedTokens.toLocaleString("vi-VN")}/${q.dailyTokenLimit.toLocaleString("vi-VN")} token` : "";
         setStatus(`✓ Đã dịch xong ${doneCount}/${pages.length} trang! (Alt+T bật/tắt)${qText}`, q?.isWarning ? "warn" : "info");
       }
     } catch (err) {
