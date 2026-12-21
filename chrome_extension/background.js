@@ -10,6 +10,7 @@ import {
   deleteSeries,
   getCachedPage,
   getChapterCache,
+  getDiscoveredModels,
   getErrorLogs,
   getHistory,
   getQuotaStatus,
@@ -17,6 +18,7 @@ import {
   getSeriesLibrary,
   getSettings,
   normalizeSeriesKey,
+  saveDiscoveredModels,
   saveSettings,
   setCachedPage,
   setChapterCache,
@@ -133,7 +135,41 @@ async function handleMessage(msg, sender) {
       const seriesLibrary = await getSeriesLibrary();
       const history = await getHistory();
       const errorLogs = await getErrorLogs();
-      return { settings, quota, seriesLibrary, history, errorLogs };
+      const discoveredModels = await getDiscoveredModels();
+      return { settings, quota, seriesLibrary, history, errorLogs, discoveredModels };
+    }
+
+    case "DISCOVER_GEMINI_MODELS": {
+      const settings = await getSettings();
+      const apiKey = (msg.apiKey || settings.geminiApiKey || "").trim();
+      if (!apiKey) {
+        throw new Error("Chưa nhập Gemini API Key trong tab Cài đặt.");
+      }
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=${encodeURIComponent(apiKey)}`
+      );
+      if (!res.ok) {
+        throw new Error(`Không quét được danh sách model (${res.status}).`);
+      }
+      const data = await res.json();
+      const EXCLUDE_RE = /(embedding|imagen|veo|lyria|tts|transcribe|live|aqa|nano-banana|genie|decision|robotics|computer-use|audio)/i;
+      const models = (data.models || [])
+        .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes("generateContent"))
+        .map((m) => {
+          const id = String(m.name || "").replace(/^models\//, "");
+          return {
+            id,
+            label: String(m.displayName || id),
+            inputTokenLimit: Number(m.inputTokenLimit || 0)
+          };
+        })
+        .filter((m) => m.id && !EXCLUDE_RE.test(m.id));
+
+      await saveDiscoveredModels(models);
+      return {
+        discoveredModels: models,
+        quota: await getQuotaStatus(settings)
+      };
     }
 
     case "ADD_ERROR_LOG": {

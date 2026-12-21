@@ -73,16 +73,34 @@ export async function saveSettings(partial) {
   return merged;
 }
 
+export async function getDiscoveredModels() {
+  const { discoveredModels = [] } = await chrome.storage.local.get("discoveredModels");
+  return Array.isArray(discoveredModels) ? discoveredModels : [];
+}
+
+export async function saveDiscoveredModels(models) {
+  await chrome.storage.local.set({ discoveredModels: Array.isArray(models) ? models : [] });
+  return models;
+}
+
 export async function getModelQuotas(settingsOverride = null) {
   const settings = settingsOverride || (await getSettings());
   const { tokensByDayByModel = {} } = await chrome.storage.local.get("tokensByDayByModel");
+  const discovered = await getDiscoveredModels();
   const key = todayKey();
   const dayMap = tokensByDayByModel[key] || {};
   const limits = { ...DEFAULT_MODEL_TOKEN_LIMITS, ...(settings.modelTokenLimits || {}) };
   const warnPercent = Math.max(10, Math.min(99, Number(settings.warnThresholdPercent || 80)));
 
-  const list = [...FREE_GEMINI_MODELS];
-  if (settings.provider === "openai" && settings.openaiModel && !list.includes(settings.openaiModel)) {
+  const seen = new Set();
+  const list = [];
+  for (const m of [...FREE_GEMINI_MODELS, ...discovered.map((d) => d.id), ...(settings.enabledModels || [])]) {
+    if (m && !seen.has(m)) {
+      seen.add(m);
+      list.push(m);
+    }
+  }
+  if (settings.provider === "openai" && settings.openaiModel && !seen.has(settings.openaiModel)) {
     list.push(settings.openaiModel);
   }
 

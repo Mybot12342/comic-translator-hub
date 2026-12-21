@@ -12,7 +12,7 @@
       <img src="../assets/icons/icon48.png" alt="Logo" />
       <div>
         <h1>COMIC TRANSLATOR HUB</h1>
-        <span class="subtitle">v2.4.3 • Sửa triệt để Dịch từng khung</span>
+        <span class="subtitle">v2.5 • Tự quét toàn bộ model free AI Studio</span>
       </div>
     </div>
     <div id="update-banner" class="quota-box" style="display:none;border-color:#22c55e;background:#052e16;margin-top:8px;">
@@ -95,10 +95,14 @@
       <div class="sec-head">
         <h2>Chọn AI dịch &amp; Hạn mức token từng AI</h2>
       </div>
+      <div class="btn-row" style="margin-bottom:8px;">
+        <button id="btn-discover-models" class="btn btn-primary">🔄 Quét tất cả model AI Studio</button>
+        <button id="btn-enable-all-models" class="btn">✓ Bật tất cả model</button>
+      </div>
       <button id="btn-open-aistudio-quota" class="btn full" style="background:#0f172a;border:1px solid #3b82f6;color:#93c5fd;margin-bottom:8px;">
         🔗 Xem token &amp; quota thật trên Google AI Studio
       </button>
-      <p class="hint">Số token bên dưới được cộng trực tiếp từ <b>usageMetadata thật</b> mà Google trả về sau mỗi lần dịch. Bấm nút trên để đối chiếu tổng quota trên Google AI Studio (Google không cung cấp API đọc ngược số dư toàn tài khoản).</p>
+      <p class="hint">Bấm <b>Quét tất cả model AI Studio</b> để tự tải toàn bộ model hỗ trợ dịch truyện đang có trong tài khoản của bạn. Model nào không có quota miễn phí (0/0) sẽ tự được bỏ qua sang model khác.</p>
       <div id="ai-model-list" class="card-list"></div>
       <button id="btn-save-ai" class="btn btn-primary full" style="margin-top:12px;">Lưu lựa chọn AI &amp; Hạn mức</button>
       <div id="ai-save-msg" class="hint"></div>

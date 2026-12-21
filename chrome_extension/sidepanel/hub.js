@@ -261,6 +261,27 @@ const AI_MODEL_CATALOG = [
   { id: "gemini-3.1-flash-lite", label: "Gemini 3.1 Flash Lite", rpm: "Dự phòng" }
 ];
 
+let discoveredModelsCache = [];
+
+function buildModelDisplayList() {
+  const seen = new Set();
+  const out = [];
+  for (const m of AI_MODEL_CATALOG) {
+    seen.add(m.id);
+    out.push(m);
+  }
+  for (const d of discoveredModelsCache || []) {
+    if (!d?.id || seen.has(d.id)) continue;
+    seen.add(d.id);
+    out.push({
+      id: d.id,
+      label: d.label || d.id,
+      rpm: d.id.includes("flash-lite") ? "Flash Lite • Free" : "AI Studio"
+    });
+  }
+  return out;
+}
+
 function renderAiModelsTab(settings, quota) {
   const list = document.getElementById("ai-model-list");
   if (!list) return;
@@ -273,7 +294,7 @@ function renderAiModelsTab(settings, quota) {
   const limits = settings.modelTokenLimits || {};
   const modelQuotas = quota?.modelQuotas || {};
 
-  for (const m of AI_MODEL_CATALOG) {
+  for (const m of buildModelDisplayList()) {
     const isOn = enabled.has(m.id);
     const mq = modelQuotas[m.id] || { usedTokens: 0, limit: limits[m.id] || 250000, percent: 0, isWarning: false, isReached: false };
     const card = document.createElement("div");
@@ -308,6 +329,7 @@ function renderAiModelsTab(settings, quota) {
 
 async function refreshAll() {
   const data = await sendBg({ type: "GET_BOOTSTRAP" });
+  discoveredModelsCache = data.discoveredModels || [];
   renderQuota(data.quota);
   renderSeries(data.seriesLibrary);
   renderHistory(data.history);
@@ -351,6 +373,28 @@ document.getElementById("btn-reset-font").addEventListener("click", () => {
   currentSettings.customFontDataUrl = "";
   document.getElementById("set-custom-font").value = "";
   document.getElementById("custom-font-status").textContent = "Đã đặt lại về 3 font mặc định (bấm Lưu cài đặt).";
+});
+
+document.getElementById("btn-discover-models")?.addEventListener("click", async () => {
+  const msg = document.getElementById("ai-save-msg");
+  msg.textContent = "Đang quét toàn bộ model từ Google AI Studio...";
+  try {
+    const resp = await sendBg({ type: "DISCOVER_GEMINI_MODELS" });
+    discoveredModelsCache = resp.discoveredModels || [];
+    renderAiModelsTab(currentSettings, resp.quota);
+    msg.textContent = `✓ Đã tìm thấy ${discoveredModelsCache.length} model hỗ trợ dịch truyện trong AI Studio! Bấm '✓ Bật tất cả model' rồi 'Lưu' để dùng hết.`;
+  } catch (err) {
+    msg.textContent = `Lỗi quét model: ${err.message}`;
+  }
+});
+
+document.getElementById("btn-enable-all-models")?.addEventListener("click", () => {
+  document.querySelectorAll(".ai-enable").forEach((el) => {
+    el.checked = true;
+    el.closest(".ai-card")?.classList.remove("disabled");
+  });
+  const msg = document.getElementById("ai-save-msg");
+  msg.textContent = "Đã tick bật tất cả model — bấm 'Lưu lựa chọn AI & Hạn mức' để áp dụng!";
 });
 
 document.getElementById("btn-open-aistudio-quota")?.addEventListener("click", () => {

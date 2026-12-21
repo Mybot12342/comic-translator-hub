@@ -453,10 +453,14 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, dis
     return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, false);
   }
   if (res.status === 429 || text.includes("RESOURCE_EXHAUSTED")) {
+    const isZeroQuota = /limit:\s*0\b|quota.*0\b/i.test(text);
     const err = new QuotaExceededError(
-      `Model ${model} đã chạm giới hạn miễn phí (429). Đang chuyển model dự phòng...`
+      isZeroQuota
+        ? `Model ${model} không có quota miễn phí (0/0). Tự bỏ qua sang model khác...`
+        : `Model ${model} đã chạm giới hạn miễn phí (429). Đang chuyển model dự phòng...`
     );
-    err.retrySeconds = parseRetrySeconds(text);
+    // If a model has 0/0 free quota on this account, park it for 1 hour so it's never retried
+    err.retrySeconds = isZeroQuota ? 3600 : parseRetrySeconds(text);
     throw err;
   }
   if (res.status === 404) {
