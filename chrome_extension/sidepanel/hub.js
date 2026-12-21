@@ -354,14 +354,14 @@ function renderAiModelsTab(settings, quota) {
     const detailLine = mq.isManualSync
       ? `RPD: <b>${fmt(mq.usedRequests)}/${fmt(mq.rpdLimit)}</b> • TPM (60s): <b>${fmt(mq.tpmWindowTokens)}</b>${syncTag}`
       : `In: <b>${fmt(mq.promptTokens)}</b> • Out: <b>${fmt(mq.candidatesTokens)}</b> • Thought: <b>${fmt(mq.thoughtsTokens)}</b> | RPD: <b>${fmt(mq.usedRequests)}/${fmt(mq.rpdLimit)}</b> • TPM(60s): <b>${fmt(mq.tpmWindowTokens)}</b>`;
-    const rankLabel = idx === 0 ? "#1 Chính" : `#${idx + 1} Phụ`;
+    const rankLabel = idx < 3 ? `#${idx + 1} Chính` : `#${idx + 1} Phụ`;
 
     card.innerHTML = `
       <div class="ai-head">
         <label class="ai-toggle">
           <input type="checkbox" class="ai-enable" data-model="${m.id}" ${isOn ? "checked" : ""} />
           <span>${m.label}</span>
-          <span class="ai-rank-badge${idx === 0 ? " primary" : ""}">${rankLabel}</span>
+          <span class="ai-rank-badge${idx < 3 ? " primary" : ""}">${rankLabel}</span>
         </label>
         <div class="ai-order-btns">
           <button type="button" class="btn ai-order-btn ai-move-up" title="Đưa lên ưu tiên hơn" ${idx === 0 ? "disabled" : ""}>▲</button>

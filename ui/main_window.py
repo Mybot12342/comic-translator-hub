@@ -301,9 +301,9 @@ class MainWindow(QMainWindow):
             cb.setStyleSheet("font-weight: bold; font-size: 13px; color: #F8FAFC; border: none;")
             head.addWidget(cb)
 
-            rank_txt = "#1 Chính" if idx == 0 else f"#{idx + 1} Phụ"
-            rank_bg = "#14532D" if idx == 0 else "#1E3A8A"
-            rank_fg = "#86EFAC" if idx == 0 else "#93C5FD"
+            rank_txt = f"#{idx + 1} Chính" if idx < 3 else f"#{idx + 1} Phụ"
+            rank_bg = "#14532D" if idx < 3 else "#1E3A8A"
+            rank_fg = "#86EFAC" if idx < 3 else "#93C5FD"
             rank_lbl = QLabel(rank_txt)
             rank_lbl.setStyleSheet(f"background: {rank_bg}; color: {rank_fg}; font-size: 10px; font-weight: bold; padding: 2px 7px; border-radius: 9px; border: none;")
             head.addWidget(rank_lbl)

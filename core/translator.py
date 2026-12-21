@@ -174,8 +174,9 @@ _NO_MEDIA_RES_MODELS: set[str] = set()
 
 def _call_gemini_single(api_key: str, model: str, prompt: str, mime: str, img_b64: str, single_bubble: bool = False) -> tuple[str, int]:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    think_mode = _MODEL_THINKING_MODE.get(model, "level_minimal")
-    use_media_res = model not in _NO_MEDIA_RES_MODELS
+    is_gemma = model.lower().startswith("gemma-")
+    think_mode = "none" if is_gemma else _MODEL_THINKING_MODE.get(model, "level_minimal")
+    use_media_res = (not is_gemma) and (model not in _NO_MEDIA_RES_MODELS)
     gen_cfg: dict[str, Any] = {
         "temperature": 0.2,
         "responseMimeType": "application/json",
@@ -241,7 +242,15 @@ def _call_gemini_pool(cfg: AppConfig, prompt: str, mime: str, img_b64: str, sing
     if not api_key:
         raise TranslationError("Chưa nhập Gemini API Key trong tab Cài đặt.")
 
-    base_chain = list(dict.fromkeys([*(cfg.enabled_models or []), cfg.gemini_model, *FREE_GEMINI_MODELS]))
+    ordered_enabled = []
+    enabled_set = set(cfg.enabled_models or FREE_GEMINI_MODELS)
+    for m in (cfg.model_order or cfg.enabled_models or FREE_GEMINI_MODELS):
+        if m and m in enabled_set and m not in ordered_enabled:
+            ordered_enabled.append(m)
+    for m in (cfg.enabled_models or []):
+        if m and m not in ordered_enabled:
+            ordered_enabled.append(m)
+    base_chain = list(dict.fromkeys([*ordered_enabled, cfg.gemini_model, *FREE_GEMINI_MODELS]))
     limits = cfg.model_token_limits or {}
     usage = model_usage_today or {}
 

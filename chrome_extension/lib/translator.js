@@ -279,8 +279,22 @@ function buildModelChain(settings, preferredModel = "", exhaustedModels = new Se
     Array.isArray(settings.enabledModels) && settings.enabledModels.length > 0
       ? settings.enabledModels
       : FREE_MODEL_POOL;
+  const orderList =
+    Array.isArray(settings.modelOrder) && settings.modelOrder.length > 0
+      ? settings.modelOrder
+      : enabledList;
 
-  const primary = (preferredModel || settings.geminiModel || enabledList[0]).trim();
+  // Ordered enabled models: top 3 are primary, the rest are fallback
+  const orderedEnabled = [];
+  const enabledSet = new Set(enabledList);
+  for (const m of orderList) {
+    if (m && enabledSet.has(m) && !orderedEnabled.includes(m)) orderedEnabled.push(m);
+  }
+  for (const m of enabledList) {
+    if (m && !orderedEnabled.includes(m)) orderedEnabled.push(m);
+  }
+
+  const primary = (preferredModel || orderedEnabled[0] || settings.geminiModel || FREE_MODEL_POOL[0]).trim();
   const rawFallbacks = String(settings.geminiFallbackModel || "")
     .split(/[,;\n]+/)
     .map((s) => s.trim())
@@ -288,13 +302,13 @@ function buildModelChain(settings, preferredModel = "", exhaustedModels = new Se
 
   const seen = new Set();
   const chain = [];
-  // Priority 1: preferredModel + user's enabledModels
-  for (const m of [primary, ...enabledList, ...rawFallbacks]) {
+  // Priority 1: preferredModel (from top-3 primary pool), then orderedEnabled (top 3 -> fallback), then rawFallbacks
+  for (const m of [primary, ...orderedEnabled, ...rawFallbacks]) {
     if (!m || seen.has(m) || exhaustedModels.has(m)) continue;
     seen.add(m);
     chain.push(m);
   }
-  // Priority 2: always include remaining free AI Studio models as safety fallback if enabled ones hit 429
+  // Priority 2: remaining free pool models as last-resort safety fallback
   for (const m of FREE_MODEL_POOL) {
     if (!m || seen.has(m) || exhaustedModels.has(m)) continue;
     seen.add(m);
@@ -431,8 +445,9 @@ const _noMediaResModels = new Set();
 async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble = false) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
-  const thinkMode = _modelThinkingMode.get(model) || "level_minimal";
-  const useLowMedia = singleBubble && !_noMediaResModels.has(model);
+  const isGemma = /^gemma-/i.test(model);
+  const thinkMode = isGemma ? "none" : _modelThinkingMode.get(model) || "level_minimal";
+  const useMediaRes = !isGemma && !_noMediaResModels.has(model);
 
   const generationConfig = {
     temperature: 0.2,
@@ -444,7 +459,7 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
   } else if (thinkMode === "budget_zero") {
     generationConfig.thinkingConfig = { thinkingBudget: 0 };
   }
-  if (!_noMediaResModels.has(model)) {
+  if (useMediaRes) {
     generationConfig.mediaResolution = singleBubble ? "MEDIA_RESOLUTION_LOW" : "MEDIA_RESOLUTION_MEDIUM";
   }
 
@@ -466,7 +481,7 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
 
   const text = await res.text();
   if (res.status === 400) {
-    if (useLowMedia && /mediaResolution/i.test(text)) {
+    if (useMediaRes && /mediaResolution/i.test(text)) {
       _noMediaResModels.add(model);
       return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble);
     }
@@ -478,9 +493,13 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
       _modelThinkingMode.set(model, "none");
       return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble);
     }
-    if (useLowMedia) {
+    if (useMediaRes) {
       _noMediaResModels.add(model);
       return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble);
+    }
+    if (generationConfig.responseMimeType && /json|mime/i.test(text)) {
+      _noMediaResModels.add(model);
+      _modelThinkingMode.set(model, "none");
     }
   }
   if (res.status === 429 || text.includes("RESOURCE_EXHAUSTED")) {

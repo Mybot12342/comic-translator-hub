@@ -592,10 +592,24 @@
     let cachedCount = 0;
     let limitHit = false;
 
-    const workerModels =
+    const enabledRaw =
       Array.isArray(state.settings.enabledModels) && state.settings.enabledModels.length > 0
         ? state.settings.enabledModels
-        : [state.settings.geminiModel || "gemini-3.5-flash-lite", "gemini-helium", "gemini-4-hydrogen"];
+        : [state.settings.geminiModel || "gemma-4-31b-it", "gemma-4-26b-a4b-it", "gemini-3.5-flash-lite"];
+    const orderRaw =
+      Array.isArray(state.settings.modelOrder) && state.settings.modelOrder.length > 0
+        ? state.settings.modelOrder
+        : enabledRaw;
+    const enabledSet = new Set(enabledRaw);
+    const orderedEnabled = [];
+    for (const m of orderRaw) {
+      if (m && enabledSet.has(m) && !orderedEnabled.includes(m)) orderedEnabled.push(m);
+    }
+    for (const m of enabledRaw) {
+      if (m && !orderedEnabled.includes(m)) orderedEnabled.push(m);
+    }
+    // Use the top 3 models as the primary parallel pool; #4+ are automatic fallback only
+    const workerModels = orderedEnabled.slice(0, 3);
 
     try {
       // STEP 2: Fetch images in parallel batches of 5
@@ -742,7 +756,7 @@
       let translatedCount = 0;
       const transQueue = [...toTranslate];
 
-      const concurrency = Math.min(4, Math.max(1, workerModels.length), toTranslate.length);
+      const concurrency = Math.min(3, Math.max(1, workerModels.length), toTranslate.length);
       const transWorkers = Array.from({ length: concurrency }, async (_, workerIdx) => {
         if (workerIdx > 0) {
           // Stagger workers so they don't hit the same model at the exact same millisecond
