@@ -12,20 +12,103 @@ export class TranslationError extends Error {
   }
 }
 
+function extractBalancedJson(text) {
+  const start = text.indexOf("{");
+  if (start === -1) return "";
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escape = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) {
+        return text.slice(start, i + 1);
+      }
+    }
+  }
+  return text.slice(start);
+}
+
+function repairLooseJson(str) {
+  return str
+    // Remove trailing commas before } or ]
+    .replace(/,\s*([}\]])/g, "$1")
+    // Normalize smart quotes inside JSON values to single quotes when unescaped
+    .replace(/[\u201C\u201D]/g, "'");
+}
+
+function extractBubblesFallback(rawText) {
+  // Last-resort recovery when AI put an unescaped quote inside one bubble string
+  const bubbles = [];
+  const itemRe = /\{[^{}]*"box_2d"\s*:\s*\[([^\]]+)\][^{}]*"text_vi"\s*:\s*"([^"]*)"[^{}]*\}/g;
+  let m;
+  while ((m = itemRe.exec(rawText)) !== null) {
+    const coords = m[1].split(",").map((n) => Number(n.trim()));
+    if (coords.length === 4 && coords.every((n) => Number.isFinite(n))) {
+      const styleMatch = m[0].match(/"style"\s*:\s*"([^"]+)"/);
+      const bgMatch = m[0].match(/"bg_type"\s*:\s*"([^"]+)"/);
+      bubbles.push({
+        id: `rec_${bubbles.length + 1}`,
+        box_2d: coords,
+        style: styleMatch ? styleMatch[1] : "dialogue",
+        bg_type: bgMatch ? bgMatch[1] : "solid_bubble",
+        text_vi: m[2]
+      });
+    }
+  }
+  return bubbles;
+}
+
 function extractJson(rawText) {
   let text = String(rawText || "").trim();
   if (text.startsWith("```")) {
-    text = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
+    text = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
   }
+
+  // 1. Direct parse
   try {
     return JSON.parse(text);
   } catch {
-    const match = text.match(/\{[\s\S]*\}/);
-    if (match) {
-      return JSON.parse(match[0]);
-    }
-    throw new TranslationError("Không đọc được JSON hợp lệ từ phản hồi AI.");
+    // continue
   }
+
+  // 2. Balanced first JSON object (fixes "Unexpected non-whitespace character after JSON")
+  const balanced = extractBalancedJson(text);
+  if (balanced) {
+    try {
+      return JSON.parse(balanced);
+    } catch {
+      // continue
+    }
+    try {
+      return JSON.parse(repairLooseJson(balanced));
+    } catch {
+      // continue
+    }
+  }
+
+  // 3. Regex salvage individual bubbles (fixes unescaped quote inside one bubble)
+  const salvaged = extractBubblesFallback(text);
+  if (salvaged.length > 0) {
+    return { bubbles: salvaged, context_summary: "", glossary_updates: [] };
+  }
+
+  throw new TranslationError("Không đọc được JSON hợp lệ từ phản hồi AI.");
 }
 
 function buildAutoScanPrompt({ genre, readingOrder, sourceLang, glossary, prevContext, pageIndex, totalPages }) {
@@ -52,7 +135,7 @@ Tọa độ box_2d = [ymin,xmin,ymax,xmax] thang 0..1000: BẮT BUỘC ôm trọ
 style: "dialogue" | "action" | "skill" | "narration".
 bg_type: "solid_bubble" | "action_overlay" | "narration_box".
 
-Trả DUY NHẤT JSON:
+Trả DUY NHẤT JSON (dùng dấu nháy đơn ' bên trong lời thoại thay vì dấu nháy kép "):
 {"bubbles":[{"id":"1","box_2d":[y1,x1,y2,x2],"style":"dialogue","bg_type":"solid_bubble","text_vi":"..."}],"context_summary":"1 câu ngắn","glossary_updates":[]}`;
 }
 
