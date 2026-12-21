@@ -67,15 +67,15 @@
 
   function showStopNoticeModal({ title, message, level = "warn", confirmStop = false }) {
     return new Promise((resolve) => {
-      const root = ensureOverlayRoot();
+      document.querySelectorAll(".cth-modal-backdrop").forEach((el) => el.remove());
       const backdrop = document.createElement("div");
       backdrop.className = "cth-modal-backdrop";
       backdrop.style.cssText =
-        "position:fixed;inset:0;background:rgba(2,6,23,.68);z-index:2147483647;display:flex;align-items:center;justify-content:center;padding:16px;font-family:'Segoe UI',system-ui,sans-serif;";
+        "position:fixed;inset:0;background:rgba(2,6,23,.68);z-index:2147483647;display:flex;align-items:center;justify-content:center;padding:16px;font-family:'Segoe UI',system-ui,sans-serif;pointer-events:auto;";
       const accent = level === "error" ? "#ef4444" : "#f59e0b";
       const box = document.createElement("div");
       box.style.cssText =
-        `background:#0f172a;border:1px solid ${accent};border-radius:14px;max-width:420px;width:100%;padding:18px 20px;color:#f8fafc;box-shadow:0 20px 50px rgba(0,0,0,.55);`;
+        `background:#0f172a;border:1px solid ${accent};border-radius:14px;max-width:420px;width:100%;padding:18px 20px;color:#f8fafc;box-shadow:0 20px 50px rgba(0,0,0,.55);pointer-events:auto;`;
       box.innerHTML = `
         <div style="font-size:15px;font-weight:700;color:${accent};margin-bottom:8px;">${title}</div>
         <div style="font-size:13px;line-height:1.5;color:#cbd5e1;margin-bottom:14px;white-space:pre-line;">${message}</div>
@@ -85,14 +85,33 @@
         </div>
       `;
       backdrop.appendChild(box);
-      root.appendChild(backdrop);
+      document.body.appendChild(backdrop);
 
+      let closed = false;
+      const onKey = (e) => {
+        if (e.key === "Escape") close(true);
+      };
       const close = (shouldStop) => {
+        if (closed) return;
+        closed = true;
+        window.removeEventListener("keydown", onKey);
         backdrop.remove();
         resolve(shouldStop);
       };
-      box.querySelector('[data-act="stop"]')?.addEventListener("click", () => close(true));
-      box.querySelector('[data-act="continue"]')?.addEventListener("click", () => close(false));
+      window.addEventListener("keydown", onKey);
+      box.querySelector('[data-act="stop"]')?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        close(true);
+      });
+      box.querySelector('[data-act="continue"]')?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        close(false);
+      });
+      if (!confirmStop) {
+        backdrop.addEventListener("click", (e) => {
+          if (e.target === backdrop) close(true);
+        });
+      }
     });
   }
 
@@ -718,8 +737,14 @@
     for (const m of enabledRaw) {
       if (m && !orderedEnabled.includes(m)) orderedEnabled.push(m);
     }
-    // Use the top 3 models as the primary parallel pool; #4+ are automatic fallback only
-    const workerModels = orderedEnabled.slice(0, 3);
+    // Filter out already-exhausted models so workers only target healthy models with remaining RPD
+    const mqMap = state.quota?.modelQuotas || {};
+    const healthyOrdered = orderedEnabled.filter((m) => {
+      const mq = mqMap[m];
+      return !mq || (!mq.isReached && !mq.isDailyLocked);
+    });
+    // Use up to 3 healthy top models as the primary parallel pool; #4+ are automatic fallback only
+    const workerModels = (healthyOrdered.length ? healthyOrdered : orderedEnabled).slice(0, 3);
 
     try {
       // STEP 2: Fetch images in parallel batches of 5
@@ -1081,7 +1106,7 @@
     return state.settings.layoutMode || "auto";
   }
 
-  function computeEstimate(pages, mode, quota, cacheHits = {}) {
+  function computeEstimate(pages, mode, quota, cacheHits = {}, settings = {}) {
     let cachedCount = 0;
     let totalEstTokens = 0;
     let slicesTotal = 0;
@@ -1093,21 +1118,54 @@
       const img = p.img;
       const w = img.naturalWidth || img.getBoundingClientRect().width || 800;
       const h = img.naturalHeight || img.getBoundingClientRect().height || 1200;
-      const estSlices = mode === "long_strip" && h > 3200 && h / Math.max(1, w) > 3.2 ? Math.ceil(h / 2600) : 1;
+      const estSlices = mode === "long_strip" && h > 3400 && h / Math.max(1, w) > 3.2 ? Math.ceil(h / 3000) : 1;
       slicesTotal += estSlices;
-      // With compact JSON keys + thinkingLevel=minimal + MEDIA_RESOLUTION_MEDIUM + 640px JPEG: ~550 tokens/slice
+      // With compact JSON keys + 640px JPEG: ~550 tokens/slice
       totalEstTokens += estSlices * 550;
     }
     const uncachedPages = Math.max(0, pages.length - cachedCount);
-    const avgPerPage = uncachedPages > 0 ? Math.round(totalEstTokens / uncachedPages) : 780;
+    const estRpd = slicesTotal; // 1 API request (RPD) per uncached page or Long Strip slice
+    const avgPerPage = uncachedPages > 0 ? Math.round(totalEstTokens / uncachedPages) : 550;
+    const avgRpdPerPage = uncachedPages > 0 ? +(estRpd / uncachedPages).toFixed(1) : 1;
+
+    // Calculate real remaining RPD across enabled, non-exhausted models
+    const enabledSet = new Set(
+      Array.isArray(settings?.enabledModels) && settings.enabledModels.length
+        ? settings.enabledModels
+        : Object.keys(quota?.modelQuotas || {})
+    );
+    const modelList = Object.values(quota?.modelQuotas || {}).filter((mq) =>
+      enabledSet.size ? enabledSet.has(mq.model) : true
+    );
+    let remainingRpd = 0;
+    let readyModelsCount = 0;
+    for (const mq of modelList) {
+      if (!mq.isReached && !mq.isDailyLocked) {
+        const rem = Math.max(0, Number(mq.rpdLimit || 0) - Number(mq.usedRequests || 0));
+        remainingRpd += rem;
+        if (rem > 0) readyModelsCount++;
+      }
+    }
+    if (!modelList.length) {
+      remainingRpd = Math.max(0, Number(quota?.dailyRpdLimit || 0) - Number(quota?.usedRequests || 0));
+      readyModelsCount = remainingRpd > 0 ? 1 : 0;
+    }
+
     const remainingQuota = Math.max(0, (quota?.dailyTokenLimit || 0) - (quota?.usedTokens || 0));
-    const enough = remainingQuota >= totalEstTokens;
-    const maxPagesFit = avgPerPage > 0 ? Math.floor(remainingQuota / avgPerPage) : uncachedPages;
+    const enoughRpd = readyModelsCount > 0 && remainingRpd >= estRpd;
+    const enough = enoughRpd;
+    const maxPagesFit =
+      avgRpdPerPage > 0 ? Math.min(uncachedPages, Math.floor(remainingRpd / avgRpdPerPage)) : uncachedPages;
     return {
       totalPages: pages.length,
       cachedCount,
       uncachedPages,
       slicesTotal,
+      estRpd,
+      avgRpdPerPage,
+      remainingRpd,
+      readyModelsCount,
+      enoughRpd,
       avgPerPage,
       totalEstTokens,
       remainingQuota,
@@ -1124,13 +1182,15 @@
       const fmt = (n) => Number(n || 0).toLocaleString("vi-VN");
       const backdrop = document.createElement("div");
       backdrop.id = "cth-confirm-backdrop";
-      const statusHtml = est.enough
-        ? `<span style="color:#86efac;font-weight:700;">✓ Đủ hạn mức hôm nay</span>`
-        : `<span style="color:#fde68a;font-weight:700;">⚠ Vượt hạn mức (đủ khoảng ${est.maxPagesFit}/${est.uncachedPages} trang)</span>`;
+      const statusHtml = est.enoughRpd
+        ? `<span style="color:#86efac;font-weight:700;">✓ Đủ RPD hôm nay (${est.readyModelsCount} model sẵn sàng • tự giãn nhịp chống 429/503/400)</span>`
+        : est.readyModelsCount === 0
+          ? `<span style="color:#fca5a5;font-weight:700;">⛔ Các model đã hết RPD hôm nay — hãy đổi tài khoản hoặc chờ reset PT</span>`
+          : `<span style="color:#fde68a;font-weight:700;">⚠ Thiếu RPD (cần ${fmt(est.estRpd)}, chỉ còn ${fmt(est.remainingRpd)} — dịch được ~${est.maxPagesFit}/${est.uncachedPages} trang)</span>`;
 
       backdrop.innerHTML = `
         <div id="cth-confirm-modal">
-          <h3>📊 Dự đoán token trước khi dịch</h3>
+          <h3>📊 Dự đoán Token &amp; RPD trước khi dịch</h3>
           <div class="cth-est-card">
             <div style="display:flex;gap:6px;margin-bottom:8px;">
               <select id="cth-cfm-type" class="cth-select" style="flex:1;">
@@ -1150,14 +1210,15 @@
                 <option>Isekai / Chuyển sinh</option>
               </select>
             </div>
-            <div>• <b>Dịch toàn truyện (${est.totalPages} trang, ${est.cachedCount} cache = 0):</b> ~<b>${fmt(est.totalEstTokens)}</b> token</div>
-            <div>• <b>Trung bình 1 trang:</b> ~${fmt(est.avgPerPage)} token</div>
-            <div>• <b>Dịch từng khung riêng:</b> ~350 token / khung</div>
-            <div style="margin-top:4px;">• <b>Còn lại hôm nay:</b> ${fmt(est.remainingQuota)} token — ${statusHtml}</div>
+            <div>• <b>Toàn truyện (${est.totalPages} trang, ${est.cachedCount} cache = 0):</b> ~<b>${fmt(est.estRpd)} RPD</b> • ~<b>${fmt(est.totalEstTokens)}</b> token</div>
+            <div>• <b>Trung bình 1 trang:</b> ~${est.avgRpdPerPage} RPD • ~${fmt(est.avgPerPage)} token</div>
+            <div>• <b>Dịch từng khung riêng:</b> 1 RPD • ~350 token / khung</div>
+            <div style="margin-top:4px;">• <b>Còn lại hôm nay (PT):</b> <b>${fmt(est.remainingRpd)} RPD</b> (${fmt(est.remainingQuota)} tok)</div>
+            <div style="margin-top:3px;">${statusHtml}</div>
           </div>
           <div class="cth-est-actions">
-            <button class="cth-btn cth-btn-primary" id="cth-cfm-all">⚡ Dịch toàn truyện (~${fmt(est.totalEstTokens)} token)</button>
-            <button class="cth-btn" id="cth-cfm-single">⌖ Chuyển sang Dịch từng khung (~350/khung)</button>
+            <button class="cth-btn cth-btn-primary" id="cth-cfm-all">⚡ Dịch toàn truyện (~${fmt(est.estRpd)} RPD • ~${fmt(est.totalEstTokens)} tok)</button>
+            <button class="cth-btn" id="cth-cfm-single">⌖ Chuyển sang Dịch từng khung (1 RPD/khung)</button>
             <button class="cth-btn" id="cth-cfm-cancel" style="background:#334155;">Hủy</button>
           </div>
         </div>
@@ -1226,7 +1287,7 @@
         const cacheResp = urls.length
           ? await sendBg({ type: "GET_CACHED_PAGES", imageUrls: urls }).catch(() => ({ hits: {} }))
           : { hits: {} };
-        const est = computeEstimate(pages, mode, state.quota, cacheResp?.hits || {});
+        const est = computeEstimate(pages, mode, state.quota, cacheResp?.hits || {}, state.settings);
         const choice = await showPreTranslateModal(est);
         if (choice === "cancel") {
           setStatus("Đã hủy dịch.");
@@ -1676,7 +1737,7 @@
           : { hits: {} };
         const cacheHits = cacheResp?.hits || {};
 
-        const est = computeEstimate(pages, mode, quota, cacheHits);
+        const est = computeEstimate(pages, mode, quota, cacheHits, settings);
         sendResponse({ ok: true, mode, ...est });
       })();
       return true;
@@ -1717,12 +1778,12 @@
       sendResponse({ ok: true });
     } else if (msg.type === "CMD_SCRAPE_AISTUDIO_RATELIMIT") {
       if (location.hostname !== "aistudio.google.com") {
-        sendResponse({ ok: false, rows: [] });
+        sendResponse({ ok: false, rows: [], url: location.href });
         return false;
       }
       const parseCompactNum = (raw) => {
-        const s = String(raw || "").trim().replace(/,/g, "");
-        const m = s.match(/^(\d+(?:\.\d+)?)\s*([KMB])?$/i);
+        const s = String(raw || "").trim().replace(/,/g, "").replace(/\s+/g, "");
+        const m = s.match(/^(\d+(?:\.\d+)?)([KMB])?$/i);
         if (!m) return NaN;
         const val = parseFloat(m[1]);
         const unit = (m[2] || "").toUpperCase();
@@ -1731,25 +1792,82 @@
         if (unit === "B") return Math.round(val * 1000000000);
         return Math.round(val);
       };
+      const queryAllDeep = (selector, root = document) => {
+        const out = [];
+        try {
+          out.push(...root.querySelectorAll(selector));
+        } catch {}
+        const all = root.querySelectorAll ? root.querySelectorAll("*") : [];
+        for (const el of all) {
+          if (el.shadowRoot) {
+            out.push(...queryAllDeep(selector, el.shadowRoot));
+          }
+        }
+        return out;
+      };
+      const getCleanText = (el) => {
+        if (!el) return "";
+        const clone = el.cloneNode(true);
+        clone
+          .querySelectorAll("mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, [aria-hidden='true'], svg")
+          .forEach((n) => n.remove());
+        return String(clone.innerText || clone.textContent || "").replace(/\s+/g, " ").trim();
+      };
+      const ratioRe = /(\d[\d,]*(?:\.\d+)?\s*[KMB]?)\s*\/\s*(\d[\d,]*(?:\.\d+)?\s*[KMB]?|Unlimited|∞)/gi;
       const rows = [];
-      const rowEls = document.querySelectorAll("tr, [role='row'], mat-row");
+
+      // Pass 1: Standard & Angular Material table rows (including inside Shadow DOM)
+      const rowEls = queryAllDeep("tr, [role='row'], mat-row");
       for (const tr of rowEls) {
-        const txt = (tr.innerText || "").replace(/\s+/g, " ").trim();
+        const cells = tr.querySelectorAll("td, [role='cell'], [role='gridcell'], mat-cell");
+        const cellTexts = Array.from(cells).map((c) => getCleanText(c)).filter(Boolean);
+        const txt = cellTexts.length ? cellTexts.join("  ") : getCleanText(tr);
         if (!txt || !/\//.test(txt)) continue;
-        // Match pairs like "23 / 15", "26.32K / 250K", "319 / 500", "71 / 14.4K"
-        const ratios = [...txt.matchAll(/(\d+(?:\.\d+)?[KMB]?)\s*\/\s*(\d+(?:\.\d+)?[KMB]?)/gi)];
-        if (ratios.length < 3) continue;
-        // First cell text is the model display name
-        const firstCell = tr.querySelector("td, [role='cell'], mat-cell");
-        const name = (firstCell?.innerText || txt.split(/\s{2,}|\t/)[0] || "").trim();
+        const ratios = [...txt.matchAll(ratioRe)];
+        if (ratios.length < 1) continue;
+        let name = "";
+        for (const cTxt of cellTexts) {
+          if (!cTxt || /\//.test(cTxt) || /^(model|name|category|rpm|tpm|rpd|text-out models|other models|live api|multi-modal generative models)$/i.test(cTxt)) {
+            continue;
+          }
+          name = cTxt;
+          break;
+        }
+        if (!name) {
+          name = txt.split(/\s{2,}|\t/)[0].trim();
+        }
+        if (!name || /^(model|name|category|rpm|tpm|rpd)$/i.test(name)) continue;
+        // Prefer the RPD column (last ratio on the row)
         const rpdMatch = ratios[ratios.length - 1];
         const rpdUsed = parseCompactNum(rpdMatch[1]);
         const rpdLimit = parseCompactNum(rpdMatch[2]);
-        if (name && Number.isFinite(rpdUsed)) {
-          rows.push({ name, rpdUsed, rpdLimit: Number.isFinite(rpdLimit) ? rpdLimit : 0 });
+        if (Number.isFinite(rpdUsed)) {
+          rows.push({ name, rawText: txt.slice(0, 180), rpdUsed, rpdLimit: Number.isFinite(rpdLimit) ? rpdLimit : 0 });
         }
       }
-      sendResponse({ ok: true, rows });
+
+      // Pass 2: Fallback text-line scanner (handles custom div/flex/grid layouts)
+      if (!rows.length) {
+        const bodyText = String(document.body?.innerText || "");
+        const lines = bodyText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        const modelLineRe = /\b(gemma\s*4|gemini\s*(?:3\.5|3\.1|3\.8|3\.6|3(?:\.0)?|4|helium))\b/i;
+        for (let i = 0; i < lines.length; i++) {
+          if (!modelLineRe.test(lines[i])) continue;
+          const name = lines[i];
+          const windowText = lines.slice(i, Math.min(lines.length, i + 8)).join(" ");
+          const ratios = [...windowText.matchAll(ratioRe)];
+          if (!ratios.length) continue;
+          const capped = ratios.slice(0, 3);
+          const rpdMatch = capped[capped.length - 1];
+          const rpdUsed = parseCompactNum(rpdMatch[1]);
+          const rpdLimit = parseCompactNum(rpdMatch[2]);
+          if (Number.isFinite(rpdUsed)) {
+            rows.push({ name, rawText: windowText.slice(0, 180), rpdUsed, rpdLimit: Number.isFinite(rpdLimit) ? rpdLimit : 0 });
+          }
+        }
+      }
+
+      sendResponse({ ok: true, rows, url: location.href, rowElCount: rowEls.length });
     }
     return false;
   });

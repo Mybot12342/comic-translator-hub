@@ -400,6 +400,10 @@ class EditorView(QWidget):
         self.translate_btn.setText("Đang quét & dịch...")
         try:
             account_id = cfg.active_google_account_id or "default"
+            def _on_attempt(model_id: str) -> None:
+                self.db.record_usage(cfg.provider, model_id, 0, account_id=account_id)
+                self.usageUpdated.emit()
+
             translated_bubbles, new_summary, tokens, used_model = translate_page_bubbles(
                 cfg=cfg,
                 image_path=self.current_image_path,
@@ -410,10 +414,11 @@ class EditorView(QWidget):
                 glossary=glossary,
                 prev_context=self._get_prev_page_context(),
                 model_usage_today=self.db.get_rpd_today_by_model(account_id),
+                on_attempt=_on_attempt,
             )
             self.bubbles[:] = translated_bubbles
             self.context_edit.setPlainText(new_summary)
-            self.db.record_usage(cfg.provider, used_model, tokens, account_id=account_id)
+            self.db.record_usage(cfg.provider, used_model, tokens, account_id=account_id, tokens_only=True)
             self._save_current_page(context_summary=new_summary, translated=True)
             self.db.log_history(int(self.current_series["id"]), self.current_chapter_id, "Dịch 1 trang")
             self.canvas.refresh_bubbles()
@@ -453,6 +458,9 @@ class EditorView(QWidget):
         account_id = cfg.active_google_account_id or "default"
         model_usage_today = self.db.get_rpd_today_by_model(account_id)
 
+        def _on_chapter_attempt(model_id: str) -> None:
+            self.db.record_usage(cfg.provider, model_id, 0, account_id=account_id)
+
         try:
             workers = min(3, max(1, len(cfg.enabled_models or [])), len(pending))
             with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -465,6 +473,7 @@ class EditorView(QWidget):
                         order,
                         "",
                         model_usage_today,
+                        _on_chapter_attempt,
                     ): p
                     for p in pending
                 }
@@ -473,11 +482,12 @@ class EditorView(QWidget):
                     try:
                         bubbles, summary, tokens, model = fut.result()
                         self.db.save_page_bubbles(int(p["id"]), bubbles, context_summary=summary, translated=True)
-                        self.db.record_usage(cfg.provider, model, tokens, account_id=account_id)
+                        self.db.record_usage(cfg.provider, model, tokens, account_id=account_id, tokens_only=True)
                         total_tokens += tokens
                         done += 1
                     except Exception:
                         errors += 1
+                    self.usageUpdated.emit()
                     self.translate_all_btn.setText(f"Đang dịch {done}/{len(pending)}...")
                     QApplication.processEvents()
 

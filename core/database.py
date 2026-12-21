@@ -38,7 +38,7 @@ class Database:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path))
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         return conn
@@ -111,6 +111,7 @@ class Database:
                 ("is_manual", "INTEGER DEFAULT 0"),
                 ("manual_requests", "INTEGER DEFAULT 0"),
                 ("account_id", "TEXT DEFAULT 'default'"),
+                ("tokens_only", "INTEGER DEFAULT 0"),
             ):
                 if col_name not in cols:
                     conn.execute(f"ALTER TABLE usage_logs ADD COLUMN {col_name} {col_def}")
@@ -317,6 +318,7 @@ class Database:
         is_manual: int = 0,
         manual_requests: int = 0,
         account_id: str = "default",
+        tokens_only: bool = False,
     ) -> None:
         now = datetime.now()
         pt_day = ai_studio_day_key()
@@ -325,8 +327,8 @@ class Database:
             conn.execute(
                 """
                 INSERT INTO usage_logs
-                    (provider, model, tokens, prompt_tokens, candidates_tokens, thoughts_tokens, is_manual, manual_requests, account_id, day, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (provider, model, tokens, prompt_tokens, candidates_tokens, thoughts_tokens, is_manual, manual_requests, account_id, tokens_only, day, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     provider,
@@ -338,6 +340,7 @@ class Database:
                     1 if is_manual else 0,
                     max(0, int(manual_requests)),
                     acc,
+                    1 if tokens_only else 0,
                     pt_day,
                     now.strftime("%Y-%m-%d %H:%M:%S"),
                 ),
@@ -347,11 +350,15 @@ class Database:
         day = ai_studio_day_key()
         acc = account_id or "default"
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT is_manual, manual_requests FROM usage_logs WHERE day = ? AND COALESCE(account_id, 'default') = ?",
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(CASE WHEN is_manual = 1 THEN manual_requests WHEN COALESCE(tokens_only, 0) = 1 THEN 0 ELSE 1 END), 0) AS total
+                FROM usage_logs
+                WHERE day = ? AND COALESCE(account_id, 'default') = ?
+                """,
                 (day, acc),
-            ).fetchall()
-            return sum(int(r["manual_requests"] or 0) if r["is_manual"] else 1 for r in rows)
+            ).fetchone()
+            return int(row["total"]) if row else 0
 
     def get_tokens_today_by_model(self, account_id: str = "default") -> dict[str, int]:
         day = ai_studio_day_key()
@@ -369,7 +376,7 @@ class Database:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT model, COALESCE(SUM(CASE WHEN is_manual = 1 THEN manual_requests ELSE 1 END), 0) AS reqs
+                SELECT model, COALESCE(SUM(CASE WHEN is_manual = 1 THEN manual_requests WHEN COALESCE(tokens_only, 0) = 1 THEN 0 ELSE 1 END), 0) AS reqs
                 FROM usage_logs
                 WHERE day = ? AND COALESCE(account_id, 'default') = ?
                 GROUP BY model
@@ -391,8 +398,8 @@ class Database:
                     COALESCE(SUM(prompt_tokens), 0) AS prompt,
                     COALESCE(SUM(candidates_tokens), 0) AS candidates,
                     COALESCE(SUM(thoughts_tokens), 0) AS thoughts,
-                    COALESCE(SUM(CASE WHEN is_manual = 1 THEN manual_requests ELSE 1 END), 0) AS requests,
-                    COALESCE(SUM(CASE WHEN is_manual = 0 AND created_at >= ? THEN 1 ELSE 0 END), 0) AS rpm_60s,
+                    COALESCE(SUM(CASE WHEN is_manual = 1 THEN manual_requests WHEN COALESCE(tokens_only, 0) = 1 THEN 0 ELSE 1 END), 0) AS requests,
+                    COALESCE(SUM(CASE WHEN is_manual = 0 AND COALESCE(tokens_only, 0) = 0 AND created_at >= ? THEN 1 ELSE 0 END), 0) AS rpm_60s,
                     COALESCE(SUM(CASE WHEN is_manual = 0 AND created_at >= ? THEN tokens ELSE 0 END), 0) AS tpm_60s,
                     MAX(is_manual) AS has_manual
                 FROM usage_logs

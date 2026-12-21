@@ -686,18 +686,38 @@ document.getElementById("btn-open-aistudio-quota")?.addEventListener("click", ()
 });
 
 document.getElementById("btn-sync-aistudio-tab")?.addEventListener("click", async () => {
-  const msg = document.getElementById("ai-save-msg");
-  if (msg) msg.textContent = "Đang đọc bảng RPD từ tab aistudio.google.com/rate-limit...";
+  const btn = document.getElementById("btn-sync-aistudio-tab");
+  const msg = document.getElementById("ai-sync-msg") || document.getElementById("ai-save-msg");
+  const origLabel = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "⏳ Đang đọc bảng RPD từ tab AI Studio...";
+  }
+  if (msg) {
+    msg.style.color = "#93c5fd";
+    msg.textContent = "Đang kết nối tới tab aistudio.google.com/rate-limit...";
+  }
   try {
     const resp = await sendBg({ type: "SYNC_FROM_AISTUDIO_TAB" });
     renderQuota(resp.quota);
     renderAiModelsTab(currentSettings, resp.quota);
-    if (msg) msg.textContent = `✓ Đã đồng bộ chính xác RPD cho ${resp.syncedCount} model từ tab AI Studio!`;
-    setTimeout(() => {
-      if (msg) msg.textContent = "";
-    }, 4000);
+    const detail = Array.isArray(resp.syncedModels) && resp.syncedModels.length
+      ? " (" + resp.syncedModels.map((x) => `${x.model}: ${x.rpdUsed}`).join(", ") + ")"
+      : "";
+    if (msg) {
+      msg.style.color = "#86efac";
+      msg.textContent = `✓ Đã đồng bộ RPD cho ${resp.syncedCount} model từ tab AI Studio${detail}`;
+    }
   } catch (err) {
-    if (msg) msg.textContent = `⚠ ${err.message}`;
+    if (msg) {
+      msg.style.color = "#fca5a5";
+      msg.textContent = `⚠ ${err.message}`;
+    }
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origLabel || "🔄 Đồng bộ 1 chạm RPD từ tab AI Studio";
+    }
   }
 });
 
@@ -793,20 +813,27 @@ document.getElementById("btn-estimate")?.addEventListener("click", async () => {
   try {
     const r = await sendToActiveTab({ type: "CMD_ESTIMATE_TOKENS" });
     if (!r || !r.ok) {
-      msg.textContent = "Không quét được trang hiện tại để dự đoán token.";
+      msg.textContent = "Không quét được trang hiện tại để dự đoán token & RPD.";
       return;
     }
     const fmt = (n) => Number(n || 0).toLocaleString("vi-VN");
+    const enoughRpd = r.enoughRpd !== undefined ? r.enoughRpd : r.enough;
+    const estRpd = Number(r.estRpd ?? r.slicesTotal ?? r.uncachedPages ?? 0);
+    const remainingRpd = Number(r.remainingRpd ?? 0);
+    const readyModels = Number(r.readyModelsCount ?? 0);
     box.style.display = "block";
-    box.className = `quota-box${r.enough ? "" : " warn"}`;
-    const statusLine = r.enough
-      ? `<span style="color:#86efac;font-weight:700;">✓ Đủ hạn mức hôm nay</span>`
-      : `<span style="color:#fde68a;font-weight:700;">⚠ Vượt hạn mức (dịch được ~${r.maxPagesFit}/${r.uncachedPages} trang)</span>`;
+    box.className = `quota-box${enoughRpd ? "" : " warn"}`;
+    const statusLine = enoughRpd
+      ? `<span style="color:#86efac;font-weight:700;">✓ Đủ RPD (${readyModels} model sẵn sàng • tự giãn nhịp chống 429/503/400)</span>`
+      : readyModels === 0
+        ? `<span style="color:#fca5a5;font-weight:700;">⛔ Các model đã hết RPD hôm nay</span>`
+        : `<span style="color:#fde68a;font-weight:700;">⚠ Thiếu RPD (dịch được ~${r.maxPagesFit}/${r.uncachedPages} trang)</span>`;
     box.innerHTML = `
       <div style="font-size:11.5px;line-height:1.5;">
-        <div><b>1 trang:</b> ~${fmt(r.avgPerPage)} token</div>
-        <div><b>Toàn chap (${r.totalPages} trang, ${r.cachedCount} cache = 0):</b> ~${fmt(r.totalEstTokens)} token</div>
-        <div><b>Còn lại hôm nay:</b> ${fmt(r.remainingQuota)} token • ${statusLine}</div>
+        <div><b>1 trang:</b> ~${r.avgRpdPerPage || 1} RPD • ~${fmt(r.avgPerPage)} token</div>
+        <div><b>Toàn chap (${r.totalPages} trang, ${r.cachedCount} cache = 0):</b> ~<b>${fmt(estRpd)} RPD</b> • ~${fmt(r.totalEstTokens)} token</div>
+        <div><b>Còn lại hôm nay (PT):</b> <b>${fmt(remainingRpd)} RPD</b> (${fmt(r.remainingQuota)} tok)</div>
+        <div>${statusLine}</div>
       </div>
     `;
     msg.textContent = "";

@@ -50,6 +50,7 @@ class MainWindow(QMainWindow):
             lambda: self.cfg,
             self._on_overlay_tokens,
             usage_getter=lambda: self.db.get_rpd_today_by_model(self._active_account_id()),
+            on_request_attempt=self._on_overlay_attempt,
         )
         self.floating_bar = FloatingDesktopBar(
             self.overlay,
@@ -57,6 +58,7 @@ class MainWindow(QMainWindow):
             self._bring_hub_to_front,
             self._on_overlay_tokens,
             usage_getter=lambda: self.db.get_rpd_today_by_model(self._active_account_id()),
+            on_request_attempt=self._on_overlay_attempt,
         )
 
         central = QWidget()
@@ -622,12 +624,23 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def _on_overlay_attempt(self, model: str) -> None:
+        self.db.record_usage(
+            self.cfg.provider,
+            model or self.cfg.gemini_model,
+            0,
+            account_id=self._active_account_id(),
+        )
+        self._rebuild_ai_rows()
+        self._update_quota_badge()
+
     def _on_overlay_tokens(self, tokens: int, model: str) -> None:
         self.db.record_usage(
             self.cfg.provider,
             model or self.cfg.gemini_model,
             tokens,
             account_id=self._active_account_id(),
+            tokens_only=True,
         )
         self._rebuild_ai_rows()
         self._update_quota_badge()

@@ -226,16 +226,16 @@ def _call_gemini_single(
     if resp.status_code == 400:
         if use_media_res and "mediaResolution" in resp.text:
             _NO_MEDIA_RES_MODELS.add(model)
-            return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble)
+            return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble, on_attempt=on_attempt)
         if think_mode == "level_minimal":
             _MODEL_THINKING_MODE[model] = "budget_zero"
-            return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble)
+            return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble, on_attempt=on_attempt)
         if think_mode == "budget_zero":
             _MODEL_THINKING_MODE[model] = "none"
-            return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble)
+            return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble, on_attempt=on_attempt)
         if use_media_res:
             _NO_MEDIA_RES_MODELS.add(model)
-            return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble)
+            return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble, on_attempt=on_attempt)
 
     if resp.status_code == 429 or "RESOURCE_EXHAUSTED" in resp.text:
         raise QuotaExceededError(f"Model {model} chạm giới hạn miễn phí (429).")
@@ -257,7 +257,15 @@ def _call_gemini_single(
     return out_text, tokens
 
 
-def _call_gemini_pool(cfg: AppConfig, prompt: str, mime: str, img_b64: str, single_bubble: bool = False, model_usage_today: dict[str, int] | None = None) -> tuple[str, int, str]:
+def _call_gemini_pool(
+    cfg: AppConfig,
+    prompt: str,
+    mime: str,
+    img_b64: str,
+    single_bubble: bool = False,
+    model_usage_today: dict[str, int] | None = None,
+    on_attempt=None,
+) -> tuple[str, int, str]:
     api_key = cfg.gemini_api_key.strip()
     if not api_key:
         raise TranslationError("Chưa nhập Gemini API Key trong tab Cài đặt.")
@@ -297,7 +305,7 @@ def _call_gemini_pool(cfg: AppConfig, prompt: str, mime: str, img_b64: str, sing
         if _MODEL_COOLDOWN_UNTIL.get(model, 0) > now:
             continue
         try:
-            text, tokens = _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble)
+            text, tokens = _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble, on_attempt=on_attempt)
             return text, tokens, model
         except QuotaExceededError as exc:
             last_err = exc
@@ -318,6 +326,7 @@ def translate_full_screen_image(
     cfg: AppConfig,
     pil_image: Image.Image,
     model_usage_today: dict[str, int] | None = None,
+    on_attempt=None,
 ) -> tuple[list[dict[str, Any]], int, str]:
     """Auto-detect & translate all comic speech bubbles on a captured Windows screen."""
     mime, img_b64, orig_w, orig_h = _compress_image_to_base64(pil_image=pil_image, max_width=960, quality=74)
@@ -330,7 +339,7 @@ def translate_full_screen_image(
         'Trả DUY NHẤT JSON: {"bubbles":[{"id":"1","box_2d":[y1,x1,y2,x2],"text_vi":"..."}]}'
     )
     raw, tokens, model = _call_gemini_pool(
-        cfg, prompt, mime, img_b64, single_bubble=False, model_usage_today=model_usage_today
+        cfg, prompt, mime, img_b64, single_bubble=False, model_usage_today=model_usage_today, on_attempt=on_attempt
     )
     parsed = _extract_json_object(raw)
     out: list[dict[str, Any]] = []
@@ -360,6 +369,7 @@ def translate_single_overlay_image(
     cfg: AppConfig,
     pil_image: Image.Image,
     model_usage_today: dict[str, int] | None = None,
+    on_attempt=None,
 ) -> tuple[str, int, str]:
     """Translate a single screen-captured speech bubble image for the Windows Overlay mode."""
     mime, img_b64, _, _ = _compress_image_to_base64(pil_image=pil_image, max_width=384, quality=75)
@@ -368,7 +378,7 @@ def translate_single_overlay_image(
         'Trả JSON: {"text_vi":"..."}'
     )
     raw, tokens, model = _call_gemini_pool(
-        cfg, prompt, mime, img_b64, single_bubble=True, model_usage_today=model_usage_today
+        cfg, prompt, mime, img_b64, single_bubble=True, model_usage_today=model_usage_today, on_attempt=on_attempt
     )
     parsed = _extract_json_object(raw)
     text_vi = str(parsed.get("text_vi") or "").strip()
@@ -382,6 +392,7 @@ def auto_detect_and_translate_page(
     reading_order: str = "",
     prev_context: str = "",
     model_usage_today: dict[str, int] | None = None,
+    on_attempt=None,
 ) -> tuple[list[dict[str, Any]], str, int, str]:
     """Auto-detect all speech bubbles + translate into Vietnamese (compact JSON for ~50% fewer tokens)."""
     mime, img_b64, orig_w, orig_h = _compress_image_to_base64(image_path=image_path, max_width=640, quality=60)
@@ -396,7 +407,7 @@ def auto_detect_and_translate_page(
         'Chữ suy nghĩ nổi trên nền tối/xám (không có bong bóng viền kín) BẮT BUỘC dùng "g":"o".'
     )
     raw, tokens, model = _call_gemini_pool(
-        cfg, prompt, mime, img_b64, single_bubble=False, model_usage_today=model_usage_today
+        cfg, prompt, mime, img_b64, single_bubble=False, model_usage_today=model_usage_today, on_attempt=on_attempt
     )
     parsed = _extract_json_object(raw)
 
@@ -447,11 +458,18 @@ def translate_page_bubbles(
     glossary: list[dict[str, str]] | None = None,
     prev_context: str = "",
     model_usage_today: dict[str, int] | None = None,
+    on_attempt=None,
 ) -> tuple[list[dict[str, Any]], str, int, str]:
     """Translate manually drawn bubbles or auto-detect if none drawn."""
     if not bubbles:
         detected, summary, tokens, used_model = auto_detect_and_translate_page(
-            cfg, image_path, genre, reading_order, prev_context, model_usage_today=model_usage_today
+            cfg,
+            image_path,
+            genre,
+            reading_order,
+            prev_context,
+            model_usage_today=model_usage_today,
+            on_attempt=on_attempt,
         )
         return detected, summary, tokens, used_model
 
@@ -465,7 +483,7 @@ def translate_page_bubbles(
         f"Khung: {json.dumps(bubble_desc, ensure_ascii=False)}"
     )
     raw, tokens, used_model = _call_gemini_pool(
-        cfg, prompt, mime, img_b64, single_bubble=False, model_usage_today=model_usage_today
+        cfg, prompt, mime, img_b64, single_bubble=False, model_usage_today=model_usage_today, on_attempt=on_attempt
     )
     parsed = _extract_json_object(raw)
     items_by_id = {str(it.get("id")): it for it in parsed.get("items") or [] if isinstance(it, dict)}

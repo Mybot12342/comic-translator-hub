@@ -297,9 +297,10 @@ const FREE_MODEL_POOL = [
   "gemini-3-flash"
 ];
 
-// Per-model sliding 60s request history & cooldown timestamp
+// Per-model sliding 60s request history, cooldown timestamp, and last-sent pacing timestamp
 const _modelRequests = new Map();
 const _modelCooldownUntil = new Map();
+const _modelLastSentAt = new Map();
 
 function buildModelChain(settings, preferredModel = "", exhaustedModels = new Set()) {
   const enabledList =
@@ -329,13 +330,13 @@ function buildModelChain(settings, preferredModel = "", exhaustedModels = new Se
 
   const seen = new Set();
   const chain = [];
-  // Priority 1: preferredModel (from top-3 primary pool), then orderedEnabled (top 3 -> fallback), then rawFallbacks
-  for (const m of [primary, ...orderedEnabled, ...rawFallbacks]) {
+  // Priority 1: preferredModel (if enabled), then orderedEnabled (ignoring stale legacy fallback names not in enabledSet)
+  for (const m of [primary, ...orderedEnabled, ...rawFallbacks.filter((fb) => enabledSet.has(fb))]) {
     if (!m || seen.has(m) || exhaustedModels.has(m)) continue;
     seen.add(m);
     chain.push(m);
   }
-  // Priority 2: remaining free pool models as last-resort safety fallback
+  // Priority 2: remaining free pool models (only if not exhausted) as last-resort safety fallback
   for (const m of FREE_MODEL_POOL) {
     if (!m || seen.has(m) || exhaustedModels.has(m)) continue;
     seen.add(m);
@@ -345,10 +346,30 @@ function buildModelChain(settings, preferredModel = "", exhaustedModels = new Se
 }
 
 function getModelRpmCap(model) {
-  // Stay slightly below Google AI Studio Free Tier RPM limits so we don't trigger 429 bursts (e.g. 23/15 or 6/5)
-  if (/^gemma-4-/i.test(model)) return 28; // AI Studio cap: 30 RPM
-  if (model.includes("flash-lite")) return 13; // AI Studio cap: 15 RPM
-  return 4; // AI Studio cap: 5 RPM
+  // Conservative caps below Google AI Studio Free Tier limits so parallel workers never trigger 429 bursts
+  if (/^gemma-4-/i.test(model)) return 20; // AI Studio cap: 30 RPM (also keeps safely below 16K TPM)
+  if (model.includes("flash-lite")) return 11; // AI Studio cap: 15 RPM
+  return 3; // AI Studio cap: 5 RPM
+}
+
+function getModelMinGapMs(model) {
+  // Minimum spacing between requests to the SAME model to prevent burst 429/503
+  if (/^gemma-4-/i.test(model)) return 1800;
+  if (model.includes("flash-lite")) return 3500;
+  return 9500;
+}
+
+async function paceModelRequest(model) {
+  const gap = getModelMinGapMs(model);
+  const prev = _modelLastSentAt.get(model) || 0;
+  const now = Date.now();
+  const target = Math.max(now, prev + gap);
+  // Reserve the slot immediately so concurrent workers stagger cleanly instead of bursting together
+  _modelLastSentAt.set(model, target);
+  const waitMs = target - now;
+  if (waitMs > 0) {
+    await sleep(Math.min(waitMs, 10000));
+  }
 }
 
 function isModelCoolingDown(model) {
@@ -410,6 +431,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     }
     triedModels.push(model);
     try {
+      await paceModelRequest(model);
       recordModelRequest(model);
       return await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt);
     } catch (err) {
@@ -426,20 +448,25 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
         _modelCooldownUntil.set(model, Date.now() + 3600 * 1000);
         continue;
       }
+      if (err?.isBadRequest) {
+        // Model rejected payload with 400 even after stripping optional config -> park briefly & rotate
+        _modelCooldownUntil.set(model, Date.now() + 300 * 1000);
+        continue;
+      }
       if (err?.isEmptyOrBadJson) {
         // Model returned empty content (e.g. MAX_TOKENS eaten by thinking) or invalid JSON -> try next model in chain!
         continue;
       }
       if (err?.isOverloaded) {
-        // Rotate immediately on 503 / timeout / network blip instead of hammering the same overloaded model
-        _modelCooldownUntil.set(model, Date.now() + (err?.isTimeout ? 22000 : 25000));
+        // Rotate immediately on 503 / timeout / network blip; keep cooldown <= 14s so Pass 2 can safely recover when few models remain
+        _modelCooldownUntil.set(model, Date.now() + (err?.isTimeout ? 14000 : 12000));
         continue;
       }
       throw err;
     }
   }
 
-  // Pass 2: safely try up to 2 soonest-recovering models (<=22s, under MV3 idle cutoff) with full try/catch
+  // Pass 2: safely try up to 2 soonest-recovering models (<=22s, under MV3 idle cutoff) with jitter & full try/catch
   const sortedByCooldown = [...chain].sort(
     (a, b) => (_modelCooldownUntil.get(a) || 0) - (_modelCooldownUntil.get(b) || 0)
   );
@@ -447,8 +474,10 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     const until = _modelCooldownUntil.get(cand) || 0;
     const waitMs = until - Date.now();
     if (waitMs > 22000) break;
-    if (waitMs > 0) await sleep(Math.max(1000, waitMs));
+    const jitter = 800 + Math.floor(Math.random() * 1200);
+    await sleep(Math.min(22000, Math.max(1500, waitMs + jitter)));
     try {
+      await paceModelRequest(cand);
       recordModelRequest(cand);
       return await callGeminiSingle(apiKey, cand, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt);
     } catch (retryErr) {
@@ -459,7 +488,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
           dailyExhausted.push({ model: cand, reason: retryErr.dailyReason || "Chạm RPD Google AI Studio" });
         }
       } else {
-        _modelCooldownUntil.set(cand, Date.now() + 25000);
+        _modelCooldownUntil.set(cand, Date.now() + 35000);
       }
     }
   }
@@ -475,9 +504,10 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
   throw finalErr;
 }
 
-// Per-model learned thinking mode: "level_minimal" -> "budget_zero" -> "none" (persisted across MV3 SW restarts!)
+// Per-model learned capabilities (persisted across MV3 SW restarts to prevent repeat 400 errors!)
 const _modelThinkingMode = new Map();
 const _noMediaResModels = new Set();
+const _noJsonMimeModels = new Set();
 let _capsHydrated = false;
 
 async function hydrateModelCapabilities() {
@@ -494,6 +524,9 @@ async function hydrateModelCapabilities() {
       if (Array.isArray(modelCapabilitiesCache.noMediaRes)) {
         for (const m of modelCapabilitiesCache.noMediaRes) _noMediaResModels.add(m);
       }
+      if (Array.isArray(modelCapabilitiesCache.noJsonMime)) {
+        for (const m of modelCapabilitiesCache.noJsonMime) _noJsonMimeModels.add(m);
+      }
     }
   } catch {
     // non-fatal
@@ -506,7 +539,8 @@ function persistModelCapabilities() {
       chrome.storage.local.set({
         modelCapabilitiesCache: {
           thinkingMode: Object.fromEntries(_modelThinkingMode.entries()),
-          noMediaRes: Array.from(_noMediaResModels)
+          noMediaRes: Array.from(_noMediaResModels),
+          noJsonMime: Array.from(_noJsonMimeModels)
         }
       }).catch(() => {});
     }
@@ -516,16 +550,20 @@ function persistModelCapabilities() {
 }
 
 async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble = false, onRawUsage = null, onRequestAttempt = null) {
+  if (!base64Data || typeof base64Data !== "string") {
+    throw new TranslationError("Dữ liệu ảnh trống, bỏ qua để tránh lỗi 400.");
+  }
+  const safeMime = /^image\/(jpeg|png|webp|gif)$/i.test(String(mimeType || "")) ? mimeType : "image/jpeg";
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
   const isGemma = /^gemma-/i.test(model);
-  // Try level_minimal -> budget_zero -> none for ALL models (including Gemma 4) to slash thinking latency!
-  const thinkMode = _modelThinkingMode.get(model) || "level_minimal";
+  // Gemma 4 does not accept thinkingConfig on v1beta -> default straight to "none" so we NEVER waste a 400 request!
+  const thinkMode = _modelThinkingMode.get(model) || (isGemma ? "none" : "level_minimal");
   const useMediaRes = !isGemma && !_noMediaResModels.has(model);
+  const useJsonMime = !_noJsonMimeModels.has(model);
 
   const generationConfig = {
     temperature: 0.2,
-    responseMimeType: "application/json",
     // Tighter output cap keeps Gemma 4 snappy while leaving enough room for full JSON
     maxOutputTokens: isGemma
       ? thinkMode === "none"
@@ -535,6 +573,9 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
         ? 320
         : 1200
   };
+  if (useJsonMime) {
+    generationConfig.responseMimeType = "application/json";
+  }
   if (thinkMode === "level_minimal") {
     generationConfig.thinkingConfig = { thinkingLevel: "minimal" };
   } else if (thinkMode === "budget_zero") {
@@ -568,7 +609,7 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
           {
             parts: [
               { text: prompt },
-              { inline_data: { mime_type: mimeType, data: base64Data } }
+              { inline_data: { mime_type: safeMime, data: base64Data } }
             ]
           }
         ],
@@ -611,11 +652,14 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
       persistModelCapabilities();
       return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt);
     }
-    if (generationConfig.responseMimeType && /json|mime/i.test(text)) {
-      _noMediaResModels.add(model);
-      _modelThinkingMode.set(model, "none");
+    if (useJsonMime && /json|mime/i.test(text)) {
+      _noJsonMimeModels.add(model);
       persistModelCapabilities();
+      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt);
     }
+    const badReqErr = new TranslationError(`Model ${model} từ chối yêu cầu (400), tự chuyển model khác...`);
+    badReqErr.isBadRequest = true;
+    throw badReqErr;
   }
   if (res.status === 429 || text.includes("RESOURCE_EXHAUSTED")) {
     const isZeroQuota = /limit:\s*0\b|quota.*0\b/i.test(text);

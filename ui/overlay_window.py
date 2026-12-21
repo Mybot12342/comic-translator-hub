@@ -23,6 +23,7 @@ def _pixmap_to_pil(pixmap) -> Image.Image:
 class _TranslateWorker(QThread):
     finishedOk = Signal(str, int, str)
     failed = Signal(str)
+    requestAttempt = Signal(str)
 
     def __init__(self, cfg: AppConfig, pil_img: Image.Image, model_usage_today: dict[str, int] | None = None) -> None:
         super().__init__()
@@ -33,7 +34,10 @@ class _TranslateWorker(QThread):
     def run(self) -> None:
         try:
             text_vi, tokens, model = translate_single_overlay_image(
-                self._cfg, self._pil_img, model_usage_today=self._model_usage_today
+                self._cfg,
+                self._pil_img,
+                model_usage_today=self._model_usage_today,
+                on_attempt=self.requestAttempt.emit,
             )
             self.finishedOk.emit(text_vi, tokens, model)
         except Exception as exc:
@@ -127,11 +131,13 @@ class ScreenOverlaySelector(QWidget):
         cfg_getter: Callable[[], AppConfig],
         on_tokens_used: Callable[[int, str], None] | None = None,
         usage_getter: Callable[[], dict[str, int]] | None = None,
+        on_request_attempt: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__()
         self._get_cfg = cfg_getter
         self._on_tokens_used = on_tokens_used
         self._get_usage = usage_getter
+        self._on_request_attempt = on_request_attempt
         self._origin: QPoint | None = None
         self._current: QPoint | None = None
         self._bubbles: list[FloatingOverlayBubble] = []
@@ -214,6 +220,8 @@ class ScreenOverlaySelector(QWidget):
 
         usage_today = self._get_usage() if self._get_usage else None
         worker = _TranslateWorker(self._get_cfg(), pil_img, model_usage_today=usage_today)
+        if self._on_request_attempt:
+            worker.requestAttempt.connect(self._on_request_attempt)
         worker.finishedOk.connect(lambda txt, tok, mod, b=bubble: self._handle_done(b, txt, tok, mod))
         worker.failed.connect(lambda err, b=bubble: b.set_error(err))
         self._workers.append(worker)
@@ -233,6 +241,7 @@ class ScreenOverlaySelector(QWidget):
 class _FullScreenWorker(QThread):
     finishedOk = Signal(list, int, str)
     failed = Signal(str)
+    requestAttempt = Signal(str)
 
     def __init__(self, cfg: AppConfig, pil_img: Image.Image, model_usage_today: dict[str, int] | None = None) -> None:
         super().__init__()
@@ -243,7 +252,10 @@ class _FullScreenWorker(QThread):
     def run(self) -> None:
         try:
             bubbles, tokens, model = translate_full_screen_image(
-                self._cfg, self._pil_img, model_usage_today=self._model_usage_today
+                self._cfg,
+                self._pil_img,
+                model_usage_today=self._model_usage_today,
+                on_attempt=self.requestAttempt.emit,
             )
             self.finishedOk.emit(bubbles, tokens, model)
         except Exception as exc:
@@ -260,6 +272,7 @@ class FloatingDesktopBar(QWidget):
         on_open_hub: Callable[[], None],
         on_tokens_used: Callable[[int, str], None] | None = None,
         usage_getter: Callable[[], dict[str, int]] | None = None,
+        on_request_attempt: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__()
         self._selector = selector
@@ -267,6 +280,7 @@ class FloatingDesktopBar(QWidget):
         self._on_open_hub = on_open_hub
         self._on_tokens_used = on_tokens_used
         self._get_usage = usage_getter
+        self._on_request_attempt = on_request_attempt
         self._drag_offset: QPoint | None = None
         self._bubbles_visible = True
         self._workers: list[_FullScreenWorker] = []
@@ -364,6 +378,8 @@ class FloatingDesktopBar(QWidget):
         self.full_btn.setText("Đang dịch...")
         usage_today = self._get_usage() if self._get_usage else None
         worker = _FullScreenWorker(self._get_cfg(), pil_img, model_usage_today=usage_today)
+        if self._on_request_attempt:
+            worker.requestAttempt.connect(self._on_request_attempt)
         worker.finishedOk.connect(self._on_full_done)
         worker.failed.connect(self._on_full_err)
         self._workers.append(worker)

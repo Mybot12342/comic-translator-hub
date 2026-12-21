@@ -181,15 +181,15 @@ async function handleMessage(msg, sender) {
       const settings = await getSettings();
       const tabs = await chrome.tabs.query({ url: "https://aistudio.google.com/*" });
       const targetTab =
-        tabs.find((t) => String(t.url || "").includes("rate-limit")) ||
+        tabs.find((t) => /rate-limit|usage|quota/i.test(String(t.url || ""))) ||
         tabs[0];
       if (!targetTab?.id) {
-        throw new Error("Chưa thấy tab aistudio.google.com/rate-limit đang mở. Hãy bấm nút mở AI Studio phía trên trước rồi thử lại.");
+        throw new Error("Chưa thấy tab aistudio.google.com/rate-limit đang mở. Hãy bấm nút 'Mở bảng Rate Limit trên Google AI Studio' phía trên trước rồi thử lại.");
       }
       const scrape = await new Promise((resolve, reject) => {
         chrome.tabs.sendMessage(targetTab.id, { type: "CMD_SCRAPE_AISTUDIO_RATELIMIT" }, (resp) => {
           if (chrome.runtime.lastError) {
-            reject(new Error("Hãy tải lại (F5) tab aistudio.google.com/rate-limit rồi bấm đồng bộ lại nhé!"));
+            reject(new Error("Tab AI Studio chưa kết nối với Extension. Hãy chuyển sang tab aistudio.google.com/rate-limit, bấm F5 tải lại trang, chờ bảng hiện ra rồi bấm Đồng bộ lại!"));
             return;
           }
           resolve(resp);
@@ -197,29 +197,35 @@ async function handleMessage(msg, sender) {
       });
       const rows = Array.isArray(scrape?.rows) ? scrape.rows : [];
       if (!rows.length) {
-        throw new Error("Không tìm thấy bảng RPD trên tab AI Studio. Hãy mở đúng mục Rate Limits (aistudio.google.com/rate-limit) và chờ bảng tải xong.");
+        throw new Error(`Không tìm thấy bảng RPD trên tab AI Studio (${scrape?.url || targetTab.url || ""}). Hãy mở đúng trang Rate Limits (aistudio.google.com/rate-limit) và chờ bảng tải xong.`);
       }
 
-      const nameToId = {
-        "gemma 4 31b": "gemma-4-31b-it",
-        "gemma 4 31b it": "gemma-4-31b-it",
-        "gemma 4 26b": "gemma-4-26b-a4b-it",
-        "gemma 4 26b a4b it": "gemma-4-26b-a4b-it",
-        "gemini 3.5 flash lite": "gemini-3.5-flash-lite",
-        "gemini 3.1 flash lite": "gemini-3.1-flash-lite",
-        "gemini helium": "gemini-helium",
-        "gemini 4 hydrogen": "gemini-4-hydrogen",
-        "gemini 3.8 flash": "gemini-3.8-flash",
-        "gemini 3.6 flash": "gemini-3.6-flash",
-        "gemini 3 flash": "gemini-3-flash"
+      const matchAiStudioModelId = (rawName) => {
+        const norm = String(rawName || "")
+          .toLowerCase()
+          .replace(/[-_]+/g, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (!norm) return "";
+        if (/gemma\s*4\s*31b/.test(norm)) return "gemma-4-31b-it";
+        if (/gemma\s*4\s*26b/.test(norm)) return "gemma-4-26b-a4b-it";
+        if (/gemini\s*3\.5\s*flash\s*lite/.test(norm)) return "gemini-3.5-flash-lite";
+        if (/gemini\s*3\.1\s*flash\s*lite/.test(norm)) return "gemini-3.1-flash-lite";
+        if (/gemini\s*helium/.test(norm)) return "gemini-helium";
+        if (/gemini\s*4\s*hydrogen/.test(norm)) return "gemini-4-hydrogen";
+        if (/gemini\s*3\.8\s*flash/.test(norm)) return "gemini-3.8-flash";
+        if (/gemini\s*3\.6\s*flash/.test(norm)) return "gemini-3.6-flash";
+        if (/gemini\s*3(?:\.0)?\s*flash(?!\s*lite)/.test(norm)) return "gemini-3-flash";
+        return "";
       };
 
       const quotaBefore = await getQuotaStatus(settings, getTpmSnapshot());
-      let syncedCount = 0;
+      const syncedModels = [];
+      const syncedIds = new Set();
       for (const row of rows) {
-        const key = String(row.name || "").trim().toLowerCase().replace(/\s+/g, " ");
-        const modelId = nameToId[key];
-        if (!modelId) continue;
+        const modelId = matchAiStudioModelId(row.name) || matchAiStudioModelId(row.rawText);
+        if (!modelId || syncedIds.has(modelId)) continue;
+        syncedIds.add(modelId);
         const cur = quotaBefore.modelQuotas?.[modelId];
         const rpdUsed = Math.max(0, Math.round(Number(row.rpdUsed) || 0));
         const rpdLimit = Number(cur?.rpdLimit || 20);
@@ -228,13 +234,15 @@ async function handleMessage(msg, sender) {
           usedRequests: rpdUsed,
           clearLock: rpdUsed < rpdLimit
         });
-        syncedCount++;
+        syncedModels.push({ model: modelId, rpdUsed });
       }
-      if (!syncedCount) {
-        throw new Error("Không khớp được tên model nào trong bảng Rate Limits của AI Studio.");
+      if (!syncedModels.length) {
+        const sample = rows.slice(0, 4).map((r) => r.name).join(", ");
+        throw new Error(`Đọc được ${rows.length} dòng (${sample}) nhưng chưa khớp tên model nào trong danh sách.`);
       }
       return {
-        syncedCount,
+        syncedCount: syncedModels.length,
+        syncedModels,
         quota: await getQuotaStatus(settings, getTpmSnapshot())
       };
     }
@@ -502,16 +510,20 @@ async function handleMessage(msg, sender) {
         ? await fetchImageAsBase64(inlineDataUrl)
         : await fetchImageAsBase64(imageUrl, refUrl);
 
-      // 4. Proactively skip models whose daily RPD >= 90% or whose 60-second RPM/TPM window is currently full
+      // 4. Proactively skip models whose daily RPD >= 90% or whose 60-second RPM/TPM window is near cap (prevents 429!)
       const modelQuotasList = Object.values(quotaBefore.modelQuotas || {});
+      const isNearMinuteCap = (mq) =>
+        mq.isMinuteBusy ||
+        Number(mq.rpmUsed || 0) >= Math.max(1, Number(mq.rpmLimit || 5) - 1) ||
+        Number(mq.tpmPercent || 0) >= 80;
       const exhaustedModels = new Set(
         modelQuotasList
-          .filter((mq) => mq.isReached || mq.rpdPercent >= 90 || mq.isMinuteBusy)
+          .filter((mq) => mq.isReached || mq.rpdPercent >= 90 || isNearMinuteCap(mq))
           .map((mq) => mq.model)
       );
       // If EVERY model is >= 90% RPD / minute-busy (but not yet 100% daily RPD), still allow trying non-reached ones
       const hasAnyAvailable = modelQuotasList.some(
-        (mq) => !mq.isReached && mq.rpdPercent < 90 && !mq.isMinuteBusy
+        (mq) => !mq.isReached && mq.rpdPercent < 90 && !isNearMinuteCap(mq)
       );
       if (!hasAnyAvailable) {
         for (const mq of modelQuotasList) {
