@@ -134,8 +134,8 @@
       return total > 0 && dark / total > 0.55;
     };
 
-    const maxPadX = Math.max(8, Math.round(w * 0.18));
-    const maxPadY = Math.max(6, Math.round(h * 0.12));
+    const maxPadX = Math.max(4, Math.round(w * 0.08));
+    const maxPadY = Math.max(4, Math.round(h * 0.06));
 
     let x1 = Math.max(0, Math.floor(x));
     let x2 = Math.min(imgW - 1, Math.ceil(x + w));
@@ -177,13 +177,16 @@
     ctx.closePath();
   }
 
-  function drawCleanSolidBubble(ctx, x, y, w, h, r, g, b) {
-    // Solid interior fill with crisp rounded corners so 100% of original letters disappear cleanly
+  function drawCleanSolidBubble(ctx, x, y, w, h, r, g, b, luma) {
+    // Keep white manga bubbles crisp white instead of tinted gray from anti-aliased lines
+    const fr = luma >= 210 ? 255 : r;
+    const fg = luma >= 210 ? 255 : g;
+    const fb = luma >= 210 ? 255 : b;
     ctx.save();
-    drawRoundedRect(ctx, x, y, w, h, Math.min(w, h) * 0.28);
-    ctx.fillStyle = `rgb(${r},${g},${b})`;
-    ctx.shadowColor = `rgba(${r},${g},${b},0.9)`;
-    ctx.shadowBlur = 3;
+    drawRoundedRect(ctx, x, y, w, h, Math.min(w, h) * 0.24);
+    ctx.fillStyle = `rgb(${fr},${fg},${fb})`;
+    ctx.shadowColor = `rgba(${fr},${fg},${fb},0.9)`;
+    ctx.shadowBlur = 2;
     ctx.fill();
     ctx.restore();
   }
@@ -295,15 +298,19 @@
     return lines.length ? lines : [text];
   }
 
-  function fitTextToBox(ctx, text, spec, maxW, maxH, globalScale = 1.0, bubbleScale = 1.0) {
+  function fitTextToBox(ctx, text, spec, maxW, maxH, globalScale = 1.0, bubbleScale = 1.0, imgW = 900) {
+    // Manga-proportioned cap so short lines like "RA LÀ VẬY..." never blow up giant
+    const pageCap = Math.max(16, Math.min(34, Math.round(imgW * 0.03)));
+    const areaEstimate = Math.round(Math.sqrt((maxW * maxH) / Math.max(10, text.length * 0.95)) * 0.78);
     const startSize = Math.max(
-      11,
-      Math.min(72, Math.round(Math.sqrt((maxW * maxH) / Math.max(8, text.length * 0.62)) * 1.1 * globalScale * bubbleScale))
+      10,
+      Math.min(pageCap, areaEstimate) * globalScale * bubbleScale
     );
+    const roundedStart = Math.max(10, Math.round(startSize));
     const minSize = 9;
 
     let best = { size: minSize, lines: [text], lineH: Math.round(minSize * spec.lineHeightRatio) };
-    for (let size = startSize; size >= minSize; size--) {
+    for (let size = roundedStart; size >= minSize; size--) {
       ctx.font = makeFontString(spec, size);
       const lines = wrapLines(ctx, text, maxW);
       const lineH = size * spec.lineHeightRatio;
@@ -376,19 +383,19 @@
         ctx.fill();
         ctx.restore();
       } else {
-        drawCleanSolidBubble(ctx, box.x, box.y, box.w, box.h, bg.r, bg.g, bg.b);
+        drawCleanSolidBubble(ctx, box.x, box.y, box.w, box.h, bg.r, bg.g, bg.b, bg.luma);
       }
 
       // 2. Render crisp Vietnamese text centered inside the CLEANED bubble box
       const spec = pickFontSpec(b, settings);
       const displayText = spec.uppercase || b.uppercase ? rawText.toLocaleUpperCase("vi-VN") : rawText;
 
-      const padX = bgType === "solid_bubble" ? box.w * 0.08 : box.w * 0.04;
-      const padY = bgType === "solid_bubble" ? box.h * 0.08 : box.h * 0.04;
+      const padX = bgType === "solid_bubble" ? box.w * 0.14 : box.w * 0.06;
+      const padY = bgType === "solid_bubble" ? box.h * 0.14 : box.h * 0.06;
       const maxW = Math.max(24, box.w - padX * 2);
       const maxH = Math.max(20, box.h - padY * 2);
 
-      const fitted = fitTextToBox(ctx, displayText, spec, maxW, maxH, globalScale, Number(b.font_scale || 1.0));
+      const fitted = fitTextToBox(ctx, displayText, spec, maxW, maxH, globalScale, Number(b.font_scale || 1.0), imgW);
 
       ctx.save();
       ctx.font = makeFontString(spec, fitted.size);
