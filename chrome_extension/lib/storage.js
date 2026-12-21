@@ -25,6 +25,7 @@ export const DEFAULT_SETTINGS = {
   openaiModel: "gpt-4o-mini",
   dailyTokenLimit: 750000,
   warnThresholdPercent: 80,
+  comicType: "manga", // "manga" | "manhwa" | "manhua" | "comic"
   readingOrder: "RTL", // "RTL" | "LTR"
   layoutMode: "auto", // "auto" | "single" | "double" | "wide_strip" | "long_strip"
   defaultGenre: "Hành động / Fantasy",

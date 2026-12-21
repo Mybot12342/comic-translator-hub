@@ -350,6 +350,7 @@ async function handleMessage(msg, sender) {
         settings,
         mimeType: img.mimeType,
         base64Data: img.base64,
+        comicType: settings.comicType || "manga",
         genre: settings.defaultGenre,
         readingOrder: settings.readingOrder,
         sourceLang: settings.sourceLang,

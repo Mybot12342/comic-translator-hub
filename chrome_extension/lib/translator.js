@@ -111,7 +111,14 @@ function extractJson(rawText) {
   throw new TranslationError("Không đọc được JSON hợp lệ từ phản hồi AI.");
 }
 
-function buildAutoScanPrompt({ genre, readingOrder, sourceLang, glossary, prevContext, pageIndex, totalPages }) {
+const COMIC_TYPE_HINTS = {
+  manga: "Manga Nhật (xưng hô tự nhiên kiểu Nhật: cậu/tớ, anh/em, tôi/cậu, senpai/đàn anh, giữ tên riêng Nhật)",
+  manhwa: "Manhwa Hàn (văn phong hiện đại/thợ săn/học đường Hàn: anh/em, cậu/tôi, tiền bối, giữ tên Hàn/hệ thống)",
+  manhua: "Manhua Trung (văn phong Trung/tu tiên/đô thị: ta/ngươi, huynh/đệ, sư huynh, bản tọa, giữ thuật ngữ tu luyện)",
+  comic: "Comic Âu Mỹ (văn phong thoại tự nhiên, ngắn gọn, hiện đại)"
+};
+
+function buildAutoScanPrompt({ comicType, genre, readingOrder, sourceLang, glossary, prevContext, pageIndex, totalPages }) {
   // Cap glossary & context tightly to save input tokens
   const glossaryLines = (glossary || [])
     .filter((g) => g.source && g.target)
@@ -121,8 +128,9 @@ function buildAutoScanPrompt({ genre, readingOrder, sourceLang, glossary, prevCo
 
   const shortCtx = String(prevContext || "").slice(0, 140);
   const orderLabel = readingOrder === "RTL" ? "Phải→Trái" : "Trái→Phải";
+  const typeHint = COMIC_TYPE_HINTS[comicType] || COMIC_TYPE_HINTS.manga;
 
-  return `Dịch TOÀN BỘ lời thoại trong trang truyện tranh sang TIẾNG VIỆT (${genre}, nguồn ${sourceLang}, đọc ${orderLabel}, trang ${pageIndex}/${totalPages}).
+  return `Dịch TOÀN BỘ lời thoại trong trang truyện tranh sang TIẾNG VIỆT (${typeHint}; thể loại: ${genre}; nguồn ${sourceLang}; đọc ${orderLabel}; trang ${pageIndex}/${totalPages}).
 Ngữ cảnh trước: ${shortCtx || "Trang đầu"}.
 Xưng hô/tên: ${glossaryLines || "Tự giữ nhất quán"}.
 
@@ -179,6 +187,7 @@ export async function translateComicImage({
   settings,
   mimeType,
   base64Data,
+  comicType,
   genre,
   readingOrder,
   sourceLang,
@@ -190,6 +199,7 @@ export async function translateComicImage({
   exhaustedModels = new Set()
 }) {
   const prompt = buildAutoScanPrompt({
+    comicType: comicType || settings.comicType || "manga",
     genre: genre || settings.defaultGenre,
     readingOrder: readingOrder || settings.readingOrder,
     sourceLang: sourceLang || settings.sourceLang,

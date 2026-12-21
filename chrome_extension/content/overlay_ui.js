@@ -960,6 +960,24 @@
         <div id="cth-confirm-modal">
           <h3>📊 Dự đoán token trước khi dịch</h3>
           <div class="cth-est-card">
+            <div style="display:flex;gap:6px;margin-bottom:8px;">
+              <select id="cth-cfm-type" class="cth-select" style="flex:1;">
+                <option value="manga">Manga (Nhật)</option>
+                <option value="manhwa">Manhwa (Hàn)</option>
+                <option value="manhua">Manhua (Trung)</option>
+                <option value="comic">Comic (Âu Mỹ)</option>
+              </select>
+              <select id="cth-cfm-genre" class="cth-select" style="flex:1.2;">
+                <option>Hành động / Fantasy</option>
+                <option>Học đường / Đời thường</option>
+                <option>Tiên hiệp / Tu tiên</option>
+                <option>Đô thị / Hệ thống / Thợ săn</option>
+                <option>Hài hước</option>
+                <option>Lãng mạn / Ngôn tình</option>
+                <option>Kinh dị / Trinh thám</option>
+                <option>Isekai / Chuyển sinh</option>
+              </select>
+            </div>
             <div>• <b>Dịch toàn truyện (${est.totalPages} trang, ${est.cachedCount} cache = 0):</b> ~<b>${fmt(est.totalEstTokens)}</b> token</div>
             <div>• <b>Trung bình 1 trang:</b> ~${fmt(est.avgPerPage)} token</div>
             <div>• <b>Dịch từng khung riêng:</b> ~350 token / khung</div>
@@ -974,12 +992,36 @@
       `;
       document.body.appendChild(backdrop);
 
+      const typeEl = backdrop.querySelector("#cth-cfm-type");
+      const genreEl = backdrop.querySelector("#cth-cfm-genre");
+      typeEl.value = state.settings.comicType || "manga";
+      genreEl.value = state.settings.defaultGenre || "Hành động / Fantasy";
+
+      const saveSelection = async () => {
+        const comicType = typeEl.value;
+        const defaultGenre = genreEl.value;
+        const readingOrder = comicType === "manga" ? "RTL" : "LTR";
+        state.settings.comicType = comicType;
+        state.settings.defaultGenre = defaultGenre;
+        state.settings.readingOrder = readingOrder;
+        await sendBg({
+          type: "SAVE_SETTINGS",
+          settings: { comicType, defaultGenre, readingOrder }
+        }).catch(() => {});
+      };
+
       const close = (choice) => {
         backdrop.remove();
         resolve(choice);
       };
-      backdrop.querySelector("#cth-cfm-all").addEventListener("click", () => close("all"));
-      backdrop.querySelector("#cth-cfm-single").addEventListener("click", () => close("bubble"));
+      backdrop.querySelector("#cth-cfm-all").addEventListener("click", async () => {
+        await saveSelection();
+        close("all");
+      });
+      backdrop.querySelector("#cth-cfm-single").addEventListener("click", async () => {
+        await saveSelection();
+        close("bubble");
+      });
       backdrop.querySelector("#cth-cfm-cancel").addEventListener("click", () => close("cancel"));
       backdrop.addEventListener("click", (e) => {
         if (e.target === backdrop) close("cancel");

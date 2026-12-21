@@ -204,7 +204,12 @@ function populateSettings(s) {
   document.getElementById("set-warn").value = s.warnThresholdPercent || 80;
   document.getElementById("set-order").value = s.readingOrder || "RTL";
   document.getElementById("set-layout").value = s.layoutMode || "auto";
+  document.getElementById("set-comic-type").value = s.comicType || "manga";
   document.getElementById("set-genre").value = s.defaultGenre || "Hành động / Fantasy";
+  const qType = document.getElementById("quick-comic-type");
+  const qGenre = document.getElementById("quick-genre");
+  if (qType) qType.value = s.comicType || "manga";
+  if (qGenre) qGenre.value = s.defaultGenre || "Hành động / Fantasy";
   document.getElementById("set-font-scale").value = s.fontScale || 1.0;
   document.getElementById("font-scale-val").textContent = `${Math.round((s.fontScale || 1) * 100)}%`;
   document.getElementById("set-show-fab").checked = s.showFab !== false;
@@ -378,6 +383,25 @@ document.getElementById("btn-save-ai").addEventListener("click", async () => {
   setTimeout(() => (msg.textContent = ""), 3500);
 });
 
+async function onQuickComicOptionChange() {
+  const comicType = document.getElementById("quick-comic-type")?.value || "manga";
+  const defaultGenre = document.getElementById("quick-genre")?.value || "Hành động / Fantasy";
+  const readingOrder = comicType === "manga" ? "RTL" : "LTR";
+  const layoutMode = comicType === "manhwa" || comicType === "manhua" ? "long_strip" : currentSettings.layoutMode || "auto";
+  const resp = await sendBg({
+    type: "SAVE_SETTINGS",
+    settings: { comicType, defaultGenre, readingOrder, layoutMode }
+  });
+  currentSettings = { ...resp.settings };
+  populateSettings(resp.settings);
+  sendToActiveTab({ type: "CMD_SETTINGS_UPDATED", settings: resp.settings }).catch(() => {});
+  const msg = document.getElementById("action-msg");
+  if (msg) msg.textContent = `Đã chọn: ${comicType.toUpperCase()} • ${defaultGenre} (${readingOrder})`;
+}
+
+document.getElementById("quick-comic-type")?.addEventListener("change", onQuickComicOptionChange);
+document.getElementById("quick-genre")?.addEventListener("change", onQuickComicOptionChange);
+
 document.getElementById("btn-save-settings").addEventListener("click", async () => {
   const next = {
     provider: document.getElementById("set-provider").value,
@@ -391,6 +415,7 @@ document.getElementById("btn-save-settings").addEventListener("click", async () 
     openaiModel: document.getElementById("set-openai-model").value.trim() || "gpt-4o-mini",
     dailyTokenLimit: Math.max(1000, Number(document.getElementById("set-limit").value) || 250000),
     warnThresholdPercent: Number(document.getElementById("set-warn").value) || 80,
+    comicType: document.getElementById("set-comic-type").value || "manga",
     readingOrder: document.getElementById("set-order").value,
     layoutMode: document.getElementById("set-layout").value,
     defaultGenre: document.getElementById("set-genre").value,
