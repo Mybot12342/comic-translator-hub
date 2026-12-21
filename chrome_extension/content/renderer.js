@@ -353,10 +353,10 @@
     let bestY = rawY;
     let bestScore = baseRatio;
 
-    // Only relocate if the current box looks noticeably off-bubble (too much dark background)
-    if (baseRatio < 0.58) {
-      const maxDx = Math.min(imgW * 0.35, Math.max(rawW * 1.8, 120));
-      const maxDy = Math.min(imgH * 0.18, Math.max(rawH * 0.8, 60));
+    // Only relocate if the current box is clearly off-bubble (too much dark background)
+    if (baseRatio < 0.45) {
+      const maxDx = Math.min(imgW * 0.3, Math.max(rawW * 1.5, 110));
+      const maxDy = Math.min(imgH * 0.14, Math.max(rawH * 0.65, 50));
       const stepX = Math.max(10, Math.round(rawW * 0.32));
       const stepY = Math.max(10, Math.round(rawH * 0.25));
 
@@ -366,10 +366,9 @@
           const cx = Math.max(0, Math.min(imgW - rawW, rawX + dx));
           const cy = Math.max(0, Math.min(imgH - rawH, rawY + dy));
           const ratio = whiteRatioInRect(srcData, imgW, imgH, cx, cy, rawW, rawH);
-          // Slight preference for closer candidates when brightness is similar
           const distPenalty = (Math.hypot(dx, dy) / Math.max(1, maxDx + maxDy)) * 0.14;
           const score = ratio - distPenalty;
-          if (ratio >= 0.68 && score > bestScore) {
+          if (ratio >= 0.72 && score > bestScore) {
             bestScore = score;
             bestX = cx;
             bestY = cy;
@@ -378,20 +377,63 @@
       }
     }
 
-    // Refine edges inside the white bubble stopping just before a solid black outline
+    // Refine edges tightly so adjacent bubbles never bloat into each other
     if (bestScore >= 0.52) {
       const bg = { r: 255, g: 255, b: 255, luma: 255 };
       const expanded = expandBubbleBounds(srcData, imgW, imgH, bestX, bestY, rawW, rawH, bg);
-      // Only keep expansion if it stays mostly white and doesn't balloon wildly
       if (
-        expanded.w <= rawW * 1.65 &&
-        expanded.h <= rawH * 1.45 &&
-        whiteRatioInRect(srcData, imgW, imgH, expanded.x, expanded.y, expanded.w, expanded.h) >= 0.55
+        expanded.w <= rawW * 1.18 &&
+        expanded.h <= rawH * 1.15 &&
+        whiteRatioInRect(srcData, imgW, imgH, expanded.x, expanded.y, expanded.w, expanded.h) >= 0.58
       ) {
         return expanded;
       }
     }
     return { x: bestX, y: bestY, w: rawW, h: rawH };
+  }
+
+  /**
+   * Trim touching/overlapping edges between neighboring boxes so two speech bubbles never draw over each other's text.
+   */
+  function deoverlapBoxes(items) {
+    const gap = 3;
+    for (let i = 0; i < items.length; i++) {
+      for (let j = i + 1; j < items.length; j++) {
+        const a = items[i].box;
+        const b = items[j].box;
+        const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+        const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+        if (ox <= 0 || oy <= 0) continue;
+
+        const acx = a.x + a.w / 2;
+        const acy = a.y + a.h / 2;
+        const bcx = b.x + b.w / 2;
+        const bcy = b.y + b.h / 2;
+
+        // Split along whichever axis has the smaller overlap fraction
+        const fracX = ox / Math.max(1, Math.min(a.w, b.w));
+        const fracY = oy / Math.max(1, Math.min(a.h, b.h));
+        if (fracX <= fracY) {
+          const left = acx <= bcx ? a : b;
+          const right = acx <= bcx ? b : a;
+          const mid = (left.x + left.w + right.x) / 2;
+          const newLeftW = Math.max(24, mid - gap - left.x);
+          const newRightX = Math.min(right.x + right.w - 24, mid + gap);
+          left.w = newLeftW;
+          right.w = Math.max(24, right.x + right.w - newRightX);
+          right.x = newRightX;
+        } else {
+          const top = acy <= bcy ? a : b;
+          const bot = acy <= bcy ? b : a;
+          const mid = (top.y + top.h + bot.y) / 2;
+          const newTopH = Math.max(20, mid - gap - top.y);
+          const newBotY = Math.min(bot.y + bot.h - 20, mid + gap);
+          top.h = newTopH;
+          bot.h = Math.max(20, bot.y + bot.h - newBotY);
+          bot.y = newBotY;
+        }
+      }
+    }
   }
 
   function fitTextToBox(ctx, text, spec, maxW, maxH, globalScale = 1.0, bubbleScale = 1.0, imgW = 900, isEmphasis = false) {
@@ -452,6 +494,7 @@
     ctx.imageSmoothingQuality = "high";
 
     const globalScale = Number(settings.fontScale || 1.0);
+    const items = [];
 
     for (const b of bubbles || []) {
       const rawText = String(b.text_vi || "").trim();
@@ -465,15 +508,21 @@
 
       const bgType = b.bg_type || "solid_bubble";
 
-      // Auto-snap solid manga bubbles if AI's box_2d drifted slightly onto dark artwork next to the bubble
+      // Auto-snap solid manga bubbles if AI's box_2d drifted clearly off-bubble
       const box =
         bgType === "solid_bubble"
           ? snapBoxToWhiteBubble(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH)
           : { x: rawX, y: rawY, w: rawW, h: rawH };
 
       const bg = sampleBorderColor(srcCtx, box.x, box.y, box.w, box.h, imgW, imgH);
+      items.push({ b, rawText, bgType, box, bg });
+    }
 
-      // 1. Clean original text strictly inside the text box
+    // Resolve overlapping/touching boxes before drawing so bubbles never eat into each other
+    deoverlapBoxes(items);
+
+    // PASS 1: Draw ALL bubble cleanup backgrounds first
+    for (const { bgType, box, bg } of items) {
       if (bgType === "action_overlay") {
         cleanActionOverlay(ctx, srcCanvas, box.x, box.y, box.w, box.h, bg);
       } else if (bgType === "narration_box") {
@@ -485,8 +534,10 @@
       } else {
         drawCleanSolidBubble(ctx, box.x, box.y, box.w, box.h, bg.r, bg.g, bg.b, bg.luma);
       }
+    }
 
-      // 2. Render crisp Vietnamese text strictly clipped & centered inside its own box
+    // PASS 2: Render ALL Vietnamese text on top (backgrounds can NEVER erase neighboring text)
+    for (const { b, rawText, bgType, box, bg } of items) {
       const spec = pickFontSpec(b, settings);
       const displayText = spec.uppercase || b.uppercase ? rawText.toLocaleUpperCase("vi-VN") : rawText;
 
