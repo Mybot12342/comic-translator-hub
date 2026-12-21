@@ -263,6 +263,7 @@
       await sendBg({
         type: "SAVE_MANUAL_EDIT",
         imageUrl: rec.url,
+        pageUrl: window.location.href,
         bubbles: rec.bubbles,
         context_summary: rec.context_summary
       }).catch(() => {});
@@ -443,6 +444,7 @@
       await sendBg({
         type: "SAVE_MANUAL_EDIT",
         imageUrl: p.url,
+        pageUrl: window.location.href,
         bubbles: mergedBubbles,
         context_summary: runningCtx
       }).catch(() => {});

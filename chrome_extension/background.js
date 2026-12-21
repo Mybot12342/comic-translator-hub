@@ -1,6 +1,9 @@
 import {
   addTokenUsage,
+  clearAllHistory,
   clearTranslationCache,
+  deleteChapterTranslationCache,
+  deleteHistoryItem,
   deleteSeries,
   getCachedPage,
   getHistory,
@@ -145,6 +148,27 @@ async function handleMessage(msg, sender) {
       return { cleared: true };
     }
 
+    case "DELETE_HISTORY_ITEM": {
+      const res = await deleteHistoryItem(msg.pageUrl, Boolean(msg.deleteChapterCache));
+      return res;
+    }
+
+    case "DELETE_CHAPTER_CACHE": {
+      const res = await deleteChapterTranslationCache(msg.pageUrl);
+      return {
+        ...res,
+        history: await getHistory()
+      };
+    }
+
+    case "CLEAR_ALL_HISTORY": {
+      await clearAllHistory(Boolean(msg.deleteAllCache));
+      return {
+        history: await getHistory(),
+        seriesLibrary: await getSeriesLibrary()
+      };
+    }
+
     case "OPEN_SIDEPANEL": {
       if (sender?.tab?.windowId) {
         await chrome.sidePanel.open({ windowId: sender.tab.windowId });
@@ -169,12 +193,13 @@ async function handleMessage(msg, sender) {
     }
 
     case "SAVE_MANUAL_EDIT": {
-      const { imageUrl, bubbles, context_summary } = msg;
+      const { imageUrl, bubbles, context_summary, pageUrl } = msg;
       const existing = (await getCachedPage(imageUrl)) || {};
       await setCachedPage(imageUrl, {
         ...existing,
         bubbles,
-        context_summary: context_summary ?? existing.context_summary ?? ""
+        context_summary: context_summary ?? existing.context_summary ?? "",
+        pageUrl: pageUrl || existing.pageUrl || sender?.tab?.url || ""
       });
       return { saved: true };
     }
@@ -246,7 +271,8 @@ async function handleMessage(msg, sender) {
       if (imageUrl) {
         await setCachedPage(imageUrl, {
           bubbles: result.bubbles,
-          context_summary: result.context_summary
+          context_summary: result.context_summary,
+          pageUrl: refUrl
         });
       }
       const quotaAfter = await addTokenUsage(result.tokensUsed);

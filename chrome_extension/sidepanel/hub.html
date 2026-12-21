@@ -12,7 +12,7 @@
       <img src="../assets/icons/icon48.png" alt="Logo" />
       <div>
         <h1>COMIC TRANSLATOR HUB</h1>
-        <span class="subtitle">v2.2 • Font Comic Nét • Tối ưu Token</span>
+        <span class="subtitle">v2.2.1 • Quản lý lịch sử &amp; bản dịch chap</span>
       </div>
     </div>
     <div id="quota-box" class="quota-box">
@@ -52,9 +52,12 @@
     <section class="section">
       <div class="sec-head">
         <h2>Lịch sử chap đã dịch</h2>
-        <button id="btn-clear-cache" class="btn btn-small">Xóa cache</button>
+        <div style="display:flex;gap:5px;">
+          <button id="btn-clear-history" class="btn btn-small">Xóa lịch sử</button>
+          <button id="btn-clear-cache" class="btn btn-small">Xóa tất cả cache</button>
+        </div>
       </div>
-      <p class="hint">Mở lại chap cũ từ lịch sử sẽ tự hiện bản dịch đã lưu mà không tốn thêm lượt API.</p>
+      <p class="hint">Mở lại chap cũ từ lịch sử sẽ tự hiện bản dịch đã lưu (0 token). Có thể xóa riêng lịch sử hoặc xóa luôn bản dịch của từng chap.</p>
       <div id="history-list" class="card-list"></div>
     </section>
   </main>

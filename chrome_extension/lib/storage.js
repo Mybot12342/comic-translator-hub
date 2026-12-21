@@ -216,6 +216,67 @@ export async function clearTranslationCache() {
   await chrome.storage.local.set({ pageCache: {} });
 }
 
+export async function deleteHistoryItem(pageUrl, deleteChapterCache = false) {
+  const { history = [], pageCache = {}, seriesLibrary = {} } = await chrome.storage.local.get([
+    "history",
+    "pageCache",
+    "seriesLibrary"
+  ]);
+
+  const nextHistory = history.filter((h) => h.url !== pageUrl);
+
+  let removedCacheCount = 0;
+  if (deleteChapterCache && pageUrl) {
+    for (const [imgUrl, entry] of Object.entries(pageCache)) {
+      if (entry && entry.pageUrl === pageUrl) {
+        delete pageCache[imgUrl];
+        removedCacheCount++;
+      }
+    }
+    // Also reset chapter translatedPages count if present
+    for (const s of Object.values(seriesLibrary)) {
+      if (s?.chapters && s.chapters[pageUrl]) {
+        s.chapters[pageUrl].translatedPages = 0;
+      }
+    }
+  }
+
+  await chrome.storage.local.set({ history: nextHistory, pageCache, seriesLibrary });
+  return { history: nextHistory, seriesLibrary, removedCacheCount };
+}
+
+export async function deleteChapterTranslationCache(pageUrl) {
+  const { pageCache = {}, seriesLibrary = {} } = await chrome.storage.local.get([
+    "pageCache",
+    "seriesLibrary"
+  ]);
+  let removedCacheCount = 0;
+  if (pageUrl) {
+    for (const [imgUrl, entry] of Object.entries(pageCache)) {
+      if (entry && entry.pageUrl === pageUrl) {
+        delete pageCache[imgUrl];
+        removedCacheCount++;
+      }
+    }
+    for (const s of Object.values(seriesLibrary)) {
+      if (s?.chapters && s.chapters[pageUrl]) {
+        s.chapters[pageUrl].translatedPages = 0;
+      }
+    }
+  }
+  await chrome.storage.local.set({ pageCache, seriesLibrary });
+  return { removedCacheCount, seriesLibrary };
+}
+
+export async function clearAllHistory(deleteAllCache = false) {
+  const payload = { history: [] };
+  if (deleteAllCache) {
+    payload.pageCache = {};
+  }
+  await chrome.storage.local.set(payload);
+  return { cleared: true };
+}
+
 export async function getHistory() {
   const { history = [] } = await chrome.storage.local.get("history");
   return history;
