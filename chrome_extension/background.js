@@ -17,14 +17,38 @@ import {
   getSeriesGlossary,
   getSeriesLibrary,
   getSettings,
+  markModelDailyExhausted,
   normalizeSeriesKey,
   saveDiscoveredModels,
   saveSettings,
   setCachedPage,
   setChapterCache,
+  setModelUsageOverride,
   upsertSeriesProgress
 } from "./lib/storage.js";
 import { QuotaExceededError, translateComicImage } from "./lib/translator.js";
+
+// Sliding 60-second TPM window per model (in memory)
+const _tpmHistory = new Map();
+
+function recordTpmTokens(model, tokens) {
+  if (!model || !tokens) return;
+  const now = Date.now();
+  const list = (_tpmHistory.get(model) || []).filter((e) => now - e.t < 60000);
+  list.push({ t: now, n: Math.max(0, Number(tokens) || 0) });
+  _tpmHistory.set(model, list);
+}
+
+function getTpmSnapshot() {
+  const now = Date.now();
+  const snap = {};
+  for (const [model, list] of _tpmHistory.entries()) {
+    const fresh = list.filter((e) => now - e.t < 60000);
+    _tpmHistory.set(model, fresh);
+    snap[model] = fresh.reduce((s, e) => s + e.n, 0);
+  }
+  return snap;
+}
 
 // Open Side Panel automatically when clicking the extension toolbar icon
 chrome.sidePanel
@@ -131,12 +155,22 @@ async function handleMessage(msg, sender) {
   switch (msg.type) {
     case "GET_BOOTSTRAP": {
       const settings = await getSettings();
-      const quota = await getQuotaStatus(settings);
+      const quota = await getQuotaStatus(settings, getTpmSnapshot());
       const seriesLibrary = await getSeriesLibrary();
       const history = await getHistory();
       const errorLogs = await getErrorLogs();
       const discoveredModels = await getDiscoveredModels();
       return { settings, quota, seriesLibrary, history, errorLogs, discoveredModels };
+    }
+
+    case "SET_MODEL_USAGE_OVERRIDE": {
+      const settings = await getSettings();
+      await setModelUsageOverride(msg.model, {
+        usedTokens: msg.usedTokens,
+        usedRequests: msg.usedRequests,
+        clearLock: Boolean(msg.clearLock)
+      });
+      return { quota: await getQuotaStatus(settings, getTpmSnapshot()) };
     }
 
     case "DISCOVER_GEMINI_MODELS": {
@@ -391,24 +425,34 @@ async function handleMessage(msg, sender) {
         }
       }
       const glossary = await getSeriesGlossary(seriesTitle);
-      const result = await translateComicImage({
-        settings,
-        mimeType: img.mimeType,
-        base64Data: img.base64,
-        comicType: settings.comicType || "manga",
-        genre: settings.defaultGenre,
-        readingOrder: settings.readingOrder,
-        sourceLang: settings.sourceLang,
-        glossary,
-        prevContext,
-        pageIndex,
-        totalPages,
-        preferredModel,
-        exhaustedModels,
-        singleBubble
-      });
+      let result;
+      try {
+        result = await translateComicImage({
+          settings,
+          mimeType: img.mimeType,
+          base64Data: img.base64,
+          comicType: settings.comicType || "manga",
+          genre: settings.defaultGenre,
+          readingOrder: settings.readingOrder,
+          sourceLang: settings.sourceLang,
+          glossary,
+          prevContext,
+          pageIndex,
+          totalPages,
+          preferredModel,
+          exhaustedModels,
+          singleBubble
+        });
+      } catch (err) {
+        if (err instanceof QuotaExceededError && Array.isArray(err.dailyExhausted)) {
+          for (const item of err.dailyExhausted) {
+            await markModelDailyExhausted(item.model, item.reason);
+          }
+        }
+        throw err;
+      }
 
-      // 5. Save cache, per-model token usage counter, and series/history Hub
+      // 5. Save cache, per-model exact usageMetadata counter, TPM window, and series/history Hub
       if (imageUrl) {
         await setCachedPage(imageUrl, {
           bubbles: result.bubbles,
@@ -416,7 +460,9 @@ async function handleMessage(msg, sender) {
           pageUrl: refUrl
         });
       }
-      const quotaAfter = await addTokenUsage(result.tokensUsed, result.usedModel);
+      recordTpmTokens(result.usedModel, result.tokensUsed);
+      await addTokenUsage(result.usageMeta || result.tokensUsed, result.usedModel);
+      const quotaAfter = await getQuotaStatus(settings, getTpmSnapshot());
       await upsertSeriesProgress({
         seriesTitle,
         chapterTitle: pageTitle || seriesTitle,

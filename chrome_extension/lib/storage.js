@@ -19,6 +19,17 @@ export const DEFAULT_MODEL_TOKEN_LIMITS = {
   "gpt-4o-mini": 200000
 };
 
+export const DEFAULT_MODEL_RPD_LIMITS = {
+  "gemini-3.5-flash-lite": 500,
+  "gemini-3.1-flash-lite": 500,
+  "gemini-helium": 20,
+  "gemini-4-hydrogen": 20,
+  "gemini-3.8-flash": 20,
+  "gemini-3.6-flash": 20,
+  "gemini-3-flash": 20,
+  "gpt-4o-mini": 1000
+};
+
 export const DEFAULT_SETTINGS = {
   provider: "gemini", // "gemini" | "openai"
   geminiApiKey: "",
@@ -26,6 +37,7 @@ export const DEFAULT_SETTINGS = {
   geminiFallbackModel: "gemini-3.1-flash-lite, gemini-helium, gemini-4-hydrogen, gemini-3.8-flash, gemini-3.6-flash, gemini-3-flash",
   enabledModels: [...FREE_GEMINI_MODELS],
   modelTokenLimits: { ...DEFAULT_MODEL_TOKEN_LIMITS },
+  modelRpdLimits: { ...DEFAULT_MODEL_RPD_LIMITS },
   openaiApiKey: "",
   openaiBaseUrl: "https://api.openai.com/v1",
   openaiModel: "gpt-4o-mini",
@@ -47,11 +59,40 @@ export const DEFAULT_SETTINGS = {
 const DEPRECATED_MODELS = new Set(["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-1.5-flash"]);
 
 function todayKey() {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, "0");
-  const d = String(now.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
+  // Google AI Studio resets daily RPD/TPD quotas at midnight Pacific Time (America/Los_Angeles)
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Los_Angeles",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit"
+    }).format(new Date());
+  } catch {
+    const now = new Date();
+    const y = now.getUTCFullYear();
+    const m = String(now.getUTCMonth() + 1).padStart(2, "0");
+    const d = String(now.getUTCDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+}
+
+export function getPtResetInfo() {
+  // Return current PT day key and approximate next reset hour in local Vietnam time
+  const day = todayKey();
+  let resetHourLocal = "15:00";
+  try {
+    const now = new Date();
+    const ptParts = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/Los_Angeles",
+      timeZoneName: "shortOffset"
+    }).formatToParts(now);
+    const tzName = ptParts.find((p) => p.type === "timeZoneName")?.value || "GMT-8";
+    // PDT (GMT-7) -> 00:00 PT = 14:00 ICT (GMT+7); PST (GMT-8) -> 00:00 PT = 15:00 ICT
+    resetHourLocal = tzName.includes("-7") ? "14:00" : "15:00";
+  } catch {
+    resetHourLocal = "15:00";
+  }
+  return { day, resetHourLocal };
 }
 
 export async function getSettings() {
@@ -89,13 +130,18 @@ export async function saveDiscoveredModels(models) {
   return models;
 }
 
-export async function getModelQuotas(settingsOverride = null) {
+export async function getModelQuotas(settingsOverride = null, tpmByModel = {}) {
   const settings = settingsOverride || (await getSettings());
-  const { tokensByDayByModel = {} } = await chrome.storage.local.get("tokensByDayByModel");
+  const { tokensByDayByModel = {}, usageStatsByDayByModel = {} } = await chrome.storage.local.get([
+    "tokensByDayByModel",
+    "usageStatsByDayByModel"
+  ]);
   const discovered = await getDiscoveredModels();
-  const key = todayKey();
+  const { day: key, resetHourLocal } = getPtResetInfo();
   const dayMap = tokensByDayByModel[key] || {};
+  const statsMap = usageStatsByDayByModel[key] || {};
   const limits = { ...DEFAULT_MODEL_TOKEN_LIMITS, ...(settings.modelTokenLimits || {}) };
+  const rpdLimits = { ...DEFAULT_MODEL_RPD_LIMITS, ...(settings.modelRpdLimits || {}) };
   const warnPercent = Math.max(10, Math.min(99, Number(settings.warnThresholdPercent || 80)));
 
   const seen = new Set();
@@ -112,27 +158,60 @@ export async function getModelQuotas(settingsOverride = null) {
 
   const quotas = {};
   for (const m of list) {
-    const usedTokens = Number(dayMap[m] || 0);
+    const stat = statsMap[m] || {};
+    const usedTokens = Number(stat.totalTokens ?? dayMap[m] ?? 0);
+    const promptTokens = Number(stat.promptTokens || 0);
+    const candidatesTokens = Number(stat.candidatesTokens || 0);
+    const thoughtsTokens = Number(stat.thoughtsTokens || 0);
+    const usedRequests = Number(stat.requests || 0);
+    const tpmWindowTokens = Number(tpmByModel?.[m] || 0);
+    const exhaustedReason = String(stat.exhaustedReason || "");
     const limit = Math.max(1000, Number(limits[m] || 250000));
+    const rpdLimit = Math.max(1, Number(rpdLimits[m] || 20));
     const percent = Math.min(100, Math.round((usedTokens / limit) * 100));
-    const isReached = usedTokens >= limit;
-    const isWarning = !isReached && usedTokens >= Math.floor((limit * warnPercent) / 100);
-    quotas[m] = { model: m, usedTokens, limit, percent, isWarning, isReached };
+    const rpdPercent = Math.min(100, Math.round((usedRequests / rpdLimit) * 100));
+    const isDailyLocked = Boolean(exhaustedReason);
+    const isReached = isDailyLocked || usedTokens >= limit || usedRequests >= rpdLimit;
+    const isWarning =
+      !isReached &&
+      (usedTokens >= Math.floor((limit * warnPercent) / 100) ||
+        usedRequests >= Math.floor((rpdLimit * warnPercent) / 100));
+    quotas[m] = {
+      model: m,
+      usedTokens,
+      promptTokens,
+      candidatesTokens,
+      thoughtsTokens,
+      usedRequests,
+      tpmWindowTokens,
+      limit,
+      rpdLimit,
+      percent,
+      rpdPercent,
+      isWarning,
+      isReached,
+      isDailyLocked,
+      exhaustedReason,
+      isManualSync: Boolean(stat.isManualSync),
+      day: key,
+      resetHourLocal
+    };
   }
   return quotas;
 }
 
-export async function getQuotaStatus(settingsOverride = null) {
+export async function getQuotaStatus(settingsOverride = null, tpmByModel = {}) {
   const settings = settingsOverride || (await getSettings());
   const { tokensByDay = {} } = await chrome.storage.local.get("tokensByDay");
-  const modelQuotas = await getModelQuotas(settings);
-  const key = todayKey();
+  const modelQuotas = await getModelQuotas(settings, tpmByModel);
+  const { day: key, resetHourLocal } = getPtResetInfo();
   const enabled =
     Array.isArray(settings.enabledModels) && settings.enabledModels.length
       ? settings.enabledModels
       : FREE_GEMINI_MODELS;
 
   const usedTokens = Number(tokensByDay[key] || 0);
+  const usedRequests = Object.values(modelQuotas).reduce((s, mq) => s + Number(mq.usedRequests || 0), 0);
   const combinedEnabledLimit = enabled.reduce(
     (sum, m) => sum + (modelQuotas[m]?.limit || 0),
     0
@@ -150,31 +229,117 @@ export async function getQuotaStatus(settingsOverride = null) {
     enabled.every((m) => modelQuotas[m]?.isReached);
   const isReached = allEnabledReached || usedTokens >= dailyTokenLimit;
   const isWarning = !isReached && usedTokens >= Math.floor((dailyTokenLimit * warnPercent) / 100);
-  return { usedTokens, dailyTokenLimit, warnPercent, percent, isWarning, isReached, day: key, modelQuotas };
+  return {
+    usedTokens,
+    usedRequests,
+    dailyTokenLimit,
+    warnPercent,
+    percent,
+    isWarning,
+    isReached,
+    day: key,
+    resetHourLocal,
+    modelQuotas
+  };
 }
 
-export async function addTokenUsage(tokensUsed, modelName = "") {
-  const delta = Math.max(0, Math.round(Number(tokensUsed) || 0));
-  const { tokensByDay = {}, tokensByDayByModel = {} } = await chrome.storage.local.get([
+function trimStoreToDays(store, maxDays = 14) {
+  const keys = Object.keys(store).sort();
+  while (keys.length > maxDays) {
+    delete store[keys.shift()];
+  }
+}
+
+export async function addTokenUsage(usageInfo, modelName = "") {
+  const isObj = usageInfo && typeof usageInfo === "object";
+  const totalDelta = Math.max(0, Math.round(Number(isObj ? usageInfo.totalTokens : usageInfo) || 0));
+  const promptDelta = Math.max(0, Math.round(Number(isObj ? usageInfo.promptTokens : 0) || 0));
+  const candidatesDelta = Math.max(0, Math.round(Number(isObj ? usageInfo.candidatesTokens : 0) || 0));
+  const thoughtsDelta = Math.max(0, Math.round(Number(isObj ? usageInfo.thoughtsTokens : 0) || 0));
+  const reqDelta = isObj && usageInfo.requests !== undefined ? Math.max(0, Number(usageInfo.requests) || 0) : 1;
+
+  const { tokensByDay = {}, tokensByDayByModel = {}, usageStatsByDayByModel = {} } = await chrome.storage.local.get([
     "tokensByDay",
-    "tokensByDayByModel"
+    "tokensByDayByModel",
+    "usageStatsByDayByModel"
   ]);
   const key = todayKey();
-  tokensByDay[key] = Number(tokensByDay[key] || 0) + delta;
+  tokensByDay[key] = Number(tokensByDay[key] || 0) + totalDelta;
 
   if (modelName) {
     if (!tokensByDayByModel[key]) tokensByDayByModel[key] = {};
-    tokensByDayByModel[key][modelName] = Number(tokensByDayByModel[key][modelName] || 0) + delta;
+    tokensByDayByModel[key][modelName] = Number(tokensByDayByModel[key][modelName] || 0) + totalDelta;
+
+    if (!usageStatsByDayByModel[key]) usageStatsByDayByModel[key] = {};
+    const prev = usageStatsByDayByModel[key][modelName] || {};
+    usageStatsByDayByModel[key][modelName] = {
+      promptTokens: Number(prev.promptTokens || 0) + promptDelta,
+      candidatesTokens: Number(prev.candidatesTokens || 0) + candidatesDelta,
+      thoughtsTokens: Number(prev.thoughtsTokens || 0) + thoughtsDelta,
+      totalTokens: Number(prev.totalTokens ?? tokensByDayByModel[key][modelName] - totalDelta) + totalDelta,
+      requests: Number(prev.requests || 0) + reqDelta,
+      exhaustedReason: prev.exhaustedReason || "",
+      isManualSync: Boolean(prev.isManualSync)
+    };
   }
 
-  // Keep only last 14 days
-  for (const store of [tokensByDay, tokensByDayByModel]) {
-    const keys = Object.keys(store).sort();
-    while (keys.length > 14) {
-      delete store[keys.shift()];
-    }
+  for (const store of [tokensByDay, tokensByDayByModel, usageStatsByDayByModel]) {
+    trimStoreToDays(store, 14);
   }
-  await chrome.storage.local.set({ tokensByDay, tokensByDayByModel });
+  await chrome.storage.local.set({ tokensByDay, tokensByDayByModel, usageStatsByDayByModel });
+  return getQuotaStatus();
+}
+
+export async function markModelDailyExhausted(modelName, reason = "Chạm giới hạn RPD Google AI Studio") {
+  if (!modelName) return getQuotaStatus();
+  const { usageStatsByDayByModel = {} } = await chrome.storage.local.get("usageStatsByDayByModel");
+  const key = todayKey();
+  if (!usageStatsByDayByModel[key]) usageStatsByDayByModel[key] = {};
+  const prev = usageStatsByDayByModel[key][modelName] || {};
+  usageStatsByDayByModel[key][modelName] = {
+    promptTokens: Number(prev.promptTokens || 0),
+    candidatesTokens: Number(prev.candidatesTokens || 0),
+    thoughtsTokens: Number(prev.thoughtsTokens || 0),
+    totalTokens: Number(prev.totalTokens || 0),
+    requests: Number(prev.requests || 0),
+    exhaustedReason: String(reason || "Chạm RPD").slice(0, 120),
+    isManualSync: Boolean(prev.isManualSync)
+  };
+  trimStoreToDays(usageStatsByDayByModel, 14);
+  await chrome.storage.local.set({ usageStatsByDayByModel });
+  return getQuotaStatus();
+}
+
+export async function setModelUsageOverride(modelName, { usedTokens = 0, usedRequests = 0, clearLock = false } = {}) {
+  if (!modelName) return getQuotaStatus();
+  const nextTokens = Math.max(0, Math.round(Number(usedTokens) || 0));
+  const nextReqs = Math.max(0, Math.round(Number(usedRequests) || 0));
+
+  const { tokensByDay = {}, tokensByDayByModel = {}, usageStatsByDayByModel = {} } = await chrome.storage.local.get([
+    "tokensByDay",
+    "tokensByDayByModel",
+    "usageStatsByDayByModel"
+  ]);
+  const key = todayKey();
+  if (!tokensByDayByModel[key]) tokensByDayByModel[key] = {};
+  if (!usageStatsByDayByModel[key]) usageStatsByDayByModel[key] = {};
+
+  const prevTokens = Number(usageStatsByDayByModel[key][modelName]?.totalTokens ?? tokensByDayByModel[key][modelName] ?? 0);
+  tokensByDayByModel[key][modelName] = nextTokens;
+  tokensByDay[key] = Math.max(0, Number(tokensByDay[key] || 0) - prevTokens + nextTokens);
+
+  const prev = usageStatsByDayByModel[key][modelName] || {};
+  usageStatsByDayByModel[key][modelName] = {
+    promptTokens: 0,
+    candidatesTokens: 0,
+    thoughtsTokens: 0,
+    totalTokens: nextTokens,
+    requests: nextReqs,
+    exhaustedReason: clearLock ? "" : String(prev.exhaustedReason || ""),
+    isManualSync: true
+  };
+
+  await chrome.storage.local.set({ tokensByDay, tokensByDayByModel, usageStatsByDayByModel });
   return getQuotaStatus();
 }
 

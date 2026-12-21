@@ -24,14 +24,17 @@ class _TranslateWorker(QThread):
     finishedOk = Signal(str, int, str)
     failed = Signal(str)
 
-    def __init__(self, cfg: AppConfig, pil_img: Image.Image) -> None:
+    def __init__(self, cfg: AppConfig, pil_img: Image.Image, model_usage_today: dict[str, int] | None = None) -> None:
         super().__init__()
         self._cfg = cfg
         self._pil_img = pil_img
+        self._model_usage_today = model_usage_today
 
     def run(self) -> None:
         try:
-            text_vi, tokens, model = translate_single_overlay_image(self._cfg, self._pil_img)
+            text_vi, tokens, model = translate_single_overlay_image(
+                self._cfg, self._pil_img, model_usage_today=self._model_usage_today
+            )
             self.finishedOk.emit(text_vi, tokens, model)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -119,10 +122,16 @@ class FloatingOverlayBubble(QWidget):
 class ScreenOverlaySelector(QWidget):
     """Full-screen translucent crosshair selector to drag & translate any bubble on Windows."""
 
-    def __init__(self, cfg_getter: Callable[[], AppConfig], on_tokens_used: Callable[[int, str], None] | None = None) -> None:
+    def __init__(
+        self,
+        cfg_getter: Callable[[], AppConfig],
+        on_tokens_used: Callable[[int, str], None] | None = None,
+        usage_getter: Callable[[], dict[str, int]] | None = None,
+    ) -> None:
         super().__init__()
         self._get_cfg = cfg_getter
         self._on_tokens_used = on_tokens_used
+        self._get_usage = usage_getter
         self._origin: QPoint | None = None
         self._current: QPoint | None = None
         self._bubbles: list[FloatingOverlayBubble] = []
@@ -203,7 +212,8 @@ class ScreenOverlaySelector(QWidget):
         bubble.show()
         self._bubbles.append(bubble)
 
-        worker = _TranslateWorker(self._get_cfg(), pil_img)
+        usage_today = self._get_usage() if self._get_usage else None
+        worker = _TranslateWorker(self._get_cfg(), pil_img, model_usage_today=usage_today)
         worker.finishedOk.connect(lambda txt, tok, mod, b=bubble: self._handle_done(b, txt, tok, mod))
         worker.failed.connect(lambda err, b=bubble: b.set_error(err))
         self._workers.append(worker)
@@ -224,14 +234,17 @@ class _FullScreenWorker(QThread):
     finishedOk = Signal(list, int, str)
     failed = Signal(str)
 
-    def __init__(self, cfg: AppConfig, pil_img: Image.Image) -> None:
+    def __init__(self, cfg: AppConfig, pil_img: Image.Image, model_usage_today: dict[str, int] | None = None) -> None:
         super().__init__()
         self._cfg = cfg
         self._pil_img = pil_img
+        self._model_usage_today = model_usage_today
 
     def run(self) -> None:
         try:
-            bubbles, tokens, model = translate_full_screen_image(self._cfg, self._pil_img)
+            bubbles, tokens, model = translate_full_screen_image(
+                self._cfg, self._pil_img, model_usage_today=self._model_usage_today
+            )
             self.finishedOk.emit(bubbles, tokens, model)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -246,12 +259,14 @@ class FloatingDesktopBar(QWidget):
         cfg_getter: Callable[[], AppConfig],
         on_open_hub: Callable[[], None],
         on_tokens_used: Callable[[int, str], None] | None = None,
+        usage_getter: Callable[[], dict[str, int]] | None = None,
     ) -> None:
         super().__init__()
         self._selector = selector
         self._get_cfg = cfg_getter
         self._on_open_hub = on_open_hub
         self._on_tokens_used = on_tokens_used
+        self._get_usage = usage_getter
         self._drag_offset: QPoint | None = None
         self._bubbles_visible = True
         self._workers: list[_FullScreenWorker] = []
@@ -347,7 +362,8 @@ class FloatingDesktopBar(QWidget):
 
         self.full_btn.setEnabled(False)
         self.full_btn.setText("Đang dịch...")
-        worker = _FullScreenWorker(self._get_cfg(), pil_img)
+        usage_today = self._get_usage() if self._get_usage else None
+        worker = _FullScreenWorker(self._get_cfg(), pil_img, model_usage_today=usage_today)
         worker.finishedOk.connect(self._on_full_done)
         worker.failed.connect(self._on_full_err)
         self._workers.append(worker)

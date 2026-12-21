@@ -7,6 +7,8 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -25,8 +27,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.config import AppConfig, FREE_GEMINI_MODELS, load_config, save_config
-from core.database import Database
+from core.config import AppConfig, DEFAULT_MODEL_RPD_LIMITS, FREE_GEMINI_MODELS, load_config, save_config
+from core.database import Database, get_pt_reset_info
 from core.translator import TranslationError, discover_gemini_models
 from core.updater import APP_VERSION, check_for_update
 from core.usage_tracker import UsageTracker
@@ -44,12 +46,17 @@ class MainWindow(QMainWindow):
         self.cfg: AppConfig = load_config()
         self.db = Database()
         self.tracker = UsageTracker(self.db)
-        self.overlay = ScreenOverlaySelector(lambda: self.cfg, self._on_overlay_tokens)
+        self.overlay = ScreenOverlaySelector(
+            lambda: self.cfg,
+            self._on_overlay_tokens,
+            usage_getter=self.db.get_tokens_today_by_model,
+        )
         self.floating_bar = FloatingDesktopBar(
             self.overlay,
             lambda: self.cfg,
             self._bring_hub_to_front,
             self._on_overlay_tokens,
+            usage_getter=self.db.get_tokens_today_by_model,
         )
 
         central = QWidget()
@@ -160,6 +167,18 @@ class MainWindow(QMainWindow):
         top.addWidget(studio_btn)
         lay.addLayout(top)
 
+        pt_day, reset_hour = get_pt_reset_info()
+        self.ai_reset_banner = QLabel(
+            f"Chu kỳ ngày Google AI Studio: <b>{pt_day} (PT)</b> • tự reset lúc <b>{reset_hour} giờ VN</b>. "
+            "Gemini API không mở endpoint xem số dư tài khoản — app đếm chính xác từ <b>usageMetadata</b> & RPD. "
+            "Nếu dùng chung API key ngoài app, bấm <b>Đồng bộ tay</b> trên từng model."
+        )
+        self.ai_reset_banner.setWordWrap(True)
+        self.ai_reset_banner.setStyleSheet(
+            "background: #0F172A; border: 1px solid #334155; border-radius: 8px; padding: 8px 10px; color: #CBD5E1; font-size: 11px;"
+        )
+        lay.addWidget(self.ai_reset_banner)
+
         self.ai_scroll = QScrollArea()
         self.ai_scroll.setWidgetResizable(True)
         self.ai_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
@@ -171,6 +190,7 @@ class MainWindow(QMainWindow):
 
         self._ai_checks: dict[str, QCheckBox] = {}
         self._ai_limits: dict[str, QSpinBox] = {}
+        self._ai_rpd_limits: dict[str, QSpinBox] = {}
         self._rebuild_ai_rows()
 
         save_ai_btn = QPushButton("Lưu lựa chọn AI & Hạn mức")
@@ -186,6 +206,14 @@ class MainWindow(QMainWindow):
                 it.widget().deleteLater()
         self._ai_checks.clear()
         self._ai_limits.clear()
+        self._ai_rpd_limits.clear()
+
+        pt_day, reset_hour = get_pt_reset_info()
+        if hasattr(self, "ai_reset_banner"):
+            self.ai_reset_banner.setText(
+                f"Chu kỳ ngày Google AI Studio: <b>{pt_day} (PT)</b> • tự reset lúc <b>{reset_hour} giờ VN</b>. "
+                "Đếm từ <b>usageMetadata</b> & RPD. Nếu dùng chung API key ngoài app, bấm <b>Đồng bộ tay</b> trên từng model."
+            )
 
         models: list[tuple[str, str]] = []
         seen: set[str] = set()
@@ -207,15 +235,27 @@ class MainWindow(QMainWindow):
             "gemini-3.6-flash": "5 RPM • 250K TPM • 20 RPD",
             "gemini-3-flash": "5 RPM • 250K TPM • 20 RPD",
         }
-        tokens_by_model = self.db.get_tokens_today_by_model()
+        usage_by_model = self.db.get_usage_today_by_model()
         enabled = set(self.cfg.enabled_models or FREE_GEMINI_MODELS[:3])
 
         for mid, label in models:
-            used = int(tokens_by_model.get(mid, 0))
+            u = usage_by_model.get(mid, {})
+            used = int(u.get("total", 0))
+            prompt_t = int(u.get("prompt", 0))
+            cand_t = int(u.get("candidates", 0))
+            thought_t = int(u.get("thoughts", 0))
+            reqs = int(u.get("requests", 0))
+            is_manual = bool(u.get("is_manual", False))
+
             limit = max(1000, int((self.cfg.model_token_limits or {}).get(mid, 250000)))
+            default_rpd = DEFAULT_MODEL_RPD_LIMITS.get(mid, 500 if "flash-lite" in mid else 20)
+            rpd_limit = max(1, int((self.cfg.model_rpd_limits or {}).get(mid, default_rpd)))
             pct = min(100, int(round((used / limit) * 100)))
-            is_reached = used >= limit
-            is_warn = (not is_reached) and pct >= int(self.cfg.warn_threshold_percent or 80)
+            is_reached = used >= limit or reqs >= rpd_limit
+            is_warn = (not is_reached) and (
+                pct >= int(self.cfg.warn_threshold_percent or 80)
+                or reqs >= int(rpd_limit * int(self.cfg.warn_threshold_percent or 80) / 100)
+            )
 
             card = QFrame()
             card.setStyleSheet("background: #1E293B; border: 1px solid #334155; border-radius: 10px; padding: 10px;")
@@ -234,21 +274,44 @@ class MainWindow(QMainWindow):
             card_lay.addLayout(head)
 
             lim_row = QHBoxLayout()
-            lim_lbl = QLabel("Hạn mức token / ngày:")
+            lim_lbl = QLabel("Token/ngày:")
             lim_lbl.setStyleSheet("color: #94A3B8; font-size: 11px; border: none;")
             lim_row.addWidget(lim_lbl)
             sp = QSpinBox()
             sp.setRange(1000, 50_000_000)
             sp.setSingleStep(50000)
             sp.setValue(limit)
-            sp.setFixedWidth(130)
+            sp.setFixedWidth(115)
             lim_row.addWidget(sp)
+
+            rpd_lbl = QLabel("RPD:")
+            rpd_lbl.setStyleSheet("color: #94A3B8; font-size: 11px; border: none;")
+            lim_row.addWidget(rpd_lbl)
+            rpd_sp = QSpinBox()
+            rpd_sp.setRange(1, 100_000)
+            rpd_sp.setSingleStep(5)
+            rpd_sp.setValue(rpd_limit)
+            rpd_sp.setFixedWidth(72)
+            lim_row.addWidget(rpd_sp)
+
             lim_row.addStretch()
+            sync_btn = QPushButton("Đồng bộ tay")
+            sync_btn.setStyleSheet("background: #0F172A; color: #93C5FD; border: 1px solid #3B82F6; padding: 3px 9px; font-size: 11px; border-radius: 6px;")
+            sync_btn.clicked.connect(lambda _=False, m=mid, t=used, r=reqs: self._open_sync_dialog(m, t, r))
+            lim_row.addWidget(sync_btn)
             card_lay.addLayout(lim_row)
+
+            if is_manual:
+                detail_txt = f"RPD: {reqs}/{rpd_limit} • đã đồng bộ tay từ AI Studio"
+            else:
+                detail_txt = f"In: {prompt_t:,} • Out: {cand_t:,} • Thought: {thought_t:,}  |  RPD: {reqs}/{rpd_limit}"
+            detail_lbl = QLabel(detail_txt)
+            detail_lbl.setStyleSheet("color: #94A3B8; font-size: 11px; border: none;")
+            card_lay.addWidget(detail_lbl)
 
             status_txt = " ⛔ Đã hết" if is_reached else (" ⚠ Sắp hết" if is_warn else "")
             meta_row = QHBoxLayout()
-            used_lbl = QLabel(f"Đã dùng: {used:,} / {limit:,}{status_txt}")
+            used_lbl = QLabel(f"Total: {used:,} / {limit:,}{status_txt}")
             used_lbl.setStyleSheet("color: #CBD5E1; font-size: 11px; border: none;")
             pct_lbl = QLabel(f"{pct}%")
             pct_lbl.setStyleSheet("color: #CBD5E1; font-size: 11px; border: none;")
@@ -271,7 +334,36 @@ class MainWindow(QMainWindow):
 
             self._ai_checks[mid] = cb
             self._ai_limits[mid] = sp
+            self._ai_rpd_limits[mid] = rpd_sp
             self.ai_list_layout.addWidget(card)
+
+    def _open_sync_dialog(self, model_id: str, current_tokens: int, current_reqs: int) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Đồng bộ tay — {model_id}")
+        form = QFormLayout(dlg)
+        info = QLabel("Nhập số đã dùng hiển thị trên aistudio.google.com/rate-limit:")
+        info.setWordWrap(True)
+        form.addRow(info)
+
+        tok_sp = QSpinBox()
+        tok_sp.setRange(0, 50_000_000)
+        tok_sp.setSingleStep(1000)
+        tok_sp.setValue(int(current_tokens))
+        req_sp = QSpinBox()
+        req_sp.setRange(0, 100_000)
+        req_sp.setValue(int(current_reqs))
+        form.addRow("Token đã dùng hôm nay (PT):", tok_sp)
+        form.addRow("Số lượt RPD đã dùng:", req_sp)
+
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        form.addRow(btns)
+
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.db.set_model_usage_override(self.cfg.provider, model_id, tok_sp.value(), req_sp.value())
+            self._rebuild_ai_rows()
+            self._update_quota_badge()
 
     def _enable_all_models(self) -> None:
         for cb in self._ai_checks.values():
@@ -293,11 +385,14 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Cảnh báo", "Hãy bật ít nhất 1 model AI!")
             return
         limits = {mid: sp.value() for mid, sp in self._ai_limits.items()}
+        rpd_limits = {mid: sp.value() for mid, sp in self._ai_rpd_limits.items()}
         self.cfg.enabled_models = enabled
         self.cfg.gemini_model = enabled[0]
         self.cfg.model_token_limits = limits
+        self.cfg.model_rpd_limits = rpd_limits
         self.cfg.daily_free_limit = sum(limits.get(m, 250000) for m in enabled)
         save_config(self.cfg)
+        self._rebuild_ai_rows()
         self._update_quota_badge()
         QMessageBox.information(self, "Đã lưu", f"Đã lưu {len(enabled)} model AI (tổng hạn mức: {self.cfg.daily_free_limit:,} token/ngày).")
 

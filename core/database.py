@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +11,24 @@ from core.config import get_app_data_dir
 
 def _now_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def get_pt_reset_info() -> tuple[str, str]:
+    """Return (current_pt_day_YYYY-MM-DD, approximate_local_reset_time_HH:MM)."""
+    try:
+        from zoneinfo import ZoneInfo
+
+        pt_now = datetime.now(ZoneInfo("America/Los_Angeles"))
+        offset = pt_now.utcoffset() or timedelta(hours=-8)
+        reset_hour = "14:00" if offset == timedelta(hours=-7) else "15:00"
+        return pt_now.strftime("%Y-%m-%d"), reset_hour
+    except Exception:
+        pt_now = datetime.now(timezone(timedelta(hours=-8)))
+        return pt_now.strftime("%Y-%m-%d"), "15:00"
+
+
+def ai_studio_day_key() -> str:
+    return get_pt_reset_info()[0]
 
 
 class Database:
@@ -83,10 +101,18 @@ class Database:
                 );
                 """
             )
-            # Safe migration for existing databases without tokens column
+            # Safe migration for existing databases without detailed token columns
             cols = [r["name"] for r in conn.execute("PRAGMA table_info(usage_logs)").fetchall()]
-            if "tokens" not in cols:
-                conn.execute("ALTER TABLE usage_logs ADD COLUMN tokens INTEGER DEFAULT 0")
+            for col_name, col_def in (
+                ("tokens", "INTEGER DEFAULT 0"),
+                ("prompt_tokens", "INTEGER DEFAULT 0"),
+                ("candidates_tokens", "INTEGER DEFAULT 0"),
+                ("thoughts_tokens", "INTEGER DEFAULT 0"),
+                ("is_manual", "INTEGER DEFAULT 0"),
+                ("manual_requests", "INTEGER DEFAULT 0"),
+            ):
+                if col_name not in cols:
+                    conn.execute(f"ALTER TABLE usage_logs ADD COLUMN {col_name} {col_def}")
 
     # --- Series ---
     def create_series(
@@ -278,26 +304,100 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    # --- Usage ---
-    def record_usage(self, provider: str, model: str, tokens: int = 0) -> None:
+    # --- Usage (aligned with Google AI Studio 00:00 PT reset) ---
+    def record_usage(
+        self,
+        provider: str,
+        model: str,
+        tokens: int = 0,
+        prompt_tokens: int = 0,
+        candidates_tokens: int = 0,
+        thoughts_tokens: int = 0,
+        is_manual: int = 0,
+        manual_requests: int = 0,
+    ) -> None:
         now = datetime.now()
+        pt_day = ai_studio_day_key()
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO usage_logs (provider, model, tokens, day, created_at) VALUES (?, ?, ?, ?, ?)",
-                (provider, model, max(0, int(tokens)), now.strftime("%Y-%m-%d"), now.strftime("%Y-%m-%d %H:%M:%S")),
+                """
+                INSERT INTO usage_logs
+                    (provider, model, tokens, prompt_tokens, candidates_tokens, thoughts_tokens, is_manual, manual_requests, day, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    provider,
+                    model,
+                    max(0, int(tokens)),
+                    max(0, int(prompt_tokens)),
+                    max(0, int(candidates_tokens)),
+                    max(0, int(thoughts_tokens)),
+                    1 if is_manual else 0,
+                    max(0, int(manual_requests)),
+                    pt_day,
+                    now.strftime("%Y-%m-%d %H:%M:%S"),
+                ),
             )
 
     def count_usage_today(self) -> int:
-        day = datetime.now().strftime("%Y-%m-%d")
+        day = ai_studio_day_key()
         with self._connect() as conn:
-            row = conn.execute("SELECT COUNT(*) AS cnt FROM usage_logs WHERE day = ?", (day,)).fetchone()
-            return int(row["cnt"]) if row else 0
+            rows = conn.execute(
+                "SELECT is_manual, manual_requests FROM usage_logs WHERE day = ?",
+                (day,),
+            ).fetchall()
+            return sum(int(r["manual_requests"] or 0) if r["is_manual"] else 1 for r in rows)
 
     def get_tokens_today_by_model(self) -> dict[str, int]:
-        day = datetime.now().strftime("%Y-%m-%d")
+        day = ai_studio_day_key()
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT model, COALESCE(SUM(tokens), 0) AS total FROM usage_logs WHERE day = ? GROUP BY model",
                 (day,),
             ).fetchall()
             return {str(r["model"]): int(r["total"]) for r in rows}
+
+    def get_usage_today_by_model(self) -> dict[str, dict[str, Any]]:
+        day = ai_studio_day_key()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    model,
+                    COALESCE(SUM(tokens), 0) AS total,
+                    COALESCE(SUM(prompt_tokens), 0) AS prompt,
+                    COALESCE(SUM(candidates_tokens), 0) AS candidates,
+                    COALESCE(SUM(thoughts_tokens), 0) AS thoughts,
+                    COALESCE(SUM(CASE WHEN is_manual = 1 THEN manual_requests ELSE 1 END), 0) AS requests,
+                    MAX(is_manual) AS has_manual
+                FROM usage_logs
+                WHERE day = ?
+                GROUP BY model
+                """,
+                (day,),
+            ).fetchall()
+            return {
+                str(r["model"]): {
+                    "total": int(r["total"]),
+                    "prompt": int(r["prompt"]),
+                    "candidates": int(r["candidates"]),
+                    "thoughts": int(r["thoughts"]),
+                    "requests": int(r["requests"]),
+                    "is_manual": bool(r["has_manual"]),
+                }
+                for r in rows
+            }
+
+    def set_model_usage_override(self, provider: str, model: str, total_tokens: int, requests: int) -> None:
+        day = ai_studio_day_key()
+        with self._connect() as conn:
+            conn.execute("DELETE FROM usage_logs WHERE day = ? AND model = ?", (day, model))
+            if total_tokens > 0 or requests > 0:
+                conn.execute(
+                    """
+                    INSERT INTO usage_logs
+                        (provider, model, tokens, prompt_tokens, candidates_tokens, thoughts_tokens, is_manual, manual_requests, day, created_at)
+                    VALUES (?, ?, ?, 0, 0, 0, 1, ?, ?, ?)
+                    """,
+                    (provider, model, max(0, int(total_tokens)), max(0, int(requests)), day, _now_iso()),
+                )

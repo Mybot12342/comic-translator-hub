@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import requests
 
-APP_VERSION = "2.8.0"
+APP_VERSION = "2.8.1"
 RELEASES_LATEST_API = "https://api.github.com/repos/Mybot12342/comic-translator-hub/releases/latest"
 RELEASES_PAGE_URL = "https://github.com/Mybot12342/comic-translator-hub/releases/latest"
 

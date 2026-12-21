@@ -408,6 +408,7 @@ class EditorView(QWidget):
                 source_lang=self.current_series.get("source_lang", "Tự động"),
                 glossary=glossary,
                 prev_context=self._get_prev_page_context(),
+                model_usage_today=self.db.get_tokens_today_by_model(),
             )
             self.bubbles[:] = translated_bubbles
             self.context_edit.setPlainText(new_summary)
@@ -448,11 +449,21 @@ class EditorView(QWidget):
         total_tokens = 0
         errors = 0
 
+        model_usage_today = self.db.get_tokens_today_by_model()
+
         try:
             workers = min(3, max(1, len(cfg.enabled_models or [])), len(pending))
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 fut_map = {
-                    pool.submit(auto_detect_and_translate_page, cfg, p["image_path"], genre, order, ""): p
+                    pool.submit(
+                        auto_detect_and_translate_page,
+                        cfg,
+                        p["image_path"],
+                        genre,
+                        order,
+                        "",
+                        model_usage_today,
+                    ): p
                     for p in pending
                 }
                 for fut in as_completed(fut_map):

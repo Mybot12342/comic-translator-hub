@@ -12,7 +12,7 @@
       <img src="../assets/icons/icon48.png" alt="Logo" />
       <div>
         <h1>COMIC TRANSLATOR HUB</h1>
-        <span class="subtitle">v2.8.0 • 7 model AI miễn phí xoay vòng</span>
+        <span class="subtitle">v2.8.1 • 7 model AI miễn phí xoay vòng</span>
       </div>
     </div>
     <div id="quota-box" class="quota-box">
@@ -96,7 +96,10 @@
       <button id="btn-open-aistudio-quota" class="btn full" style="background:#0f172a;border:1px solid #3b82f6;color:#93c5fd;margin-bottom:8px;">
         🔗 Xem token &amp; quota thật trên Google AI Studio
       </button>
-      <p class="hint">Bấm <b>Quét tất cả model AI Studio</b> để tự tải toàn bộ model hỗ trợ dịch truyện đang có trong tài khoản của bạn. Model nào không có quota miễn phí (0/0) sẽ tự được bỏ qua sang model khác.</p>
+      <div id="ai-reset-banner" class="quota-box" style="margin-top:0;margin-bottom:8px;font-size:11px;line-height:1.45;color:#cbd5e1;">
+        Đếm chính xác từ <b>usageMetadata</b> (Input / Output / Thought / Total) + <b>RPD</b> + <b>TPM 60s</b> theo chu kỳ <b>00:00 PT</b> của Google AI Studio.<br/>
+        <span style="color:#94a3b8;">Lưu ý: Gemini API không mở endpoint xem số dư tài khoản. Nếu dùng chung key ngoài Extension, bấm <b>Đồng bộ tay</b> trên từng model.</span>
+      </div>
       <div id="ai-model-list" class="card-list"></div>
       <button id="btn-save-ai" class="btn btn-primary full" style="margin-top:12px;">Lưu lựa chọn AI &amp; Hạn mức</button>
       <div id="ai-save-msg" class="hint"></div>

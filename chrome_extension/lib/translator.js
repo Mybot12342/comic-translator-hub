@@ -243,6 +243,7 @@ export async function translateComicImage({
       context_summary: prevContext || "",
       glossary_updates: [],
       tokensUsed: result.tokensUsed || 0,
+      usageMeta: result.usageMeta || { totalTokens: result.tokensUsed || 0, promptTokens: 0, candidatesTokens: 0, thoughtsTokens: 0, requests: 1 },
       usedModel: result.usedModel || ""
     };
   }
@@ -252,6 +253,7 @@ export async function translateComicImage({
     context_summary: String(parsed.c ?? parsed.context_summary ?? prevContext ?? "").trim(),
     glossary_updates: Array.isArray(parsed.glossary_updates) ? parsed.glossary_updates : [],
     tokensUsed: result.tokensUsed || 0,
+    usageMeta: result.usageMeta || { totalTokens: result.tokensUsed || 0, promptTokens: 0, candidatesTokens: 0, thoughtsTokens: 0, requests: 1 },
     usedModel: result.usedModel || ""
   };
 }
@@ -349,10 +351,11 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
   const chain = buildModelChain(settings, preferredModel, exhaustedModels);
   if (chain.length === 0) {
     throw new QuotaExceededError(
-      "Tất cả model AI bạn bật đều đã hết hạn mức token hôm nay. Hãy bật thêm model trong tab 'AI & Hạn mức' hoặc chờ sang ngày mai."
+      "Tất cả model AI bạn bật đều đã hết hạn mức token/RPD hôm nay. Hãy bật thêm model trong tab 'AI & Hạn mức' hoặc chờ giờ reset 00:00 PT."
     );
   }
   const triedModels = [];
+  const dailyExhausted = [];
   let lastError = null;
 
   // Pass 1: try every model that isn't cooling down or at RPM cap
@@ -369,6 +372,9 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
       if (err instanceof QuotaExceededError) {
         const waitSec = err.retrySeconds || 65;
         _modelCooldownUntil.set(model, Date.now() + waitSec * 1000);
+        if (err.isDailyQuota) {
+          dailyExhausted.push({ model, reason: err.dailyReason || "Chạm RPD Google AI Studio" });
+        }
         continue; // Immediately rotate to next free model!
       }
       if (err?.isNotFound) {
@@ -409,9 +415,11 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
   }
 
   const listStr = (triedModels.length ? triedModels : chain).join(", ");
-  throw new QuotaExceededError(
-    `Đã thử xoay vòng các model (${listStr}) nhưng đều đang chạm giới hạn (429) hoặc hết lượt tạm thời. Hãy đợi ~1 phút rồi thử lại.`
+  const finalErr = new QuotaExceededError(
+    `Đã thử xoay vòng các model (${listStr}) nhưng đều đang chạm giới hạn (429) hoặc hết lượt tạm thời. Hãy đợi ~1 phút hoặc chờ reset 00:00 PT.`
   );
+  finalErr.dailyExhausted = dailyExhausted;
+  throw finalErr;
 }
 
 // Per-model learned thinking mode: "level_minimal" -> "budget_zero" -> "none"
@@ -475,13 +483,26 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
   }
   if (res.status === 429 || text.includes("RESOURCE_EXHAUSTED")) {
     const isZeroQuota = /limit:\s*0\b|quota.*0\b/i.test(text);
+    const isDailyQuota = /PerDay|RequestsPerDay|TokensPerDay|generate_requests_per_model_per_day|\bRPD\b/i.test(text);
+    const metricMatch = text.match(/"quotaMetric"\s*:\s*"([^"]+)"/i);
+    const valueMatch = text.match(/"quotaValue"\s*:\s*"?(\d+)"?/i);
+    const shortMetric = metricMatch ? metricMatch[1].split("/").pop() : "";
+    const detailLabel = valueMatch ? `${shortMetric} (max ${valueMatch[1]})` : shortMetric;
     const err = new QuotaExceededError(
       isZeroQuota
         ? `Model ${model} không có quota miễn phí (0/0). Tự bỏ qua sang model khác...`
-        : `Model ${model} đã chạm giới hạn miễn phí (429). Đang chuyển model dự phòng...`
+        : isDailyQuota
+          ? `Model ${model} đã chạm giới hạn NGÀY trên Google AI Studio (${detailLabel || "RPD"}).`
+          : `Model ${model} đã chạm giới hạn phút (${detailLabel || "RPM/TPM"}). Đang chuyển model dự phòng...`
     );
-    // If a model has 0/0 free quota on this account, park it for 1 hour so it's never retried
-    err.retrySeconds = isZeroQuota ? 3600 : parseRetrySeconds(text);
+    // If a model has 0/0 free quota or hit daily RPD cap, park it longer
+    err.retrySeconds = isZeroQuota || isDailyQuota ? 3600 : parseRetrySeconds(text);
+    err.isDailyQuota = isZeroQuota || isDailyQuota;
+    err.dailyReason = isZeroQuota
+      ? "Quota 0/0 (không có gói miễn phí)"
+      : isDailyQuota
+        ? `Chạm RPD Google${valueMatch ? ` (${valueMatch[1]}/ngày)` : ""}`
+        : "";
     throw err;
   }
   if (res.status === 404) {
@@ -504,12 +525,28 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
     throw new TranslationError("Gemini không trả về nội dung (có thể bị bộ lọc an toàn chặn trang này).");
   }
   const usage = json?.usageMetadata || {};
-  const tokensUsed =
-    Number(usage.totalTokenCount) ||
-    Number(usage.promptTokenCount || 0) + Number(usage.candidatesTokenCount || 0) ||
-    Math.round((prompt.length + out.length) / 4 + 258);
+  const promptTokens = Number(usage.promptTokenCount || 0);
+  const candidatesTokens = Number(usage.candidatesTokenCount || 0);
+  const thoughtsTokens = Number(usage.thoughtsTokenCount || 0);
+  const exactTotal =
+    Number(usage.totalTokenCount || 0) ||
+    promptTokens + candidatesTokens + thoughtsTokens;
+  const isEstimated = !exactTotal;
+  const tokensUsed = exactTotal || Math.round((prompt.length + out.length) / 4 + 258);
 
-  return { rawText: out, tokensUsed, usedModel: model };
+  return {
+    rawText: out,
+    tokensUsed,
+    usageMeta: {
+      promptTokens,
+      candidatesTokens,
+      thoughtsTokens,
+      totalTokens: tokensUsed,
+      requests: 1,
+      isEstimated
+    },
+    usedModel: model
+  };
 }
 
 async function callOpenAI(settings, prompt, mimeType, base64Data) {
@@ -554,9 +591,22 @@ async function callOpenAI(settings, prompt, mimeType, base64Data) {
   if (!out) {
     throw new TranslationError("API không trả về kết quả hợp lệ.");
   }
-  const tokensUsed =
-    Number(json?.usage?.total_tokens) ||
-    Math.round((prompt.length + out.length) / 4 + 258);
+  const promptTokens = Number(json?.usage?.prompt_tokens || 0);
+  const candidatesTokens = Number(json?.usage?.completion_tokens || 0);
+  const exactTotal = Number(json?.usage?.total_tokens || 0) || promptTokens + candidatesTokens;
+  const tokensUsed = exactTotal || Math.round((prompt.length + out.length) / 4 + 258);
 
-  return { rawText: out, tokensUsed, usedModel: model };
+  return {
+    rawText: out,
+    tokensUsed,
+    usageMeta: {
+      promptTokens,
+      candidatesTokens,
+      thoughtsTokens: 0,
+      totalTokens: tokensUsed,
+      requests: 1,
+      isEstimated: !exactTotal
+    },
+    usedModel: model
+  };
 }

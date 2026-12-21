@@ -288,6 +288,12 @@ function buildModelDisplayList() {
 function renderAiModelsTab(settings, quota) {
   const list = document.getElementById("ai-model-list");
   if (!list) return;
+  const resetBanner = document.getElementById("ai-reset-banner");
+  if (resetBanner && quota?.day) {
+    resetBanner.innerHTML =
+      `Chu kỳ ngày AI Studio: <b>${quota.day} (PT)</b> • tự reset lúc <b>${quota.resetHourLocal || "15:00"} giờ VN</b> • Tổng: <b>${Number(quota.usedRequests || 0)}</b> lượt gọi.<br/>` +
+      `<span style="color:#94a3b8;">Đếm thật từ <b>usageMetadata</b> (Input/Output/Thought/Total) + <b>RPD</b> + <b>TPM 60s</b>. Nếu dùng chung key bên ngoài, bấm <b>Đồng bộ tay</b>.</span>`;
+  }
   list.innerHTML = "";
   const enabled = new Set(
     Array.isArray(settings.enabledModels) && settings.enabledModels.length
@@ -295,15 +301,43 @@ function renderAiModelsTab(settings, quota) {
       : AI_MODEL_CATALOG.map((m) => m.id)
   );
   const limits = settings.modelTokenLimits || {};
+  const rpdLimits = settings.modelRpdLimits || {};
   const modelQuotas = quota?.modelQuotas || {};
+  const fmt = (n) => Number(n || 0).toLocaleString("vi-VN");
 
   for (const m of buildModelDisplayList()) {
     const isOn = enabled.has(m.id);
-    const mq = modelQuotas[m.id] || { usedTokens: 0, limit: limits[m.id] || 250000, percent: 0, isWarning: false, isReached: false };
+    const defaultRpd = m.id.includes("flash-lite") ? 500 : 20;
+    const mq = modelQuotas[m.id] || {
+      usedTokens: 0,
+      promptTokens: 0,
+      candidatesTokens: 0,
+      thoughtsTokens: 0,
+      usedRequests: 0,
+      tpmWindowTokens: 0,
+      limit: limits[m.id] || 250000,
+      rpdLimit: rpdLimits[m.id] || defaultRpd,
+      percent: 0,
+      rpdPercent: 0,
+      isWarning: false,
+      isReached: false,
+      isDailyLocked: false,
+      exhaustedReason: ""
+    };
     const card = document.createElement("div");
     card.className = `ai-card${isOn ? "" : " disabled"}`;
     const barColor = mq.isReached ? "#ef4444" : mq.isWarning ? "#f59e0b" : "#3b82f6";
-    const statusText = mq.isReached ? "⛔ Đã hết" : mq.isWarning ? "⚠ Sắp hết" : "";
+    const statusText = mq.isDailyLocked
+      ? `⛔ ${mq.exhaustedReason || "Chạm RPD Google"}`
+      : mq.isReached
+        ? "⛔ Đã hết"
+        : mq.isWarning
+          ? "⚠ Sắp hết"
+          : "";
+    const syncTag = mq.isManualSync ? " • đã đồng bộ tay" : "";
+    const detailLine = mq.isManualSync
+      ? `RPD: <b>${fmt(mq.usedRequests)}/${fmt(mq.rpdLimit)}</b> • TPM (60s): <b>${fmt(mq.tpmWindowTokens)}</b>${syncTag}`
+      : `In: <b>${fmt(mq.promptTokens)}</b> • Out: <b>${fmt(mq.candidatesTokens)}</b> • Thought: <b>${fmt(mq.thoughtsTokens)}</b> | RPD: <b>${fmt(mq.usedRequests)}/${fmt(mq.rpdLimit)}</b> • TPM(60s): <b>${fmt(mq.tpmWindowTokens)}</b>`;
 
     card.innerHTML = `
       <div class="ai-head">
@@ -313,18 +347,65 @@ function renderAiModelsTab(settings, quota) {
         </label>
         <span class="ai-rpm">${m.rpm}</span>
       </div>
-      <div class="ai-limit-row">
-        <span>Hạn mức token / ngày:</span>
-        <input type="number" class="ai-limit-input" data-model="${m.id}" min="1000" step="10000" value="${limits[m.id] || mq.limit || 250000}" />
+      <div class="ai-limit-row" style="justify-content:space-between;flex-wrap:wrap;gap:6px;">
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span>Token/ngày:</span>
+          <input type="number" class="ai-limit-input" data-model="${m.id}" min="1000" step="10000" value="${limits[m.id] || mq.limit || 250000}" style="width:92px;" />
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span>RPD:</span>
+          <input type="number" class="ai-rpd-input" data-model="${m.id}" min="1" step="5" value="${rpdLimits[m.id] || mq.rpdLimit || defaultRpd}" style="width:58px;" />
+        </div>
+        <button type="button" class="btn btn-small ai-sync-toggle">Đồng bộ tay</button>
       </div>
+      <div class="ai-breakdown">${detailLine}</div>
       <div class="ai-quota-meta">
-        <span>Đã dùng: <b>${Number(mq.usedTokens || 0).toLocaleString("vi-VN")}</b> / ${Number(mq.limit || 250000).toLocaleString("vi-VN")} ${statusText}</span>
+        <span>Total: <b>${fmt(mq.usedTokens)}</b> / ${fmt(mq.limit || 250000)} ${statusText}</span>
         <span>${mq.percent || 0}%</span>
       </div>
       <div class="quota-bar"><div class="quota-fill" style="width:${mq.percent || 0}%;background:${barColor};"></div></div>
+      <div class="ai-sync-box">
+        <div style="font-size:10.5px;color:#93c5fd;margin-bottom:5px;">Nhập số đã dùng xem trên <b>aistudio.google.com/rate-limit</b>:</div>
+        <div class="ai-sync-grid">
+          <input type="number" class="sync-tokens" min="0" value="${mq.usedTokens || 0}" placeholder="Token đã dùng" />
+          <input type="number" class="sync-reqs" min="0" value="${mq.usedRequests || 0}" placeholder="RPD đã dùng" />
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button type="button" class="btn btn-primary btn-small sync-apply" style="flex:1;">Cập nhật số liệu</button>
+          <button type="button" class="btn btn-small sync-reset">Về 0</button>
+        </div>
+      </div>
     `;
     card.querySelector(".ai-enable").addEventListener("change", (e) => {
       card.classList.toggle("disabled", !e.target.checked);
+    });
+    const syncBox = card.querySelector(".ai-sync-box");
+    card.querySelector(".ai-sync-toggle").addEventListener("click", () => {
+      syncBox.classList.toggle("open");
+    });
+    card.querySelector(".sync-apply").addEventListener("click", async () => {
+      const usedTokens = Number(card.querySelector(".sync-tokens").value) || 0;
+      const usedRequests = Number(card.querySelector(".sync-reqs").value) || 0;
+      const resp = await sendBg({
+        type: "SET_MODEL_USAGE_OVERRIDE",
+        model: m.id,
+        usedTokens,
+        usedRequests,
+        clearLock: true
+      });
+      renderQuota(resp.quota);
+      renderAiModelsTab(currentSettings, resp.quota);
+    });
+    card.querySelector(".sync-reset").addEventListener("click", async () => {
+      const resp = await sendBg({
+        type: "SET_MODEL_USAGE_OVERRIDE",
+        model: m.id,
+        usedTokens: 0,
+        usedRequests: 0,
+        clearLock: true
+      });
+      renderQuota(resp.quota);
+      renderAiModelsTab(currentSettings, resp.quota);
     });
     list.appendChild(card);
   }
@@ -415,12 +496,17 @@ document.getElementById("btn-save-ai").addEventListener("click", async () => {
   document.querySelectorAll(".ai-limit-input").forEach((el) => {
     modelTokenLimits[el.dataset.model] = Math.max(1000, Number(el.value) || 250000);
   });
+  const modelRpdLimits = { ...(currentSettings.modelRpdLimits || {}) };
+  document.querySelectorAll(".ai-rpd-input").forEach((el) => {
+    modelRpdLimits[el.dataset.model] = Math.max(1, Number(el.value) || 20);
+  });
   const combinedLimit = enabledModels.reduce((s, m) => s + (modelTokenLimits[m] || 250000), 0);
   const resp = await sendBg({
     type: "SAVE_SETTINGS",
     settings: {
       enabledModels,
       modelTokenLimits,
+      modelRpdLimits,
       geminiModel: enabledModels[0],
       geminiFallbackModel: enabledModels.slice(1).join(", "),
       dailyTokenLimit: combinedLimit

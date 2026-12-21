@@ -260,7 +260,11 @@ def _call_gemini_pool(cfg: AppConfig, prompt: str, mime: str, img_b64: str, sing
     raise last_err or QuotaExceededError("Tất cả model miễn phí đang tạm nghỉ/hết lượt. Hãy thử lại sau 1 phút.")
 
 
-def translate_full_screen_image(cfg: AppConfig, pil_image: Image.Image) -> tuple[list[dict[str, Any]], int, str]:
+def translate_full_screen_image(
+    cfg: AppConfig,
+    pil_image: Image.Image,
+    model_usage_today: dict[str, int] | None = None,
+) -> tuple[list[dict[str, Any]], int, str]:
     """Auto-detect & translate all comic speech bubbles on a captured Windows screen."""
     mime, img_b64, orig_w, orig_h = _compress_image_to_base64(pil_image=pil_image, max_width=960, quality=74)
     order = cfg.default_reading_order or "RTL"
@@ -271,7 +275,9 @@ def translate_full_screen_image(cfg: AppConfig, pil_image: Image.Image) -> tuple
         "box_2d = [ymin,xmin,ymax,xmax] thang 0..1000 ôm sát khối chữ.\n"
         'Trả DUY NHẤT JSON: {"bubbles":[{"id":"1","box_2d":[y1,x1,y2,x2],"text_vi":"..."}]}'
     )
-    raw, tokens, model = _call_gemini_pool(cfg, prompt, mime, img_b64, single_bubble=False)
+    raw, tokens, model = _call_gemini_pool(
+        cfg, prompt, mime, img_b64, single_bubble=False, model_usage_today=model_usage_today
+    )
     parsed = _extract_json_object(raw)
     out: list[dict[str, Any]] = []
     for idx, b in enumerate(parsed.get("bubbles") or [], start=1):
@@ -296,14 +302,20 @@ def translate_full_screen_image(cfg: AppConfig, pil_image: Image.Image) -> tuple
     return out, tokens, model
 
 
-def translate_single_overlay_image(cfg: AppConfig, pil_image: Image.Image) -> tuple[str, int, str]:
+def translate_single_overlay_image(
+    cfg: AppConfig,
+    pil_image: Image.Image,
+    model_usage_today: dict[str, int] | None = None,
+) -> tuple[str, int, str]:
     """Translate a single screen-captured speech bubble image for the Windows Overlay mode."""
     mime, img_b64, _, _ = _compress_image_to_base64(pil_image=pil_image, max_width=384, quality=75)
     prompt = (
         f"Dịch thoại {cfg.comic_type} ({cfg.default_genre}) sang tiếng Việt tự nhiên, không chép tiếng gốc. "
         'Trả JSON: {"text_vi":"..."}'
     )
-    raw, tokens, model = _call_gemini_pool(cfg, prompt, mime, img_b64, single_bubble=True)
+    raw, tokens, model = _call_gemini_pool(
+        cfg, prompt, mime, img_b64, single_bubble=True, model_usage_today=model_usage_today
+    )
     parsed = _extract_json_object(raw)
     text_vi = str(parsed.get("text_vi") or "").strip()
     return text_vi, tokens, model
@@ -315,6 +327,7 @@ def auto_detect_and_translate_page(
     genre: str = "",
     reading_order: str = "",
     prev_context: str = "",
+    model_usage_today: dict[str, int] | None = None,
 ) -> tuple[list[dict[str, Any]], str, int, str]:
     """Auto-detect all speech bubbles + translate into Vietnamese (compact JSON for ~50% fewer tokens)."""
     mime, img_b64, orig_w, orig_h = _compress_image_to_base64(image_path=image_path, max_width=640, quality=66)
@@ -327,7 +340,9 @@ def auto_detect_and_translate_page(
         "r=[y1,x1,y2,x2] (0..1000) ôm sát chữ trong bong bóng.\n"
         'JSON duy nhất: {"b":[{"r":[y1,x1,y2,x2],"g":"s","t":"..."}],"c":"tóm tắt ngắn"}'
     )
-    raw, tokens, model = _call_gemini_pool(cfg, prompt, mime, img_b64, single_bubble=False)
+    raw, tokens, model = _call_gemini_pool(
+        cfg, prompt, mime, img_b64, single_bubble=False, model_usage_today=model_usage_today
+    )
     parsed = _extract_json_object(raw)
 
     bubbles: list[dict[str, Any]] = []
@@ -376,10 +391,13 @@ def translate_page_bubbles(
     source_lang: str = "Tự động",
     glossary: list[dict[str, str]] | None = None,
     prev_context: str = "",
+    model_usage_today: dict[str, int] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """Translate manually drawn bubbles or auto-detect if none drawn."""
     if not bubbles:
-        detected, summary, _, _ = auto_detect_and_translate_page(cfg, image_path, genre, reading_order, prev_context)
+        detected, summary, _, _ = auto_detect_and_translate_page(
+            cfg, image_path, genre, reading_order, prev_context, model_usage_today=model_usage_today
+        )
         return detected, summary
 
     ordered = sort_bubbles_reading_order([dict(b) for b in bubbles], reading_order)
@@ -391,7 +409,9 @@ def translate_page_bubbles(
         'Trả DUY NHẤT JSON: {"items":[{"id":"...","text_vi":"..."}],"context_summary":"1 câu ngắn"}\n'
         f"Khung: {json.dumps(bubble_desc, ensure_ascii=False)}"
     )
-    raw, _, _ = _call_gemini_pool(cfg, prompt, mime, img_b64, single_bubble=False)
+    raw, _, _ = _call_gemini_pool(
+        cfg, prompt, mime, img_b64, single_bubble=False, model_usage_today=model_usage_today
+    )
     parsed = _extract_json_object(raw)
     items_by_id = {str(it.get("id")): it for it in parsed.get("items") or [] if isinstance(it, dict)}
     for b in ordered:

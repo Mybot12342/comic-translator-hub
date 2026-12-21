@@ -17,6 +17,9 @@ FREE_GEMINI_MODELS = [
 ]
 
 DEFAULT_MODEL_LIMITS = {m: 250000 for m in FREE_GEMINI_MODELS}
+DEFAULT_MODEL_RPD_LIMITS = {
+    m: (500 if "flash-lite" in m else 20) for m in FREE_GEMINI_MODELS
+}
 
 
 def get_app_data_dir() -> Path:
@@ -32,6 +35,7 @@ class AppConfig:
     gemini_model: str = "gemini-3.5-flash-lite"
     enabled_models: list[str] = field(default_factory=lambda: list(FREE_GEMINI_MODELS))
     model_token_limits: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_MODEL_LIMITS))
+    model_rpd_limits: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_MODEL_RPD_LIMITS))
     discovered_models: list[dict[str, str]] = field(default_factory=list)
     provider: str = "gemini"  # "gemini" | "openai"
     openai_api_key: str = ""
