@@ -1,30 +1,40 @@
-# Comic Translator Hub
+# Comic Translator Hub (Chrome Extension v2.0 + Windows App)
 
-Ứng dụng desktop Windows giúp dịch truyện tranh (Manga, Manhwa, Manhua, Comic) sang tiếng Việt theo từng khung thoại **đúng ngữ cảnh**, đóng gói sẵn file `.exe` để ai cũng tải về chạy ngay mà không cần cài Python.
+Bộ công cụ dịch truyện tranh (Manga, Manhwa, Manhua, Comic — Nhật, Hàn, Trung, Anh, Tây Ban Nha...) sang tiếng Việt **đúng ngữ cảnh**, hoàn toàn miễn phí qua GitHub Releases.
 
-## Tính năng chính
-- **Hub quản lý theo từng Bộ truyện**: chia theo Bộ truyện → Chapter → Trang.
-- **Lịch sử đã dịch**: ghi nhớ các bộ/chapter đã dịch gần đây, nhấp đúp để tiếp tục ngay.
-- **Kéo thả đơn giản**: kéo thả ảnh vào khung giữa, kéo chuột vẽ khung thoại, kéo di chuyển & đổi kích thước 4 góc khung.
-- **Dịch đúng ngữ cảnh tiếng Việt**: AI (Google Gemini Vision) đọc cả trang và các khung theo thứ tự đọc (RTL/LTR), giữ đúng xưng hô và cập nhật tóm tắt ngữ cảnh cho trang sau.
-- **Nhắc nhở giới hạn miễn phí**: đếm lượt dịch trong ngày, cảnh báo sớm ở 80% và tạm dừng hỏi xác nhận ở 100% để tránh vô tình chuyển sang gói trả phí.
+## 1. Bản Chrome Extension v2.0 (Khuyên dùng — Quét Toàn Chap Trực Tiếp Trên Web)
+- **Quét toàn bộ chapter chỉ với 1 nút bấm**: Tự phát hiện toàn bộ trang truyện (bỏ qua quảng cáo, tự xử lý lazy-load & lỗi CORS), tự nhận diện khung thoại & chữ nổi ngoài khung.
+- **Đồng bộ 3 bộ font tiếng Việt nhúng sẵn** hòa quyện tự nhiên vào khung truyện:
+  - **Chiêu thức / Kỹ năng**: Font serif sắc cạnh nghiêng kiểu fantasy (*Philosopher Bold Italic*).
+  - **Hành động / Hét / Chữ nổi trên đường tốc độ**: Font đậm nghiêng viết hoa (*Barlow Condensed ExtraBold Italic*) kèm **viền trắng dày bo tròn**.
+  - **Thoại thường**: Font truyện tranh viết tay (*Patrick Hand*), xóa nền mềm theo đúng màu bên trong bong bóng thoại.
+- **Giữ mạch ngữ cảnh xuyên suốt cả chap** + tự lưu bảng tên nhân vật/xưng hô theo từng bộ truyện.
+- **Hub Bộ truyện & Lịch sử** ngay trong Side Panel + bộ nhớ đệm (mở lại chap cũ không tốn lượt API).
+- **Bảo vệ gói miễn phí**: Tự đếm lượt dịch trong ngày, cảnh báo ở **80%** và tạm dừng hỏi xác nhận ở **100%** để tránh vô tình trả phí.
 
-## Tải về & Sử dụng (Không cần cài đặt)
-1. Vào mục **Releases** trên GitHub của dự án: `https://github.com/<ten-cua-ban>/<ten-repo>/releases/latest`
-2. Tải `ComicTranslatorHub-Windows.zip`, giải nén và chạy `ComicTranslatorHub.exe`.
-3. Bấm **Cài đặt API**, dán **Gemini API Key miễn phí** (tạo tại Google AI Studio) → Lưu.
-4. Tạo bộ truyện mới → Thêm ảnh (hoặc kéo thả ảnh) → Kéo chuột vẽ khung thoại → Bấm **Dịch trang này**.
+### Cách cài Chrome Extension miễn phí (30 giây)
+1. Tải `ComicTranslator-ChromeExtension.zip` tại [GitHub Releases](https://github.com/Mybot12342/comic-translator-hub/releases/latest) và giải nén ra một thư mục (ví dụ `C:\ComicTranslatorExtension`).
+2. Mở Google Chrome (hoặc Edge / Brave), gõ vào thanh địa chỉ: `chrome://extensions`
+3. Bật **Chế độ dành cho nhà phát triển (Developer mode)** ở góc trên bên phải.
+4. Bấm **Tải tiện ích đã giải nén (Load unpacked)** → chọn thư mục vừa giải nén.
+5. Bấm vào biểu tượng Extension để mở **Hub**, vào tab **Cài đặt & Font** dán **Gemini API Key miễn phí** (tạo tại Google AI Studio) → bấm **Lưu cài đặt**.
+6. Mở bất kỳ trang đọc truyện nào và bấm **⚡ Quét toàn chap**! *(Phím tắt `Alt+T` để bật/tắt so sánh Gốc ↔ Dịch).*
 
-## Tự động tạo link tải trên GitHub
-Đẩy mã nguồn lên repo GitHub, sau đó gắn tag phiên bản:
-```bash
-git tag v1.0.0
-git push origin v1.0.0
-```
-GitHub Actions (`.github/workflows/build-release.yml`) sẽ tự động đóng gói `ComicTranslatorHub.exe` thành `ComicTranslatorHub-Windows.zip` và đăng lên mục **Releases**.
+---
 
-## Chạy từ mã nguồn (dành cho dev)
+## 2. Bản Desktop Windows (.exe — Kéo Thả Khung Dịch Ngoại Tuyến)
+1. Tải `ComicTranslatorHub-Windows.zip` tại [GitHub Releases](https://github.com/Mybot12342/comic-translator-hub/releases/latest).
+2. Giải nén và chạy `ComicTranslatorHub.exe` (không cần cài Python).
+3. Dán Gemini API Key trong **Cài đặt API**, tạo Bộ truyện, kéo thả ảnh & vẽ khung dịch.
+
+---
+
+## Tự động phát hành phiên bản mới lên GitHub
 ```powershell
-pip install -r requirements.txt
-python app.py
+git add .
+git commit -m "Release v2.0.0 Chrome Extension"
+git push origin main
+git tag v2.0.0
+git push origin v2.0.0
 ```
+GitHub Actions sẽ tự đóng gói cả `ComicTranslator-ChromeExtension.zip` và `ComicTranslatorHub-Windows.zip` lên mục **Releases**.

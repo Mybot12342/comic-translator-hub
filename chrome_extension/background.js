@@ -1,0 +1,222 @@
+import {
+  clearTranslationCache,
+  deleteSeries,
+  getCachedPage,
+  getHistory,
+  getQuotaStatus,
+  getSeriesGlossary,
+  getSeriesLibrary,
+  getSettings,
+  incrementUsage,
+  normalizeSeriesKey,
+  saveSettings,
+  setCachedPage,
+  upsertSeriesProgress
+} from "./lib/storage.js";
+import { QuotaExceededError, translateComicImage } from "./lib/translator.js";
+
+// Open Side Panel automatically when clicking the extension toolbar icon
+chrome.sidePanel
+  .setPanelBehavior({ openPanelOnActionClick: true })
+  .catch(() => {});
+
+function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+async function fetchImageAsBase64(imageUrl) {
+  if (imageUrl.startsWith("data:")) {
+    const match = imageUrl.match(/^data:([^;]+);base64,(.+)$/);
+    if (!match) throw new Error("Định dạng data URL không hợp lệ.");
+    return { mimeType: match[1], base64: match[2], dataUrl: imageUrl };
+  }
+
+  const res = await fetch(imageUrl, { credentials: "include" });
+  if (!res.ok) {
+    throw new Error(`Không tải được ảnh (${res.status}): ${imageUrl}`);
+  }
+  const blob = await res.blob();
+  const mimeType = blob.type && blob.type.startsWith("image/") ? blob.type : "image/jpeg";
+  const buf = await blob.arrayBuffer();
+  const base64 = arrayBufferToBase64(buf);
+  return {
+    mimeType,
+    base64,
+    dataUrl: `data:${mimeType};base64,${base64}`
+  };
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  handleMessage(message, sender)
+    .then((result) => sendResponse({ ok: true, ...result }))
+    .catch((err) => {
+      sendResponse({
+        ok: false,
+        error: err?.message || String(err),
+        quotaExceeded: err instanceof QuotaExceededError
+      });
+    });
+  return true; // keep channel open for async response
+});
+
+async function handleMessage(msg, sender) {
+  switch (msg.type) {
+    case "GET_BOOTSTRAP": {
+      const settings = await getSettings();
+      const quota = await getQuotaStatus(settings);
+      const seriesLibrary = await getSeriesLibrary();
+      const history = await getHistory();
+      return { settings, quota, seriesLibrary, history };
+    }
+
+    case "SAVE_SETTINGS": {
+      const settings = await saveSettings(msg.settings || {});
+      const quota = await getQuotaStatus(settings);
+      return { settings, quota };
+    }
+
+    case "DELETE_SERIES": {
+      await deleteSeries(msg.seriesTitle);
+      return {
+        seriesLibrary: await getSeriesLibrary(),
+        history: await getHistory()
+      };
+    }
+
+    case "CLEAR_CACHE": {
+      await clearTranslationCache();
+      return { cleared: true };
+    }
+
+    case "OPEN_SIDEPANEL": {
+      if (sender?.tab?.windowId) {
+        await chrome.sidePanel.open({ windowId: sender.tab.windowId });
+      }
+      return { opened: true };
+    }
+
+    case "FETCH_IMAGE_BASE64": {
+      const img = await fetchImageAsBase64(msg.imageUrl);
+      return img;
+    }
+
+    case "GET_CACHED_PAGES": {
+      const urls = Array.isArray(msg.imageUrls) ? msg.imageUrls : [];
+      const hits = {};
+      for (const u of urls) {
+        const c = await getCachedPage(u);
+        if (c) hits[u] = c;
+      }
+      return { hits };
+    }
+
+    case "SAVE_MANUAL_EDIT": {
+      const { imageUrl, bubbles, context_summary } = msg;
+      const existing = (await getCachedPage(imageUrl)) || {};
+      await setCachedPage(imageUrl, {
+        ...existing,
+        bubbles,
+        context_summary: context_summary ?? existing.context_summary ?? ""
+      });
+      return { saved: true };
+    }
+
+    case "TRANSLATE_PAGE": {
+      const {
+        imageUrl,
+        inlineDataUrl,
+        pageTitle,
+        pageUrl,
+        pageIndex = 1,
+        totalPages = 1,
+        prevContext = "",
+        bypassCache = false,
+        forceOverLimit = false
+      } = msg;
+
+      const settings = await getSettings();
+      const seriesTitle = normalizeSeriesKey(pageTitle, pageUrl);
+
+      // 1. Check cache first (0 API cost!)
+      if (!bypassCache && imageUrl) {
+        const cached = await getCachedPage(imageUrl);
+        if (cached && Array.isArray(cached.bubbles)) {
+          const img = inlineDataUrl
+            ? await fetchImageAsBase64(inlineDataUrl)
+            : await fetchImageAsBase64(imageUrl).catch(() => null);
+          return {
+            fromCache: true,
+            bubbles: cached.bubbles,
+            context_summary: cached.context_summary || prevContext,
+            imageDataUrl: img?.dataUrl || null,
+            quota: await getQuotaStatus(settings)
+          };
+        }
+      }
+
+      // 2. Check free-tier daily quota guard
+      const quotaBefore = await getQuotaStatus(settings);
+      if (quotaBefore.isReached && !forceOverLimit) {
+        return {
+          limitReached: true,
+          quota: quotaBefore
+        };
+      }
+
+      // 3. Fetch clean image (CORS-free)
+      const img = inlineDataUrl
+        ? await fetchImageAsBase64(inlineDataUrl)
+        : await fetchImageAsBase64(imageUrl);
+
+      // 4. Call Vision AI with full-chapter rolling context + series glossary
+      const glossary = await getSeriesGlossary(seriesTitle);
+      const result = await translateComicImage({
+        settings,
+        mimeType: img.mimeType,
+        base64Data: img.base64,
+        genre: settings.defaultGenre,
+        readingOrder: settings.readingOrder,
+        sourceLang: settings.sourceLang,
+        glossary,
+        prevContext,
+        pageIndex,
+        totalPages
+      });
+
+      // 5. Save cache, usage counter, and series/history Hub
+      if (imageUrl) {
+        await setCachedPage(imageUrl, {
+          bubbles: result.bubbles,
+          context_summary: result.context_summary
+        });
+      }
+      const quotaAfter = await incrementUsage();
+      await upsertSeriesProgress({
+        seriesTitle,
+        chapterTitle: pageTitle || seriesTitle,
+        pageUrl,
+        coverUrl: imageUrl,
+        pagesTranslatedDelta: 1,
+        glossaryUpdates: result.glossary_updates,
+        contextSummary: result.context_summary
+      });
+
+      return {
+        fromCache: false,
+        bubbles: result.bubbles,
+        context_summary: result.context_summary,
+        imageDataUrl: img.dataUrl,
+        quota: quotaAfter
+      };
+    }
+
+    default:
+      throw new Error(`Không hỗ trợ lệnh: ${msg.type}`);
+  }
+}

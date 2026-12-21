@@ -1,0 +1,253 @@
+function sendBg(payload) {
+  return new Promise((resolve, reject) => {
+    chrome.runtime.sendMessage(payload, (resp) => {
+      if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
+      if (!resp || !resp.ok) return reject(new Error(resp?.error || "Lỗi kết nối background"));
+      resolve(resp);
+    });
+  });
+}
+
+async function sendToActiveTab(payload) {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab?.id) throw new Error("Không tìm thấy tab đang mở.");
+  return new Promise((resolve, reject) => {
+    chrome.tabs.sendMessage(tab.id, payload, (resp) => {
+      if (chrome.runtime.lastError) {
+        reject(new Error("Hãy tải lại trang truyện (F5) rồi thử bấm lại nhé!"));
+        return;
+      }
+      resolve(resp);
+    });
+  });
+}
+
+let currentSettings = {};
+
+function renderQuota(quota) {
+  const box = document.getElementById("quota-box");
+  const label = document.getElementById("quota-label");
+  const pct = document.getElementById("quota-pct");
+  const fill = document.getElementById("quota-fill");
+
+  box.className = "quota-box";
+  if (quota.isReached) {
+    box.classList.add("reached");
+    label.textContent = `⚠ Đã đạt giới hạn miễn phí: ${quota.usedToday}/${quota.dailyLimit} lượt`;
+  } else if (quota.isWarning) {
+    box.classList.add("warn");
+    label.textContent = `⚠ Sắp chạm giới hạn miễn phí: ${quota.usedToday}/${quota.dailyLimit} lượt`;
+  } else {
+    label.textContent = `Hôm nay: ${quota.usedToday}/${quota.dailyLimit} lượt miễn phí`;
+  }
+  pct.textContent = `${quota.percent}%`;
+  fill.style.width = `${quota.percent}%`;
+}
+
+function renderSeries(seriesLibrary) {
+  const list = document.getElementById("series-list");
+  const entries = Object.values(seriesLibrary || {});
+  list.innerHTML = "";
+
+  if (!entries.length) {
+    list.innerHTML = `<div class="hint">Chưa có bộ truyện nào. Mở một trang web truyện và bấm <b>Quét &amp; Dịch Toàn Chap</b> để bắt đầu!</div>`;
+    return;
+  }
+
+  for (const s of entries) {
+    const chaps = Object.values(s.chapters || {});
+    const latestChap = chaps[chaps.length - 1];
+    const totalPages = chaps.reduce((sum, c) => sum + (c.translatedPages || 0), 0);
+
+    const card = document.createElement("div");
+    card.className = "card";
+    card.innerHTML = `
+      <div class="card-title"></div>
+      <div class="card-meta">${chaps.length} chap • ${totalPages} lượt dịch • ${(s.glossary || []).length} thuật ngữ xưng hô<br/>Cập nhật: ${s.updatedAt || ""}</div>
+      <div class="card-actions">
+        <button class="btn btn-primary btn-small open-btn">Đọc tiếp</button>
+        <button class="btn btn-small del-btn">Xóa</button>
+      </div>
+    `;
+    card.querySelector(".card-title").textContent = s.title;
+    card.querySelector(".open-btn").addEventListener("click", () => {
+      if (latestChap?.url) chrome.tabs.create({ url: latestChap.url });
+    });
+    card.querySelector(".del-btn").addEventListener("click", async () => {
+      if (!confirm(`Xóa "${s.title}" khỏi thư viện?`)) return;
+      const resp = await sendBg({ type: "DELETE_SERIES", seriesTitle: s.title });
+      renderSeries(resp.seriesLibrary);
+      renderHistory(resp.history);
+    });
+    list.appendChild(card);
+  }
+}
+
+function renderHistory(history) {
+  const list = document.getElementById("history-list");
+  list.innerHTML = "";
+
+  if (!history || !history.length) {
+    list.innerHTML = `<div class="hint">Chưa có lịch sử dịch nào.</div>`;
+    return;
+  }
+
+  for (const h of history) {
+    const card = document.createElement("div");
+    card.className = "card";
+    card.innerHTML = `
+      <div class="card-title"></div>
+      <div class="card-meta"></div>
+      <div class="card-actions">
+        <button class="btn btn-primary btn-small open-btn">Mở lại chap này</button>
+      </div>
+    `;
+    card.querySelector(".card-title").textContent = h.chapterTitle || h.seriesTitle;
+    card.querySelector(".card-meta").textContent = `${h.seriesTitle} • ${h.updatedAt}`;
+    card.querySelector(".open-btn").addEventListener("click", () => {
+      if (h.url) chrome.tabs.create({ url: h.url });
+    });
+    list.appendChild(card);
+  }
+}
+
+function populateSettings(s) {
+  currentSettings = { ...s };
+  document.getElementById("set-provider").value = s.provider || "gemini";
+  document.getElementById("set-gemini-key").value = s.geminiApiKey || "";
+  document.getElementById("set-gemini-model").value = s.geminiModel || "gemini-2.5-flash";
+  document.getElementById("set-openai-key").value = s.openaiApiKey || "";
+  document.getElementById("set-openai-base").value = s.openaiBaseUrl || "https://api.openai.com/v1";
+  document.getElementById("set-openai-model").value = s.openaiModel || "gpt-4o-mini";
+  document.getElementById("set-limit").value = s.dailyFreeLimit || 100;
+  document.getElementById("set-warn").value = s.warnThresholdPercent || 80;
+  document.getElementById("set-order").value = s.readingOrder || "RTL";
+  document.getElementById("set-genre").value = s.defaultGenre || "Hành động / Fantasy";
+  document.getElementById("set-font-scale").value = s.fontScale || 1.0;
+  document.getElementById("font-scale-val").textContent = `${Math.round((s.fontScale || 1) * 100)}%`;
+  document.getElementById("set-show-fab").checked = s.showFab !== false;
+  document.getElementById("set-custom-target").value = s.customFontTarget || "dialogue";
+  document.getElementById("custom-font-status").textContent = s.customFontName
+    ? `Đang dùng font riêng: ${s.customFontName}`
+    : "Đang dùng 3 font đồng bộ mặc định (Chiêu thức, Hành động, Thoại).";
+
+  toggleProviderFields();
+}
+
+function toggleProviderFields() {
+  const isGemini = document.getElementById("set-provider").value === "gemini";
+  document.getElementById("gemini-fields").style.display = isGemini ? "block" : "none";
+  document.getElementById("openai-fields").style.display = isGemini ? "none" : "block";
+}
+
+async function refreshAll() {
+  const data = await sendBg({ type: "GET_BOOTSTRAP" });
+  renderQuota(data.quota);
+  renderSeries(data.seriesLibrary);
+  renderHistory(data.history);
+  populateSettings(data.settings);
+}
+
+// Tabs switching
+for (const btn of document.querySelectorAll(".tab")) {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll(".panel").forEach((p) => p.classList.remove("active"));
+    btn.classList.add("active");
+    document.getElementById(`tab-${btn.dataset.tab}`).classList.add("active");
+    if (btn.dataset.tab !== "settings") refreshAll();
+  });
+}
+
+document.getElementById("set-provider").addEventListener("change", toggleProviderFields);
+document.getElementById("set-font-scale").addEventListener("input", (e) => {
+  document.getElementById("font-scale-val").textContent = `${Math.round(parseFloat(e.target.value) * 100)}%`;
+});
+
+document.getElementById("set-custom-font").addEventListener("change", (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    currentSettings.customFontName = file.name;
+    currentSettings.customFontDataUrl = String(reader.result || "");
+    document.getElementById("custom-font-status").textContent = `Đã chọn: ${file.name} (bấm Lưu cài đặt để áp dụng)`;
+  };
+  reader.readAsDataURL(file);
+});
+
+document.getElementById("btn-reset-font").addEventListener("click", () => {
+  currentSettings.customFontName = "";
+  currentSettings.customFontDataUrl = "";
+  document.getElementById("set-custom-font").value = "";
+  document.getElementById("custom-font-status").textContent = "Đã đặt lại về 3 font mặc định (bấm Lưu cài đặt).";
+});
+
+document.getElementById("btn-save-settings").addEventListener("click", async () => {
+  const next = {
+    provider: document.getElementById("set-provider").value,
+    geminiApiKey: document.getElementById("set-gemini-key").value.trim(),
+    geminiModel: document.getElementById("set-gemini-model").value.trim() || "gemini-2.5-flash",
+    openaiApiKey: document.getElementById("set-openai-key").value.trim(),
+    openaiBaseUrl: document.getElementById("set-openai-base").value.trim() || "https://api.openai.com/v1",
+    openaiModel: document.getElementById("set-openai-model").value.trim() || "gpt-4o-mini",
+    dailyFreeLimit: Number(document.getElementById("set-limit").value) || 100,
+    warnThresholdPercent: Number(document.getElementById("set-warn").value) || 80,
+    readingOrder: document.getElementById("set-order").value,
+    defaultGenre: document.getElementById("set-genre").value,
+    fontScale: parseFloat(document.getElementById("set-font-scale").value) || 1.0,
+    showFab: document.getElementById("set-show-fab").checked,
+    customFontName: currentSettings.customFontName || "",
+    customFontDataUrl: currentSettings.customFontDataUrl || "",
+    customFontTarget: document.getElementById("set-custom-target").value
+  };
+  const resp = await sendBg({ type: "SAVE_SETTINGS", settings: next });
+  renderQuota(resp.quota);
+  sendToActiveTab({ type: "CMD_SETTINGS_UPDATED", settings: resp.settings }).catch(() => {});
+  const msg = document.getElementById("save-msg");
+  msg.textContent = "✓ Đã lưu cài đặt thành công!";
+  setTimeout(() => (msg.textContent = ""), 2500);
+});
+
+document.getElementById("btn-scan-all").addEventListener("click", async () => {
+  const msg = document.getElementById("action-msg");
+  try {
+    await sendToActiveTab({ type: "CMD_SCAN_ALL" });
+    msg.textContent = "Đang quét & dịch toàn chap trên tab hiện tại...";
+  } catch (err) {
+    msg.textContent = err.message;
+  }
+});
+
+document.getElementById("btn-scan-one").addEventListener("click", async () => {
+  const msg = document.getElementById("action-msg");
+  try {
+    await sendToActiveTab({ type: "CMD_SCAN_ONE" });
+    msg.textContent = "Đang dịch trang đang xem...";
+  } catch (err) {
+    msg.textContent = err.message;
+  }
+});
+
+document.getElementById("btn-toggle").addEventListener("click", async () => {
+  const msg = document.getElementById("action-msg");
+  try {
+    const r = await sendToActiveTab({ type: "CMD_TOGGLE_OVERLAY" });
+    msg.textContent = r?.visible ? "Đang hiện bản dịch tiếng Việt." : "Đang hiện ảnh gốc.";
+  } catch (err) {
+    msg.textContent = err.message;
+  }
+});
+
+document.getElementById("btn-clear-cache").addEventListener("click", async () => {
+  if (!confirm("Xóa toàn bộ bộ nhớ đệm bản dịch các trang cũ?")) return;
+  await sendBg({ type: "CLEAR_CACHE" });
+  alert("Đã xóa cache bản dịch.");
+});
+
+// Auto-refresh quota/history when storage changes
+chrome.storage.onChanged.addListener(() => {
+  refreshAll().catch(() => {});
+});
+
+refreshAll();

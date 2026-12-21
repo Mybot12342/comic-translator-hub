@@ -1,0 +1,204 @@
+export const DEFAULT_SETTINGS = {
+  provider: "gemini", // "gemini" | "openai"
+  geminiApiKey: "",
+  geminiModel: "gemini-2.5-flash",
+  openaiApiKey: "",
+  openaiBaseUrl: "https://api.openai.com/v1",
+  openaiModel: "gpt-4o-mini",
+  dailyFreeLimit: 100,
+  warnThresholdPercent: 80,
+  readingOrder: "RTL", // "RTL" | "LTR"
+  defaultGenre: "Hành động / Fantasy",
+  sourceLang: "Tự động",
+  showFab: true,
+  fontScale: 1.0,
+  customFontName: "",
+  customFontDataUrl: "",
+  customFontTarget: "dialogue" // "all" | "dialogue" | "action" | "skill"
+};
+
+function todayKey() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+export async function getSettings() {
+  const { settings } = await chrome.storage.local.get("settings");
+  return { ...DEFAULT_SETTINGS, ...(settings || {}) };
+}
+
+export async function saveSettings(partial) {
+  const current = await getSettings();
+  const merged = { ...current, ...partial };
+  await chrome.storage.local.set({ settings: merged });
+  return merged;
+}
+
+export async function getQuotaStatus(settingsOverride = null) {
+  const settings = settingsOverride || (await getSettings());
+  const { usageByDay = {} } = await chrome.storage.local.get("usageByDay");
+  const key = todayKey();
+  const usedToday = Number(usageByDay[key] || 0);
+  const dailyLimit = Math.max(1, Number(settings.dailyFreeLimit || 100));
+  const warnPercent = Math.max(10, Math.min(99, Number(settings.warnThresholdPercent || 80)));
+  const percent = Math.min(100, Math.round((usedToday / dailyLimit) * 100));
+  const isReached = usedToday >= dailyLimit;
+  const isWarning = !isReached && usedToday >= Math.floor((dailyLimit * warnPercent) / 100);
+  return { usedToday, dailyLimit, warnPercent, percent, isWarning, isReached, day: key };
+}
+
+export async function incrementUsage() {
+  const { usageByDay = {} } = await chrome.storage.local.get("usageByDay");
+  const key = todayKey();
+  usageByDay[key] = Number(usageByDay[key] || 0) + 1;
+  // Keep only last 14 days
+  const keys = Object.keys(usageByDay).sort();
+  while (keys.length > 14) {
+    delete usageByDay[keys.shift()];
+  }
+  await chrome.storage.local.set({ usageByDay });
+  return getQuotaStatus();
+}
+
+export function normalizeSeriesKey(pageTitle, pageUrl) {
+  let cleanTitle = (pageTitle || "").trim();
+  // Strip common chapter suffixes like "Chapter 12", "Chap 5", "Ch. 10", "- MangaDex"
+  cleanTitle = cleanTitle
+    .replace(/\s*[-|–—]\s*(MangaDex|NetTruyen|Mangakakalot|Read.*|Online.*|Raw.*)$/i, "")
+    .replace(/\b(chapter|chap|ch\.?|tập|chương|episode|ep\.?)\s*\d+([.,]\d+)?.*$/i, "")
+    .trim();
+  if (!cleanTitle) {
+    try {
+      cleanTitle = new URL(pageUrl).hostname;
+    } catch {
+      cleanTitle = "Bộ truyện chưa đặt tên";
+    }
+  }
+  return cleanTitle.slice(0, 80);
+}
+
+export async function getSeriesLibrary() {
+  const { seriesLibrary = {} } = await chrome.storage.local.get("seriesLibrary");
+  return seriesLibrary;
+}
+
+export async function getSeriesGlossary(seriesTitle) {
+  const lib = await getSeriesLibrary();
+  return lib[seriesTitle]?.glossary || [];
+}
+
+export async function upsertSeriesProgress({
+  seriesTitle,
+  chapterTitle,
+  pageUrl,
+  coverUrl,
+  pagesTranslatedDelta = 0,
+  glossaryUpdates = [],
+  contextSummary = ""
+}) {
+  const { seriesLibrary = {}, history = [] } = await chrome.storage.local.get([
+    "seriesLibrary",
+    "history"
+  ]);
+  const now = new Date().toLocaleString("vi-VN");
+  const existing = seriesLibrary[seriesTitle] || {
+    title: seriesTitle,
+    coverUrl: coverUrl || "",
+    chapters: {},
+    glossary: [],
+    lastContext: "",
+    updatedAt: now
+  };
+
+  if (!existing.coverUrl && coverUrl) {
+    existing.coverUrl = coverUrl;
+  }
+  if (contextSummary) {
+    existing.lastContext = contextSummary;
+  }
+  if (Array.isArray(glossaryUpdates) && glossaryUpdates.length > 0) {
+    const map = new Map(existing.glossary.map((g) => [String(g.source || "").toLowerCase(), g]));
+    for (const item of glossaryUpdates) {
+      if (item && item.source && item.target) {
+        map.set(String(item.source).toLowerCase(), {
+          source: String(item.source).trim(),
+          target: String(item.target).trim(),
+          note: String(item.note || "").trim()
+        });
+      }
+    }
+    existing.glossary = Array.from(map.values()).slice(-60);
+  }
+
+  const chapKey = pageUrl || chapterTitle || "default";
+  const chap = existing.chapters[chapKey] || {
+    title: chapterTitle || pageUrl || "Chapter",
+    url: pageUrl || "",
+    translatedPages: 0,
+    updatedAt: now
+  };
+  chap.translatedPages += pagesTranslatedDelta;
+  chap.updatedAt = now;
+  existing.chapters[chapKey] = chap;
+  existing.updatedAt = now;
+  seriesLibrary[seriesTitle] = existing;
+
+  // Update history (deduplicate consecutive same URL)
+  const filteredHistory = history.filter((h) => h.url !== pageUrl);
+  filteredHistory.unshift({
+    seriesTitle,
+    chapterTitle: chapterTitle || seriesTitle,
+    url: pageUrl || "",
+    coverUrl: existing.coverUrl || "",
+    translatedPages: chap.translatedPages,
+    updatedAt: now
+  });
+  const trimmedHistory = filteredHistory.slice(0, 50);
+
+  await chrome.storage.local.set({
+    seriesLibrary,
+    history: trimmedHistory
+  });
+  return existing;
+}
+
+export async function deleteSeries(seriesTitle) {
+  const { seriesLibrary = {}, history = [] } = await chrome.storage.local.get([
+    "seriesLibrary",
+    "history"
+  ]);
+  delete seriesLibrary[seriesTitle];
+  const nextHistory = history.filter((h) => h.seriesTitle !== seriesTitle);
+  await chrome.storage.local.set({ seriesLibrary, history: nextHistory });
+}
+
+export async function getCachedPage(imageUrl) {
+  const { pageCache = {} } = await chrome.storage.local.get("pageCache");
+  return pageCache[imageUrl] || null;
+}
+
+export async function setCachedPage(imageUrl, data) {
+  const { pageCache = {} } = await chrome.storage.local.get("pageCache");
+  pageCache[imageUrl] = { ...data, cachedAt: Date.now() };
+  // Keep cache bounded to 400 recent pages
+  const entries = Object.entries(pageCache);
+  if (entries.length > 400) {
+    entries.sort((a, b) => (a[1].cachedAt || 0) - (b[1].cachedAt || 0));
+    const trimmed = Object.fromEntries(entries.slice(entries.length - 400));
+    await chrome.storage.local.set({ pageCache: trimmed });
+  } else {
+    await chrome.storage.local.set({ pageCache });
+  }
+}
+
+export async function clearTranslationCache() {
+  await chrome.storage.local.set({ pageCache: {} });
+}
+
+export async function getHistory() {
+  const { history = [] } = await chrome.storage.local.get("history");
+  return history;
+}

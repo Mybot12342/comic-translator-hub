@@ -1,4 +1,4 @@
-name: Build & Release Windows App
+name: Build & Release Windows App + Chrome Extension
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 jobs:
-  build-windows:
+  build-release:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -29,20 +29,26 @@ jobs:
       - name: Build ComicTranslatorHub.exe
         run: pyinstaller build_windows.spec --clean --noconfirm
 
-      - name: Zip executable
+      - name: Package Windows App & Chrome Extension
         shell: pwsh
-        run: Compress-Archive -Path dist/ComicTranslatorHub.exe -DestinationPath ComicTranslatorHub-Windows.zip -Force
+        run: |
+          Compress-Archive -Path dist/ComicTranslatorHub.exe -DestinationPath ComicTranslatorHub-Windows.zip -Force
+          Compress-Archive -Path chrome_extension/* -DestinationPath ComicTranslator-ChromeExtension.zip -Force
 
-      - name: Upload Release Asset
+      - name: Upload Release Assets
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: ComicTranslatorHub-Windows.zip
+          files: |
+            ComicTranslator-ChromeExtension.zip
+            ComicTranslatorHub-Windows.zip
           generate_release_notes: true
 
-      - name: Upload Artifact (manual run)
+      - name: Upload Artifacts (manual run)
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/upload-artifact@v4
         with:
-          name: ComicTranslatorHub-Windows
-          path: ComicTranslatorHub-Windows.zip
+          name: ComicTranslatorHub-All
+          path: |
+            ComicTranslator-ChromeExtension.zip
+            ComicTranslatorHub-Windows.zip

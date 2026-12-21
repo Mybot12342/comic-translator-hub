@@ -1,0 +1,57 @@
+{
+  "manifest_version": 3,
+  "name": "Comic Translator Hub v2 — Dịch Truyện Toàn Chap",
+  "version": "2.0.0",
+  "description": "Tự động quét và dịch toàn bộ chapter truyện tranh sang tiếng Việt đúng ngữ cảnh, đồng bộ font truyện tranh (Hành động, Chiêu thức, Thoại) hòa quyện vào khung tranh.",
+  "icons": {
+    "16": "assets/icons/icon16.png",
+    "48": "assets/icons/icon48.png",
+    "128": "assets/icons/icon128.png"
+  },
+  "permissions": [
+    "storage",
+    "unlimitedStorage",
+    "activeTab",
+    "tabs",
+    "sidePanel"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Mở Comic Translator Hub",
+    "default_icon": {
+      "16": "assets/icons/icon16.png",
+      "48": "assets/icons/icon48.png",
+      "128": "assets/icons/icon128.png"
+    }
+  },
+  "side_panel": {
+    "default_path": "sidepanel/hub.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "css": ["content/overlay.css"],
+      "js": [
+        "content/scanner.js",
+        "content/renderer.js",
+        "content/overlay_ui.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "assets/fonts/*.ttf",
+        "assets/icons/*.png"
+      ],
+      "matches": ["<all_urls>"]
+    }
+  ]
+}

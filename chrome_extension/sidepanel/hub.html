@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Comic Translator Hub</title>
+  <link rel="stylesheet" href="hub.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="../assets/icons/icon48.png" alt="Logo" />
+      <div>
+        <h1>COMIC TRANSLATOR HUB</h1>
+        <span class="subtitle">v2.0 • Quét toàn chap &amp; Đồng bộ font</span>
+      </div>
+    </div>
+    <div id="quota-box" class="quota-box">
+      <div class="quota-top">
+        <span id="quota-label">Hôm nay: 0/100 lượt miễn phí</span>
+        <span id="quota-pct">0%</span>
+      </div>
+      <div class="quota-bar"><div id="quota-fill" class="quota-fill"></div></div>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="hub">Bộ truyện</button>
+    <button class="tab" data-tab="history">Lịch sử</button>
+    <button class="tab" data-tab="settings">Cài đặt &amp; Font</button>
+  </nav>
+
+  <!-- TAB 1: HUB -->
+  <main id="tab-hub" class="panel active">
+    <section class="quick-actions">
+      <button id="btn-scan-all" class="btn btn-primary full">⚡ Quét &amp; Dịch Toàn Chap Hiện Tại</button>
+      <div class="btn-row">
+        <button id="btn-scan-one" class="btn">Dịch 1 trang</button>
+        <button id="btn-toggle" class="btn">Gốc ↔ Dịch (Alt+T)</button>
+      </div>
+      <div id="action-msg" class="hint"></div>
+    </section>
+
+    <section class="section">
+      <h2>Thư viện Bộ truyện đã dịch</h2>
+      <div id="series-list" class="card-list"></div>
+    </section>
+  </main>
+
+  <!-- TAB 2: HISTORY -->
+  <main id="tab-history" class="panel">
+    <section class="section">
+      <div class="sec-head">
+        <h2>Lịch sử chap đã dịch</h2>
+        <button id="btn-clear-cache" class="btn btn-small">Xóa cache</button>
+      </div>
+      <p class="hint">Mở lại chap cũ từ lịch sử sẽ tự hiện bản dịch đã lưu mà không tốn thêm lượt API.</p>
+      <div id="history-list" class="card-list"></div>
+    </section>
+  </main>
+
+  <!-- TAB 3: SETTINGS & FONTS -->
+  <main id="tab-settings" class="panel">
+    <section class="section">
+      <h2>Cài đặt AI &amp; Giới hạn miễn phí</h2>
+
+      <label>Nhà cung cấp AI</label>
+      <select id="set-provider">
+        <option value="gemini">Google Gemini (Khuyên dùng - Có gói miễn phí)</option>
+        <option value="openai">OpenAI / API tương thích</option>
+      </select>
+
+      <div id="gemini-fields">
+        <label>Gemini API Key (miễn phí tại Google AI Studio)</label>
+        <input id="set-gemini-key" type="password" placeholder="AIza..." />
+        <label>Gemini Model</label>
+        <input id="set-gemini-model" type="text" placeholder="gemini-2.5-flash" />
+      </div>
+
+      <div id="openai-fields" style="display:none;">
+        <label>OpenAI API Key</label>
+        <input id="set-openai-key" type="password" placeholder="sk-..." />
+        <label>Base URL</label>
+        <input id="set-openai-base" type="text" placeholder="https://api.openai.com/v1" />
+        <label>Model</label>
+        <input id="set-openai-model" type="text" placeholder="gpt-4o-mini" />
+      </div>
+
+      <div class="grid-2">
+        <div>
+          <label>Giới hạn miễn phí / ngày</label>
+          <input id="set-limit" type="number" min="1" max="5000" />
+        </div>
+        <div>
+          <label>Nhắc sớm khi đạt (%)</label>
+          <input id="set-warn" type="number" min="10" max="99" />
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div>
+          <label>Thứ tự đọc</label>
+          <select id="set-order">
+            <option value="RTL">Phải → Trái (Manga)</option>
+            <option value="LTR">Trái → Phải (Manhwa/Comic)</option>
+          </select>
+        </div>
+        <div>
+          <label>Thể loại mặc định</label>
+          <select id="set-genre">
+            <option>Hành động / Fantasy</option>
+            <option>Học đường</option>
+            <option>Tiên hiệp / Kiếm hiệp</option>
+            <option>Đô thị / Manhwa</option>
+            <option>Hài hước</option>
+            <option>Lãng mạn</option>
+            <option>Kinh dị</option>
+          </select>
+        </div>
+      </div>
+
+      <label>Cỡ chữ đồng bộ (<span id="font-scale-val">100%</span>)</label>
+      <input id="set-font-scale" type="range" min="0.7" max="1.4" step="0.05" />
+
+      <label class="checkbox-row">
+        <input id="set-show-fab" type="checkbox" />
+        <span>Hiện thanh nút nổi gọn ở góc dưới trang truyện</span>
+      </label>
+
+      <h2 style="margin-top:16px;">Xem trước 3 Font đồng bộ sẵn</h2>
+      <div class="font-preview-box">
+        <div class="fp-item fp-skill">“¡Tam Liên Lục Trảm!” — Font Chiêu thức</div>
+        <div class="fp-item fp-action">NHANH THẬT ĐẤY! — FONT HÀNH ĐỘNG VIỀN TRẮNG</div>
+        <div class="fp-item fp-dialogue">Cậu ổn chứ? Để tớ giúp một tay! — Font Thoại thường</div>
+      </div>
+
+      <label>Tải thêm Font riêng (.ttf / .otf — tùy chọn)</label>
+      <input id="set-custom-font" type="file" accept=".ttf,.otf,.woff2" />
+      <div id="custom-font-status" class="hint"></div>
+      <div class="grid-2" style="margin-top:6px;">
+        <select id="set-custom-target">
+          <option value="dialogue">Áp cho Thoại thường</option>
+          <option value="action">Áp cho Hành động</option>
+          <option value="skill">Áp cho Chiêu thức</option>
+          <option value="all">Áp cho tất cả</option>
+        </select>
+        <button id="btn-reset-font" class="btn">Dùng font mặc định</button>
+      </div>
+
+      <button id="btn-save-settings" class="btn btn-primary full" style="margin-top:14px;">Lưu cài đặt</button>
+      <div id="save-msg" class="hint"></div>
+    </section>
+  </main>
+
+  <script src="hub.js"></script>
+</body>
+</html>
