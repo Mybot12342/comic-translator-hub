@@ -744,6 +744,10 @@
 
       const concurrency = Math.min(4, Math.max(1, workerModels.length), toTranslate.length);
       const transWorkers = Array.from({ length: concurrency }, async (_, workerIdx) => {
+        if (workerIdx > 0) {
+          // Stagger workers so they don't hit the same model at the exact same millisecond
+          await new Promise((r) => setTimeout(r, workerIdx * 400));
+        }
         const preferredModel = workerModels[workerIdx % workerModels.length];
         while (transQueue.length > 0 && !state.cancelRequested && !limitHit) {
           const it = transQueue.shift();
@@ -838,6 +842,12 @@
             logPageError(it.idx + 1, pageErr?.message || String(pageErr), preferredModel);
             setPageBadge(rec, "Bỏ qua trang lỗi");
             console.warn("[CTH] Bỏ qua trang lỗi:", it.idx + 1, pageErr);
+            if (pageErr?.quotaExceeded) {
+              // Stop spamming remaining pages with 429 errors once all models are cooling down
+              limitHit = true;
+              setStatus(`⚠ ${pageErr.message}`, "warn");
+              break;
+            }
           }
         }
       });

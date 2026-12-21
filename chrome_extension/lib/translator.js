@@ -281,10 +281,15 @@ function buildModelChain(settings, preferredModel = "", exhaustedModels = new Se
 
   const seen = new Set();
   const chain = [];
+  // Priority 1: preferredModel + user's enabledModels
   for (const m of [primary, ...enabledList, ...rawFallbacks]) {
-    if (!m || seen.has(m)) continue;
-    if (exhaustedModels.has(m)) continue;
-    if (enabledList.length > 0 && !enabledList.includes(m)) continue;
+    if (!m || seen.has(m) || exhaustedModels.has(m)) continue;
+    seen.add(m);
+    chain.push(m);
+  }
+  // Priority 2: always include remaining free AI Studio models as safety fallback if enabled ones hit 429
+  for (const m of FREE_MODEL_POOL) {
+    if (!m || seen.has(m) || exhaustedModels.has(m)) continue;
     seen.add(m);
     chain.push(m);
   }
@@ -344,6 +349,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
       "Tất cả model AI bạn bật đều đã hết hạn mức token hôm nay. Hãy bật thêm model trong tab 'AI & Hạn mức' hoặc chờ sang ngày mai."
     );
   }
+  const triedModels = [];
   let lastError = null;
 
   // Pass 1: try every model that isn't cooling down or at RPM cap
@@ -351,6 +357,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     if (isModelCoolingDown(model) || isModelNearRpmCap(model)) {
       continue;
     }
+    triedModels.push(model);
     try {
       recordModelRequest(model);
       return await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble);
@@ -362,13 +369,11 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
         continue; // Immediately rotate to next free model!
       }
       if (err?.isNotFound) {
-        // Model ID not enabled on this project -> skip for 1 hour
         _modelCooldownUntil.set(model, Date.now() + 3600 * 1000);
         continue;
       }
       if (err?.isOverloaded) {
-        // One quick retry on 503 before rotating to next model
-        await sleep(2000);
+        await sleep(1800);
         try {
           recordModelRequest(model);
           return await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble);
@@ -400,11 +405,9 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     return await callGeminiSingle(apiKey, soonestModel, prompt, mimeType, base64Data, singleBubble);
   }
 
-  throw (
-    lastError ||
-    new QuotaExceededError(
-      "Tất cả model miễn phí trong danh sách đều đã hết lượt/token tạm thời. Vui lòng nghỉ vài phút hoặc đợi sang ngày mai."
-    )
+  const listStr = (triedModels.length ? triedModels : chain).join(", ");
+  throw new QuotaExceededError(
+    `Đã thử xoay vòng các model (${listStr}) nhưng đều đang chạm giới hạn (429) hoặc hết lượt tạm thời. Hãy đợi ~1 phút rồi thử lại.`
   );
 }
 
