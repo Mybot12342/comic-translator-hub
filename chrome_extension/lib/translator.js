@@ -183,15 +183,8 @@ function normalizeBubbles(rawBubbles) {
     .filter((b) => b.box_2d[2] - b.box_2d[0] >= 8 && b.box_2d[3] - b.box_2d[1] >= 8);
 }
 
-function buildSingleBubblePrompt({ comicType, genre, sourceLang, prevContext }) {
-  const typeHint = COMIC_TYPE_HINTS[comicType] || COMIC_TYPE_HINTS.manga;
-  const shortCtx = String(prevContext || "").slice(0, 120);
-  return `Đây là 1 khung thoại cắt từ truyện tranh (${typeHint}; thể loại: ${genre}; nguồn: ${sourceLang}).
-Ngữ cảnh trước: ${shortCtx || "Không có"}.
-Hãy đọc toàn bộ lời thoại trong ảnh và dịch sang TIẾNG VIỆT tự nhiên, giàu nghĩa, KHÔNG chép nguyên tiếng nước ngoài.
-Trả DUY NHẤT JSON (dùng nháy đơn ' trong lời thoại):
-{"text_vi":"bản dịch tiếng Việt","style":"dialogue","bg_type":"solid_bubble"}
-Trong đó style là "dialogue" | "action" | "skill" | "narration"; bg_type là "solid_bubble" | "action_overlay" | "narration_box".`;
+function buildSingleBubblePrompt({ comicType, genre }) {
+  return `Dịch thoại ${comicType || "manga"} (${genre}) sang tiếng Việt tự nhiên, không chép tiếng gốc. JSON: {"text_vi":"...","style":"dialogue|action|skill|narration","bg_type":"solid_bubble|action_overlay|narration_box"}`;
 }
 
 export async function translateComicImage({
@@ -232,7 +225,7 @@ export async function translateComicImage({
   if (settings.provider === "openai") {
     result = await callOpenAI(settings, prompt, mimeType, base64Data);
   } else {
-    result = await callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel, exhaustedModels);
+    result = await callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel, exhaustedModels, singleBubble);
   }
 
   const parsed = extractJson(result.rawText);
@@ -336,7 +329,7 @@ function parseRetrySeconds(rawText) {
   return 65;
 }
 
-async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel = "", exhaustedModels = new Set()) {
+async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel = "", exhaustedModels = new Set(), singleBubble = false) {
   const apiKey = (settings.geminiApiKey || "").trim();
   if (!apiKey) {
     throw new TranslationError(
@@ -359,7 +352,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     }
     try {
       recordModelRequest(model);
-      return await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data);
+      return await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble);
     } catch (err) {
       lastError = err;
       if (err instanceof QuotaExceededError) {
@@ -377,7 +370,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
         await sleep(2000);
         try {
           recordModelRequest(model);
-          return await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data);
+          return await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble);
         } catch (retryErr) {
           lastError = retryErr;
           _modelCooldownUntil.set(model, Date.now() + 30000);
@@ -403,31 +396,41 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     const waitMs = Math.max(1500, soonestTime - Date.now());
     await sleep(waitMs);
     recordModelRequest(soonestModel);
-    return await callGeminiSingle(apiKey, soonestModel, prompt, mimeType, base64Data);
+    return await callGeminiSingle(apiKey, soonestModel, prompt, mimeType, base64Data, singleBubble);
   }
 
   throw (
     lastError ||
     new QuotaExceededError(
-      "Tất cả model miễn phí trong danh sách (3.5 Flash Lite, Helium, 4 Hydrogen, 3.1 Flash Lite) đều đã hết lượt/token tạm thời. Vui lòng nghỉ vài phút hoặc đợi sang ngày mai."
+      "Tất cả model miễn phí trong danh sách đều đã hết lượt/token tạm thời. Vui lòng nghỉ vài phút hoặc đợi sang ngày mai."
     )
   );
 }
 
-const _noThinkingConfigModels = new Set();
+// Per-model learned thinking mode: "level_minimal" -> "budget_zero" -> "none"
+const _modelThinkingMode = new Map();
+const _noMediaResModels = new Set();
 
-async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, disableThinking = true) {
+async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble = false) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
-  const useThinkingZero = disableThinking && !_noThinkingConfigModels.has(model);
+  const thinkMode = _modelThinkingMode.get(model) || "level_minimal";
+  const useLowMedia = singleBubble && !_noMediaResModels.has(model);
+
   const generationConfig = {
     temperature: 0.2,
     responseMimeType: "application/json",
-    maxOutputTokens: 1024
+    maxOutputTokens: singleBubble ? 256 : 1024
   };
-  if (useThinkingZero) {
-    // Turn off hidden thinking tokens where supported -> cuts token usage by 60-80%
+  if (thinkMode === "level_minimal") {
+    // Gemini 3.x / 4.x uses thinkingLevel: "minimal" to stop burning 500-1000 hidden thought tokens!
+    generationConfig.thinkingConfig = { thinkingLevel: "minimal" };
+  } else if (thinkMode === "budget_zero") {
+    // Gemini 2.5 uses thinkingBudget: 0
     generationConfig.thinkingConfig = { thinkingBudget: 0 };
+  }
+  if (useLowMedia) {
+    generationConfig.mediaResolution = "MEDIA_RESOLUTION_LOW";
   }
 
   const res = await fetch(url, {
@@ -447,10 +450,23 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, dis
   });
 
   const text = await res.text();
-  // Some models reject thinkingConfig with generic "Request contains an invalid argument." (400)
-  if (res.status === 400 && useThinkingZero) {
-    _noThinkingConfigModels.add(model);
-    return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, false);
+  if (res.status === 400) {
+    if (useLowMedia && /mediaResolution/i.test(text)) {
+      _noMediaResModels.add(model);
+      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble);
+    }
+    if (thinkMode === "level_minimal") {
+      _modelThinkingMode.set(model, "budget_zero");
+      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble);
+    }
+    if (thinkMode === "budget_zero") {
+      _modelThinkingMode.set(model, "none");
+      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble);
+    }
+    if (useLowMedia) {
+      _noMediaResModels.add(model);
+      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble);
+    }
   }
   if (res.status === 429 || text.includes("RESOURCE_EXHAUSTED")) {
     const isZeroQuota = /limit:\s*0\b|quota.*0\b/i.test(text);

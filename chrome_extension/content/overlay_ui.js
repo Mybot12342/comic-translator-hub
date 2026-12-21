@@ -1209,16 +1209,22 @@
       const sw = Math.max(8, Math.min(iw - sx, Math.ceil(((xmax - xmin) / 1000) * iw)));
       const sh = Math.max(8, Math.min(ih - sy, Math.ceil(((ymax - ymin) / 1000) * ih)));
 
-      // Upscale tiny crops to >= 240px wide on white bg so Gemini Vision reads clearly & never returns 400
-      const upScale = sw < 240 ? Math.min(3, 240 / sw) : 1;
+      // Fit single-bubble crop strictly inside 1 Vision tile (<= 384x384) to minimize image tokens!
+      const maxDim = 384;
+      const scale =
+        Math.max(sw, sh) > maxDim
+          ? maxDim / Math.max(sw, sh)
+          : sw < 180
+            ? Math.min(2, 180 / sw)
+            : 1;
       const cropCanvas = document.createElement("canvas");
-      cropCanvas.width = Math.max(32, Math.round(sw * upScale));
-      cropCanvas.height = Math.max(32, Math.round(sh * upScale));
+      cropCanvas.width = Math.max(32, Math.round(sw * scale));
+      cropCanvas.height = Math.max(32, Math.round(sh * scale));
       const cropCtx = cropCanvas.getContext("2d");
       cropCtx.fillStyle = "#FFFFFF";
       cropCtx.fillRect(0, 0, cropCanvas.width, cropCanvas.height);
       cropCtx.drawImage(im, sx, sy, sw, sh, 0, 0, cropCanvas.width, cropCanvas.height);
-      const cropDataUrl = cropCanvas.toDataURL("image/jpeg", 0.85);
+      const cropDataUrl = cropCanvas.toDataURL("image/jpeg", 0.72);
 
       const resp = await sendBg({
         type: "TRANSLATE_PAGE",
