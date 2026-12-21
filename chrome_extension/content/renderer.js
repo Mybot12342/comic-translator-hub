@@ -10,7 +10,7 @@
       const specs = [
         { name: "ComicSkill", file: "assets/fonts/ComicSkill.ttf", weight: "700", style: "italic" },
         { name: "ComicAction", file: "assets/fonts/ComicAction.ttf", weight: "800", style: "italic" },
-        { name: "ComicDialogue", file: "assets/fonts/ComicDialogue.ttf", weight: "400", style: "normal" }
+        { name: "ComicDialogue", file: "assets/fonts/ComicDialogue.ttf", weight: "700", style: "normal" }
       ];
       await Promise.all(
         specs.map(async (f) => {
@@ -95,19 +95,75 @@
     return { r, g, b, luma };
   }
 
-  function drawFeatheredEllipse(ctx, cx, cy, rx, ry, r, g, b) {
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.scale(rx, ry);
-    const grad = ctx.createRadialGradient(0, 0, 0.78, 0, 0, 1.0);
-    grad.addColorStop(0, `rgba(${r},${g},${b},1)`);
-    grad.addColorStop(0.88, `rgba(${r},${g},${b},0.98)`);
-    grad.addColorStop(1, `rgba(${r},${g},${b},0)`);
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.arc(0, 0, 1, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
+  /**
+   * Expand the AI box slightly in all 4 directions, stopping just before a solid dark bubble outline,
+   * so leftover letters at the left/right edges (like "TI.. / N..") are 100% erased without clipping the border.
+   */
+  function expandBubbleBounds(srcData, imgW, imgH, x, y, w, h, bg) {
+    // Only apply dark-border expansion for light solid bubbles
+    if (bg.luma < 165) {
+      return { x, y, w, h };
+    }
+
+    const lumAt = (px, py) => {
+      const ix = Math.max(0, Math.min(imgW - 1, Math.floor(px)));
+      const iy = Math.max(0, Math.min(imgH - 1, Math.floor(py)));
+      const i = (iy * imgW + ix) * 4;
+      return 0.299 * srcData[i] + 0.587 * srcData[i + 1] + 0.114 * srcData[i + 2];
+    };
+
+    const colIsMostlyDark = (px, y1, y2) => {
+      let dark = 0;
+      let total = 0;
+      const step = Math.max(1, Math.floor((y2 - y1) / 16));
+      for (let py = y1; py <= y2; py += step) {
+        total++;
+        if (lumAt(px, py) < 95) dark++;
+      }
+      return total > 0 && dark / total > 0.55;
+    };
+
+    const rowIsMostlyDark = (py, x1, x2) => {
+      let dark = 0;
+      let total = 0;
+      const step = Math.max(1, Math.floor((x2 - x1) / 16));
+      for (let px = x1; px <= x2; px += step) {
+        total++;
+        if (lumAt(px, py) < 95) dark++;
+      }
+      return total > 0 && dark / total > 0.55;
+    };
+
+    const maxPadX = Math.max(8, Math.round(w * 0.18));
+    const maxPadY = Math.max(6, Math.round(h * 0.12));
+
+    let x1 = Math.max(0, Math.floor(x));
+    let x2 = Math.min(imgW - 1, Math.ceil(x + w));
+    let y1 = Math.max(0, Math.floor(y));
+    let y2 = Math.min(imgH - 1, Math.ceil(y + h));
+
+    const limitX1 = Math.max(0, x1 - maxPadX);
+    const limitX2 = Math.min(imgW - 1, x2 + maxPadX);
+    const limitY1 = Math.max(0, y1 - maxPadY);
+    const limitY2 = Math.min(imgH - 1, y2 + maxPadY);
+
+    while (x1 > limitX1 && !colIsMostlyDark(x1 - 2, y1 + 2, y2 - 2)) x1--;
+    while (x2 < limitX2 && !colIsMostlyDark(x2 + 2, y1 + 2, y2 - 2)) x2++;
+    while (y1 > limitY1 && !rowIsMostlyDark(y1 - 2, x1 + 2, x2 - 2)) y1--;
+    while (y2 < limitY2 && !rowIsMostlyDark(y2 + 2, x1 + 2, x2 - 2)) y2++;
+
+    // Keep a tiny 2px safety margin away from the detected black border
+    const safeX1 = Math.min(x1 + 2, x);
+    const safeX2 = Math.max(x2 - 2, x + w);
+    const safeY1 = Math.min(y1 + 2, y);
+    const safeY2 = Math.max(y2 - 2, y + h);
+
+    return {
+      x: safeX1,
+      y: safeY1,
+      w: Math.max(20, safeX2 - safeX1),
+      h: Math.max(18, safeY2 - safeY1)
+    };
   }
 
   function drawRoundedRect(ctx, x, y, w, h, radius) {
@@ -121,31 +177,39 @@
     ctx.closePath();
   }
 
+  function drawCleanSolidBubble(ctx, x, y, w, h, r, g, b) {
+    // Solid interior fill with crisp rounded corners so 100% of original letters disappear cleanly
+    ctx.save();
+    drawRoundedRect(ctx, x, y, w, h, Math.min(w, h) * 0.28);
+    ctx.fillStyle = `rgb(${r},${g},${b})`;
+    ctx.shadowColor = `rgba(${r},${g},${b},0.9)`;
+    ctx.shadowBlur = 3;
+    ctx.fill();
+    ctx.restore();
+  }
+
   function cleanActionOverlay(ctx, srcCanvas, x, y, w, h, bg) {
-    // Softly mask original text strokes using a heavily blurred local stamp + translucent glow
-    // so speed lines / artwork around the text remain natural instead of a harsh white block.
-    const pad = Math.max(4, Math.round(Math.min(w, h) * 0.08));
+    const pad = Math.max(5, Math.round(Math.min(w, h) * 0.1));
     const rx = Math.max(0, x - pad);
     const ry = Math.max(0, y - pad);
     const rw = Math.min(srcCanvas.width - rx, w + pad * 2);
     const rh = Math.min(srcCanvas.height - ry, h + pad * 2);
 
     ctx.save();
-    drawRoundedRect(ctx, rx, ry, rw, rh, Math.min(rw, rh) * 0.25);
+    drawRoundedRect(ctx, rx, ry, rw, rh, Math.min(rw, rh) * 0.24);
     ctx.clip();
     ctx.filter = "blur(9px)";
     ctx.drawImage(srcCanvas, rx, ry, rw, rh, rx, ry, rw, rh);
     ctx.filter = "none";
 
-    // Soft radial blend matching the sampled background tone so old ink disappears cleanly
     const cx = x + w / 2;
     const cy = y + h / 2;
-    const fillTone = bg.luma >= 115 ? [252, 252, 252] : [20, 20, 24];
+    const fillTone = bg.luma >= 120 ? [252, 252, 252] : [18, 18, 22];
     ctx.translate(cx, cy);
-    ctx.scale(w * 0.62, h * 0.62);
-    const grad = ctx.createRadialGradient(0, 0, 0.2, 0, 0, 1.0);
-    grad.addColorStop(0, `rgba(${fillTone[0]},${fillTone[1]},${fillTone[2]},0.86)`);
-    grad.addColorStop(0.75, `rgba(${fillTone[0]},${fillTone[1]},${fillTone[2]},0.62)`);
+    ctx.scale(w * 0.64, h * 0.64);
+    const grad = ctx.createRadialGradient(0, 0, 0.28, 0, 0, 1.0);
+    grad.addColorStop(0, `rgba(${fillTone[0]},${fillTone[1]},${fillTone[2]},0.92)`);
+    grad.addColorStop(0.78, `rgba(${fillTone[0]},${fillTone[1]},${fillTone[2]},0.72)`);
     grad.addColorStop(1, `rgba(${fillTone[0]},${fillTone[1]},${fillTone[2]},0)`);
     ctx.fillStyle = grad;
     ctx.beginPath();
@@ -160,43 +224,47 @@
     if (customFontActive && (target === "all" || target === style)) {
       return {
         family: '"ComicCustom", "ComicDialogue", sans-serif',
-        weight: style === "action" ? "800" : style === "skill" ? "700" : "500",
+        weight: style === "action" ? "800" : "700",
         italic: style === "action" || style === "skill",
-        lineHeightRatio: style === "action" ? 1.06 : 1.18
+        lineHeightRatio: style === "action" ? 1.08 : 1.18,
+        uppercase: style === "action" || style === "dialogue"
       };
     }
 
     if (style === "skill") {
-      // Matches Images 1 & 5: sharp calligraphic fantasy serif italic
       return {
         family: '"ComicSkill", "Georgia", serif',
         weight: "700",
         italic: true,
-        lineHeightRatio: 1.12
+        lineHeightRatio: 1.14,
+        uppercase: false
       };
     }
     if (style === "action") {
-      // Matches Images 2, 3, 4: bold condensed italic uppercase comic shout
       return {
         family: '"ComicAction", "Impact", sans-serif',
         weight: "800",
         italic: true,
-        lineHeightRatio: 1.05
+        lineHeightRatio: 1.06,
+        uppercase: true
       };
     }
     if (style === "narration") {
       return {
         family: '"ComicDialogue", "Segoe UI", sans-serif',
-        weight: "600",
+        weight: "700",
         italic: false,
-        lineHeightRatio: 1.2
+        lineHeightRatio: 1.2,
+        uppercase: false
       };
     }
+    // Dialogue: bold rounded hand-lettered uppercase comic font (matches reference image 1)
     return {
       family: '"ComicDialogue", "Segoe UI", sans-serif',
-      weight: "400",
+      weight: "700",
       italic: false,
-      lineHeightRatio: 1.18
+      lineHeightRatio: 1.16,
+      uppercase: true
     };
   }
 
@@ -230,9 +298,9 @@
   function fitTextToBox(ctx, text, spec, maxW, maxH, globalScale = 1.0, bubbleScale = 1.0) {
     const startSize = Math.max(
       11,
-      Math.min(72, Math.round(Math.sqrt((maxW * maxH) / Math.max(8, text.length * 0.58)) * 1.15 * globalScale * bubbleScale))
+      Math.min(72, Math.round(Math.sqrt((maxW * maxH) / Math.max(8, text.length * 0.62)) * 1.1 * globalScale * bubbleScale))
     );
-    const minSize = 10;
+    const minSize = 9;
 
     let best = { size: minSize, lines: [text], lineH: Math.round(minSize * spec.lineHeightRatio) };
     for (let size = startSize; size >= minSize; size--) {
@@ -255,18 +323,27 @@
     const imgW = img.naturalWidth || img.width;
     const imgH = img.naturalHeight || img.height;
 
-    // Offscreen source canvas for pixel sampling + blurred local cleanup
+    // Offscreen source canvas at original resolution for pixel sampling
     const srcCanvas = document.createElement("canvas");
     srcCanvas.width = imgW;
     srcCanvas.height = imgH;
     const srcCtx = srcCanvas.getContext("2d", { willReadFrequently: true });
     srcCtx.drawImage(img, 0, 0, imgW, imgH);
+    const srcImgData = srcCtx.getImageData(0, 0, imgW, imgH).data;
 
-    // Output overlay canvas (transparent everywhere EXCEPT translated bubbles!)
-    canvas.width = imgW;
-    canvas.height = imgH;
+    // HiDPI crisp canvas scaling (makes Vietnamese text razor-sharp even on low-res scans)
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    const renderScale = imgW < 900 ? Math.min(2.2, Math.max(1.5, dpr)) : Math.min(1.5, dpr);
+    const maxDim = 8192;
+    const safeScale = Math.min(renderScale, maxDim / Math.max(imgW, imgH));
+
+    canvas.width = Math.round(imgW * safeScale);
+    canvas.height = Math.round(imgH * safeScale);
     const ctx = canvas.getContext("2d");
+    ctx.setTransform(safeScale, 0, 0, safeScale, 0, 0);
     ctx.clearRect(0, 0, imgW, imgH);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
 
     const globalScale = Number(settings.fontScale || 1.0);
 
@@ -275,36 +352,41 @@
       if (!rawText || !Array.isArray(b.box_2d)) continue;
 
       const [ymin, xmin, ymax, xmax] = b.box_2d;
-      const x = (xmin / 1000) * imgW;
-      const y = (ymin / 1000) * imgH;
-      const w = Math.max(20, ((xmax - xmin) / 1000) * imgW);
-      const h = Math.max(18, ((ymax - ymin) / 1000) * imgH);
+      const rawX = (xmin / 1000) * imgW;
+      const rawY = (ymin / 1000) * imgH;
+      const rawW = Math.max(20, ((xmax - xmin) / 1000) * imgW);
+      const rawH = Math.max(18, ((ymax - ymin) / 1000) * imgH);
 
-      const bg = sampleBorderColor(srcCtx, x, y, w, h, imgW, imgH);
+      const bg = sampleBorderColor(srcCtx, rawX, rawY, rawW, rawH, imgW, imgH);
       const bgType = b.bg_type || "solid_bubble";
 
-      // 1. Clean original text cleanly based on bubble type
+      // Expand bounds safely inside bubble outline so no stray edge characters remain
+      const box =
+        bgType === "solid_bubble"
+          ? expandBubbleBounds(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH, bg)
+          : { x: rawX, y: rawY, w: rawW, h: rawH };
+
+      // 1. Clean original text
       if (bgType === "action_overlay") {
-        cleanActionOverlay(ctx, srcCanvas, x, y, w, h, bg);
+        cleanActionOverlay(ctx, srcCanvas, box.x, box.y, box.w, box.h, bg);
       } else if (bgType === "narration_box") {
         ctx.save();
-        drawRoundedRect(ctx, x, y, w, h, 4);
+        drawRoundedRect(ctx, box.x - 2, box.y - 2, box.w + 4, box.h + 4, 4);
         ctx.fillStyle = `rgb(${bg.r},${bg.g},${bg.b})`;
         ctx.fill();
         ctx.restore();
       } else {
-        // solid_bubble: soft feathered ellipse matching exact interior bubble color
-        drawFeatheredEllipse(ctx, x + w / 2, y + h / 2, w * 0.56, h * 0.56, bg.r, bg.g, bg.b);
+        drawCleanSolidBubble(ctx, box.x, box.y, box.w, box.h, bg.r, bg.g, bg.b);
       }
 
-      // 2. Choose synced typography matching the 5 reference styles
+      // 2. Render crisp Vietnamese text centered inside the CLEANED bubble box
       const spec = pickFontSpec(b, settings);
-      const displayText = b.uppercase || b.style === "action" ? rawText.toLocaleUpperCase("vi-VN") : rawText;
+      const displayText = spec.uppercase || b.uppercase ? rawText.toLocaleUpperCase("vi-VN") : rawText;
 
-      const padX = bgType === "solid_bubble" ? w * 0.1 : w * 0.04;
-      const padY = bgType === "solid_bubble" ? h * 0.1 : h * 0.04;
-      const maxW = Math.max(24, w - padX * 2);
-      const maxH = Math.max(20, h - padY * 2);
+      const padX = bgType === "solid_bubble" ? box.w * 0.08 : box.w * 0.04;
+      const padY = bgType === "solid_bubble" ? box.h * 0.08 : box.h * 0.04;
+      const maxW = Math.max(24, box.w - padX * 2);
+      const maxH = Math.max(20, box.h - padY * 2);
 
       const fitted = fitTextToBox(ctx, displayText, spec, maxW, maxH, globalScale, Number(b.font_scale || 1.0));
 
@@ -316,28 +398,31 @@
       ctx.miterLimit = 2;
 
       const isLightBg = bg.luma >= 120;
-      const fillColor = isLightBg ? "#0E0E10" : "#FFFFFF";
-      const strokeColor = isLightBg ? "#FFFFFF" : "#0B0F19";
+      const fillColor = isLightBg ? "#0A0A0A" : "#FFFFFF";
+      const strokeColor = isLightBg ? "#FFFFFF" : "#0A0D14";
 
       const totalH = fitted.lines.length * fitted.lineH;
-      let curY = y + (h - totalH) / 2 + fitted.lineH / 2;
-      const cx = x + w / 2;
+      let curY = box.y + (box.h - totalH) / 2 + fitted.lineH / 2;
+      const cx = Math.round(box.x + box.w / 2);
 
       for (const line of fitted.lines) {
+        const ly = Math.round(curY);
         if (b.style === "action" || bgType === "action_overlay") {
-          // Thick crisp comic white outline (just like Images 2, 3, 4)
-          ctx.lineWidth = Math.max(4, fitted.size * 0.25);
+          ctx.lineWidth = Math.max(4, fitted.size * 0.24);
           ctx.strokeStyle = strokeColor;
-          ctx.strokeText(line, cx, curY);
+          ctx.strokeText(line, cx, ly);
         } else if (b.style === "skill") {
-          // Subtle white crisp halo for fantasy skill lettering (Images 1 & 5)
           ctx.lineWidth = Math.max(2, fitted.size * 0.12);
           ctx.strokeStyle = strokeColor;
-          ctx.strokeText(line, cx, curY);
+          ctx.strokeText(line, cx, ly);
+        } else if (!isLightBg) {
+          ctx.lineWidth = Math.max(2.5, fitted.size * 0.16);
+          ctx.strokeStyle = strokeColor;
+          ctx.strokeText(line, cx, ly);
         }
 
         ctx.fillStyle = fillColor;
-        ctx.fillText(line, cx, curY);
+        ctx.fillText(line, cx, ly);
         curY += fitted.lineH;
       }
       ctx.restore();

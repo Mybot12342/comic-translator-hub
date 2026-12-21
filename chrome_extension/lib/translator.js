@@ -29,71 +29,31 @@ function extractJson(rawText) {
 }
 
 function buildAutoScanPrompt({ genre, readingOrder, sourceLang, glossary, prevContext, pageIndex, totalPages }) {
+  // Cap glossary & context tightly to save input tokens
   const glossaryLines = (glossary || [])
     .filter((g) => g.source && g.target)
-    .map((g) => `- ${g.source} => ${g.target}${g.note ? ` (${g.note})` : ""}`)
-    .join("\n");
+    .slice(-15)
+    .map((g) => `${g.source}=>${g.target}`)
+    .join("; ");
 
-  const orderLabel =
-    readingOrder === "RTL"
-      ? "Phải sang Trái, Trên xuống Dưới (Manga Nhật)"
-      : "Trái sang Phải, Trên xuống Dưới (Manhwa / Manhua / Comic)";
+  const shortCtx = String(prevContext || "").slice(0, 140);
+  const orderLabel = readingOrder === "RTL" ? "Phải→Trái" : "Trái→Phải";
 
-  return `Bạn là chuyên gia scanlation & dịch giả truyện tranh chuyên nghiệp sang tiếng Việt.
-Hãy QUÉT TOÀN BỘ trang truyện này (Trang ${pageIndex}/${totalPages}) để:
-1. CHỈ PHÁT HIỆN VÀ DỊCH LỜI THOẠI & LỜI DẪN TRUYỆN:
-   - Bong bóng thoại, bóng suy nghĩ, tên chiêu thức/kỹ năng.
-   - Khung thuyết minh VÀ **cả chữ dẫn truyện / độc thoại nội tâm viết trực tiếp trên nền tranh hoặc nền đen/khói tối không có khung viền** (rất phổ biến trong Manhwa/Webtoon — bắt buộc phải dịch hết!).
-2. TUYỆT ĐỐI KHÔNG DỊCH (BỎ QUA HOÀN TOÀN):
-   - Hiệu ứng âm thanh / SFX vẽ trên tranh (ví dụ: CLIMB, MMNGH, BAM, WHOOSH, んっ, よじ, ドン, 두근...).
-   - Watermark, logo trang web, chữ ký nhóm dịch ở mép/góc ảnh.
-   - Chữ trang trí nền (biển hiệu nhỏ, chữ trên áo, sách vở nền không phải lời thoại).
-   - Trang credit, trang tuyển nhân sự, trang kêu gọi Donate/Discord của nhóm dịch (nếu cả trang là trang credit/quảng cáo thì trả về "bubbles": []).
-3. DỊCH TOÀN BỘ LỜI THOẠI SANG TIẾNG VIỆT ĐÚNG NGỮ CẢNH theo mạch truyện xuyên suốt cả chapter.
+  return `Dịch truyện tranh sang tiếng Việt (${genre}, ${sourceLang}, đọc ${orderLabel}, trang ${pageIndex}/${totalPages}).
+Ngữ cảnh trước: ${shortCtx || "Trang đầu"}.
+Xưng hô/tên: ${glossaryLines || "Tự giữ nhất quán"}.
 
-Thông tin ngữ cảnh:
-- Thể loại / Văn phong: ${genre}
-- Ngôn ngữ gốc: ${sourceLang}
-- Thứ tự đọc: ${orderLabel}
-- Ngữ cảnh các trang trước: ${prevContext || "(Trang đầu của chapter)"}
-- Bảng thuật ngữ & xưng hô bắt buộc:
-${glossaryLines || "(Tự xác định theo ngữ cảnh và giữ nhất quán)"}
+CHỈ DỊCH: bong bóng thoại, suy nghĩ, tên chiêu thức, khung thuyết minh, VÀ chữ dẫn truyện viết trên nền tranh/nền tối không viền.
+BỎ QUA TUYỆT ĐỐI:
+- Mọi âm thanh SFX (clank, keng, clang, boom, bang, crack, swoosh, slash, thud, whoosh, climb, mmngh, ドン, んっ, よじ, 두근, 콰앙, 철컹, 챙, 탁...).
+- Watermark, logo, chữ trang trí nền, trang credit/tuyển nhân sự/donate (nếu cả trang là credit thì trả "bubbles":[]).
 
-Phân loại PHONG CÁCH CHỮ (\`style\`) thật chính xác để app đồng bộ font với khung tranh:
-- "skill": Tên chiêu thức, kỹ năng, phép thuật, câu niệm chú hoặc thoại mang tính fantasy/nghi lễ (thường nằm trong khung sáng/bầu dục, chữ kiểu serif/calligraphy).
-- "action": Tiếng hét, cảm thán mạnh, câu thoại hành động khẩn cấp, hoặc chữ lớn đậm nghiêng nằm trực tiếp trên nền tranh / đường tốc độ (speedline).
-- "narration": Khung thuyết minh hình chữ nhật hoặc lời dẫn chuyện.
-- "dialogue": Lời thoại, suy nghĩ thông thường trong bong bóng thoại.
+Tọa độ \`box_2d\` = [ymin,xmin,ymax,xmax] thang 0..1000: BẮT BUỘC ôm trọn TOÀN BỘ khối chữ từ ký tự ngoài cùng trái đến phải, trên đến dưới bên trong bong bóng.
+Phân loại \`style\`: "dialogue" | "action" | "skill" | "narration".
+Phân loại \`bg_type\`: "solid_bubble" | "action_overlay" | "narration_box".
 
-Phân loại KIỂU NỀN (\`bg_type\`):
-- "solid_bubble": Chữ nằm trong bong bóng thoại nền đơn sắc (trắng, kem, xám, đen).
-- "action_overlay": Chữ nằm đè trực tiếp lên nét vẽ, nền tối hoặc đường tốc độ (không có bong bóng trắng kín).
-- "narration_box": Chữ nằm trong khung chữ nhật / khung vuông.
-
-Yêu cầu tọa độ \`box_2d\`:
-- Dùng hệ tọa độ chuẩn hóa \`[ymin, xmin, ymax, xmax]\` theo thang \`0\` đến \`1000\` (bao gọn phần CHỮ bên trong bong bóng thoại, không trùm ra ngoài viền đen của bong bóng).
-- Sắp xếp danh sách \`bubbles\` theo đúng thứ tự đọc (${orderLabel}).
-- Bản dịch tiếng Việt phải tự nhiên, ngắn gọn, đúng xưng hô nhân vật, không dịch cứng kiểu Google Translate.
-
-Trả về DUY NHẤT một JSON hợp lệ theo cấu trúc:
-{
-  "bubbles": [
-    {
-      "id": "b1",
-      "box_2d": [100, 200, 220, 380],
-      "style": "dialogue",
-      "bg_type": "solid_bubble",
-      "text_orig": "chữ gốc",
-      "text_vi": "bản dịch tiếng Việt",
-      "uppercase": false
-    }
-  ],
-  "context_summary": "Tóm tắt ngắn 1-2 câu diễn biến và cách xưng hô giữa các nhân vật ở trang này để trang sau tiếp nối",
-  "glossary_updates": [
-    {"source": "tên nhân vật/chiêu thức gốc", "target": "tên tiếng Việt thống nhất", "note": "xưng hô hoặc vai trò"}
-  ]
-}
-Nếu trang không có chữ cần dịch (tranh bìa/tranh hành động không thoại), trả về \`"bubbles": []\`.`;
+Trả DUY NHẤT JSON ngắn gọn (không lặp lại chữ gốc để tiết kiệm token):
+{"bubbles":[{"id":"1","box_2d":[y1,x1,y2,x2],"style":"dialogue","bg_type":"solid_bubble","text_vi":"..."}],"context_summary":"1 câu ngắn","glossary_updates":[]}`;
 }
 
 function normalizeBubbles(rawBubbles) {

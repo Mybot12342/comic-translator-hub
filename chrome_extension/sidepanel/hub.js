@@ -220,17 +220,23 @@ document.getElementById("btn-scan-all").addEventListener("click", async () => {
   const msg = document.getElementById("action-msg");
   try {
     await sendToActiveTab({ type: "CMD_SCAN_ALL" });
-    msg.textContent = "Đang quét & dịch toàn chap trên tab hiện tại...";
+    msg.textContent = "Đang dịch toàn truyện trên tab hiện tại...";
   } catch (err) {
     msg.textContent = err.message;
   }
 });
 
-document.getElementById("btn-scan-one").addEventListener("click", async () => {
+const scrollModeBtn = document.getElementById("btn-scroll-mode");
+scrollModeBtn.addEventListener("click", async () => {
   const msg = document.getElementById("action-msg");
   try {
-    await sendToActiveTab({ type: "CMD_SCAN_ONE" });
-    msg.textContent = "Đang dịch trang đang xem...";
+    const r = await sendToActiveTab({ type: "CMD_TOGGLE_SCROLL_MODE" });
+    const on = Boolean(r?.scrollMode);
+    scrollModeBtn.textContent = on ? "↕ 2. Dịch kéo (Bật)" : "↕ 2. Dịch kéo (Tắt)";
+    scrollModeBtn.classList.toggle("btn-primary", on);
+    msg.textContent = on
+      ? "Đang BẬT Dịch kéo: cuộn tới đâu tự dịch & thay chữ tới đó!"
+      : "Đã TẮT Dịch kéo.";
   } catch (err) {
     msg.textContent = err.message;
   }

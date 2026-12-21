@@ -14,6 +14,12 @@
     quota: null,
     overlaysVisible: true,
     editMode: false,
+    scrollMode: false,
+    scrollObserver: null,
+    scrollQueue: [],
+    scrollQueuedUrls: new Set(),
+    scrollProcessing: false,
+    scrollContext: "",
     scanning: false,
     cancelRequested: false,
     pageRecords: new Map(), // img -> { img, url, canvas, badge, sourceDataUrl, bubbles, context_summary }
@@ -24,6 +30,7 @@
   let fabEl = null;
   let statusEl = null;
   let scanAllBtn = null;
+  let scrollBtn = null;
   let toggleBtn = null;
   let editBtn = null;
   let modeSelect = null;
@@ -316,7 +323,25 @@
   }
 
   /**
-   * For Long Strip webtoons with ultra-tall single images (>2400px & aspect >2.6),
+   * Compress & resize image sent to AI (maxWidth 1024px, JPEG 0.78) to cut Vision tokens
+   * dramatically while keeping the FULL-RESOLUTION image for on-screen display & crisp text overlay.
+   */
+  function compressForAI(im, maxWidth = 1024, quality = 0.78) {
+    const srcW = im.naturalWidth || im.width;
+    const srcH = im.naturalHeight || im.height;
+    const scale = srcW > maxWidth ? maxWidth / srcW : 1;
+    const dstW = Math.max(1, Math.round(srcW * scale));
+    const dstH = Math.max(1, Math.round(srcH * scale));
+    const c = document.createElement("canvas");
+    c.width = dstW;
+    c.height = dstH;
+    const ctx = c.getContext("2d");
+    ctx.drawImage(im, 0, 0, dstW, dstH);
+    return c.toDataURL("image/jpeg", quality);
+  }
+
+  /**
+   * For Long Strip webtoons with ultra-tall single images (>2200px & aspect >2.4),
    * slice into vertical segments so Vision AI reads small bubbles accurately, then remap coords.
    */
   async function translateTallLongStripImage({ p, rec, pageIndex, totalPages, prevContext, bypassCache }) {
@@ -341,12 +366,12 @@
     const w = im.naturalWidth || im.width;
     const h = im.naturalHeight || im.height;
 
-    if (h <= 2400 || h / Math.max(1, w) <= 2.6) {
-      // Normal height image -> single API call
-      return sendBg({
+    if (h <= 2200 || h / Math.max(1, w) <= 2.4) {
+      const aiDataUrl = compressForAI(im, 1024, 0.78);
+      const resp = await sendBg({
         type: "TRANSLATE_PAGE",
         imageUrl: p.url.startsWith("blob:") ? "" : p.url,
-        inlineDataUrl: dataUrl,
+        inlineDataUrl: aiDataUrl,
         pageTitle: document.title,
         pageUrl: window.location.href,
         pageIndex,
@@ -354,10 +379,11 @@
         prevContext,
         bypassCache
       });
+      return { ...resp, imageDataUrl: dataUrl };
     }
 
-    // Slice into ~1800px tall segments
-    const sliceH = 1800;
+    // Slice into ~1600px tall compressed segments
+    const sliceH = 1600;
     const numSlices = Math.ceil(h / sliceH);
     const mergedBubbles = [];
     let runningCtx = prevContext;
@@ -370,11 +396,12 @@
       if (state.cancelRequested) break;
       const sy = s * sliceH;
       const sh = Math.min(sliceH, h - sy);
-      tmpCanvas.width = w;
-      tmpCanvas.height = sh;
-      tmpCtx.clearRect(0, 0, w, sh);
-      tmpCtx.drawImage(im, 0, sy, w, sh, 0, 0, w, sh);
-      const sliceDataUrl = tmpCanvas.toDataURL("image/jpeg", 0.92);
+      const dstScale = w > 1024 ? 1024 / w : 1;
+      tmpCanvas.width = Math.max(1, Math.round(w * dstScale));
+      tmpCanvas.height = Math.max(1, Math.round(sh * dstScale));
+      tmpCtx.clearRect(0, 0, tmpCanvas.width, tmpCanvas.height);
+      tmpCtx.drawImage(im, 0, sy, w, sh, 0, 0, tmpCanvas.width, tmpCanvas.height);
+      const sliceDataUrl = tmpCanvas.toDataURL("image/jpeg", 0.78);
 
       setPageBadge(rec, `Đang dịch lát ${s + 1}/${numSlices} (Trang ${pageIndex}/${totalPages})...`);
       setStatus(`Long Strip: đang dịch lát ${s + 1}/${numSlices} của trang ${pageIndex}/${totalPages}...`);
@@ -656,14 +683,146 @@
     }
   }
 
+  function stopScrollMode() {
+    state.scrollMode = false;
+    state.scrollQueue = [];
+    if (state.scrollObserver) {
+      state.scrollObserver.disconnect();
+      state.scrollObserver = null;
+    }
+    updateFabButtons();
+  }
+
+  async function processScrollQueue() {
+    if (state.scrollProcessing || !state.scrollMode) return;
+    state.scrollProcessing = true;
+
+    try {
+      while (state.scrollMode && state.scrollQueue.length > 0) {
+        const p = state.scrollQueue.shift();
+        if (!p || !document.body.contains(p.img)) continue;
+        const rec = ensureCanvasForPage(p.img, p.url);
+        if (rec.bubbles && rec.bubbles.length > 0) continue;
+
+        setPageBadge(rec, "Dịch kéo...");
+        setStatus(`↕ Dịch kéo: đang dịch trang đang xem...`);
+
+        try {
+          const resp = await translateTallLongStripImage({
+            p,
+            rec,
+            pageIndex: p.index || 1,
+            totalPages: state.scrollQueuedUrls.size,
+            prevContext: state.scrollContext,
+            bypassCache: false
+          });
+
+          if (resp.limitReached) {
+            setPageBadge(rec, "");
+            stopScrollMode();
+            const q = resp.quota;
+            window.alert(
+              `⛔ ĐÃ HẾT HẠN MỨC TOKEN TRONG NGÀY (${q.usedTokens.toLocaleString("vi-VN")}/${q.dailyTokenLimit.toLocaleString("vi-VN")} token).\nĐã tắt Dịch kéo để tránh vượt sang trả phí.`
+            );
+            setStatus(`⛔ Hết hạn mức token — đã khóa dịch.`, "error");
+            break;
+          }
+
+          state.quota = resp.quota;
+          state.scrollContext = resp.context_summary || state.scrollContext;
+          rec.bubbles = resp.bubbles || [];
+          rec.context_summary = state.scrollContext;
+          rec.sourceDataUrl = resp.imageDataUrl;
+
+          if (rec.sourceDataUrl && rec.bubbles.length > 0) {
+            await window.CTHRenderer.renderOverlayForPage({
+              canvas: rec.canvas,
+              sourceDataUrl: rec.sourceDataUrl,
+              bubbles: rec.bubbles,
+              settings: state.settings
+            });
+            syncCanvasPosition(rec);
+          }
+          setPageBadge(rec, "");
+          const q = state.quota;
+          if (q) {
+            setStatus(
+              `↕ Dịch kéo đang bật • Token: ${q.usedTokens.toLocaleString("vi-VN")}/${q.dailyTokenLimit.toLocaleString("vi-VN")}`,
+              q.isWarning ? "warn" : "info"
+            );
+          }
+        } catch (err) {
+          setPageBadge(rec, "");
+          if (err?.quotaExceeded) {
+            setStatus(`Lỗi: ${err.message}`, "warn");
+            stopScrollMode();
+            break;
+          }
+          console.warn("[CTH ScrollMode] Bỏ qua trang lỗi:", err);
+        }
+      }
+    } finally {
+      state.scrollProcessing = false;
+    }
+  }
+
+  async function toggleScrollMode() {
+    mountFab();
+    if (state.scrollMode) {
+      stopScrollMode();
+      setStatus("Đã tắt chế độ Dịch kéo.");
+      return false;
+    }
+
+    const boot = await sendBg({ type: "GET_BOOTSTRAP" }).catch(() => null);
+    if (boot) {
+      state.settings = boot.settings;
+      state.quota = boot.quota;
+    }
+    state.scrollMode = true;
+    state.scrollQueuedUrls.clear();
+    updateFabButtons();
+
+    const { pages } = window.CTHScanner.scanComicPages(
+      getSelectedLayoutMode(),
+      state.settings.readingOrder || "RTL"
+    );
+
+    const imgToPage = new Map(pages.map((p) => [p.img, p]));
+    state.scrollObserver = new IntersectionObserver(
+      (entries) => {
+        if (!state.scrollMode) return;
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const p = imgToPage.get(entry.target);
+          if (!p || state.scrollQueuedUrls.has(p.url)) continue;
+          state.scrollQueuedUrls.add(p.url);
+          state.scrollQueue.push(p);
+        }
+        processScrollQueue();
+      },
+      { rootMargin: "400px 0px 400px 0px", threshold: 0.05 }
+    );
+
+    for (const p of pages) {
+      state.scrollObserver.observe(p.img);
+    }
+    setStatus("↕ Đã bật Dịch kéo: kéo tới đâu tự dịch & thay chữ tới đó!");
+    return true;
+  }
+
   function updateFabButtons() {
     if (!scanAllBtn) return;
     if (state.scanning) {
       scanAllBtn.textContent = "⏹ Dừng";
       scanAllBtn.className = "cth-btn cth-btn-danger";
     } else {
-      scanAllBtn.textContent = "⚡ Quét dịch";
+      scanAllBtn.textContent = "⚡ Toàn truyện";
       scanAllBtn.className = "cth-btn cth-btn-primary";
+    }
+    if (scrollBtn) {
+      scrollBtn.classList.toggle("cth-btn-active", state.scrollMode);
+      scrollBtn.textContent = state.scrollMode ? "↕ Dịch kéo: ON" : "↕ Dịch kéo";
     }
     toggleBtn.classList.toggle("cth-btn-active", state.overlaysVisible);
     toggleBtn.textContent = state.overlaysVisible ? "Dịch" : "Gốc";
@@ -683,8 +842,8 @@
           <option value="wide_strip">Wide Strip</option>
           <option value="long_strip">Long Strip</option>
         </select>
-        <button class="cth-btn cth-btn-primary" id="cth-scan-all">⚡ Quét dịch</button>
-        <button class="cth-btn" id="cth-scan-one" title="Chỉ dịch 1 trang đang xem">1 trang</button>
+        <button class="cth-btn cth-btn-primary" id="cth-scan-all" title="Chế độ 1: Dịch toàn bộ chap">⚡ Toàn truyện</button>
+        <button class="cth-btn" id="cth-scroll-mode" title="Chế độ 2: Kéo tới đâu tự dịch & thay chữ tới đó">↕ Dịch kéo</button>
         <button class="cth-btn cth-btn-active" id="cth-toggle" title="Phím tắt: Alt+T">Dịch</button>
         <button class="cth-btn" id="cth-edit" title="Bật rồi click lên chữ đã dịch để sửa">Sửa</button>
         <button class="cth-btn" id="cth-open-hub" title="Mở Hub Bộ truyện & Cài đặt">Hub</button>
@@ -695,6 +854,7 @@
 
     modeSelect = fabEl.querySelector("#cth-mode");
     scanAllBtn = fabEl.querySelector("#cth-scan-all");
+    scrollBtn = fabEl.querySelector("#cth-scroll-mode");
     toggleBtn = fabEl.querySelector("#cth-toggle");
     editBtn = fabEl.querySelector("#cth-edit");
     statusEl = fabEl.querySelector("#cth-status");
@@ -710,11 +870,12 @@
       if (state.scanning) {
         state.cancelRequested = true;
       } else {
+        stopScrollMode();
         scanFullChapter();
       }
     });
-    fabEl.querySelector("#cth-scan-one").addEventListener("click", () => {
-      if (!state.scanning) scanVisiblePageOnly();
+    scrollBtn.addEventListener("click", () => {
+      toggleScrollMode();
     });
     toggleBtn.addEventListener("click", () => {
       state.overlaysVisible = !state.overlaysVisible;
@@ -752,8 +913,12 @@
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg.type === "CMD_SCAN_ALL") {
+      stopScrollMode();
       scanFullChapter();
       sendResponse({ ok: true });
+    } else if (msg.type === "CMD_TOGGLE_SCROLL_MODE") {
+      toggleScrollMode().then((scrollMode) => sendResponse({ ok: true, scrollMode }));
+      return true;
     } else if (msg.type === "CMD_SCAN_ONE") {
       scanVisiblePageOnly();
       sendResponse({ ok: true });
