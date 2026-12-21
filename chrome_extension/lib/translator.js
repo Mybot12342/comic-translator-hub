@@ -134,33 +134,32 @@ function extractJson(rawText) {
   throw err;
 }
 
-const COMIC_TYPE_HINTS = {
-  manga: "Manga Nhật (xưng hô tự nhiên kiểu Nhật: cậu/tớ, anh/em, tôi/cậu, senpai/đàn anh, giữ tên riêng Nhật)",
-  manhwa: "Manhwa Hàn (văn phong hiện đại/thợ săn/học đường Hàn: anh/em, cậu/tôi, tiền bối, giữ tên Hàn/hệ thống)",
-  manhua: "Manhua Trung (văn phong Trung/tu tiên/đô thị: ta/ngươi, huynh/đệ, sư huynh, bản tọa, giữ thuật ngữ tu luyện)",
-  comic: "Comic Âu Mỹ (văn phong thoại tự nhiên, ngắn gọn, hiện đại)"
+const COMIC_PRONOUN_ANCHORS = {
+  manga: "Nhật: cậu/tớ, anh/em, tôi/cậu, senpai/đàn anh, giữ tên Nhật",
+  manhwa: "Hàn: anh/em, cậu/tôi, tiền bối, hệ thống, giữ tên Hàn",
+  manhua: "Trung: ta/ngươi, huynh/đệ, sư huynh, bản tọa, giữ từ tu luyện",
+  comic: "Âu Mỹ: tự nhiên, ngắn gọn, hiện đại"
 };
 
 function buildAutoScanPrompt({ comicType, genre, readingOrder, sourceLang, glossary, prevContext, pageIndex, totalPages }) {
   const glossaryLines = (glossary || [])
     .filter((g) => g.source && g.target)
-    .slice(-10)
+    .slice(-8)
     .map((g) => `${g.source}=${g.target}`)
     .join(",");
 
-  const shortCtx = String(prevContext || "").slice(0, 90);
+  const typeKey = comicType || "manga";
+  const pronounHint = COMIC_PRONOUN_ANCHORS[typeKey] || COMIC_PRONOUN_ANCHORS.manga;
+  const shortCtx = String(prevContext || "").slice(0, 75);
   const orderLabel = readingOrder === "RTL" ? "R→L" : "L→R";
 
-  // Ultra-compact prompt + short JSON keys cut prompt & output tokens by ~50%!
-  return `Dịch lời thoại ${comicType || "manga"} (${genre}, ${sourceLang}, đọc ${orderLabel}, p${pageIndex}/${totalPages}) sang TIẾNG VIỆT tự nhiên (không giữ tiếng gốc).
-Ngữ cảnh:${shortCtx || "đầu"}. Tên:${glossaryLines || "nhất quán"}.
-Dịch bong bóng thoại, suy nghĩ, chiêu thức, thuyết minh, chữ dẫn nền tối. Bỏ SFX (clank,keng,boom,climb,ドン,んっ,두근...), watermark, credit/Ko-fi.
-r=[ymin,xmin,ymax,xmax] (0..1000, y là chiều dọc, x là chiều ngang) đặt ĐÚNG TRONG bong bóng trắng chứa chữ, không lệch ra nhân vật.
-Nếu bong bóng nối liền 2 nhánh (hình chữ Z/L/2 bầu dính nhau) -> BẮT BUỘC tách thành 2 phần tử riêng trong "b" (đọc R→L: nhánh phải trước, nhánh trái sau), mỗi phần tử chứa phần câu tương ứng. KHÔNG gộp 2 nhánh vào 1 r duy nhất.
-s: d(thoại)|a(hét/hành động)|k(chiêu thức)|n(thuyết minh). g: s(bong bóng trắng viền kín)|o(chữ suy nghĩ/dẫn nổi trên nền tối/xám KHÔNG có bong bóng viền kín)|n(khung vuông).
-Lưu ý: chữ suy nghĩ nổi trên nền tối/xám (chữ trắng viền đen) BẮT BUỘC dùng "g":"o" để giữ đúng vị trí gốc.
-JSON duy nhất (dùng ' trong thoại):
-{"b":[{"r":[y1,x1,y2,x2],"s":"d","g":"s","t":"..."}],"c":"tóm tắt ngắn"}`;
+  // Compact high-accuracy prompt: locks pronouns/meaning while cutting input & summary output tokens
+  return `Dịch thoại ${typeKey} (${genre}, ${sourceLang}, đọc ${orderLabel}, p${pageIndex}/${totalPages}) sang TIẾNG VIỆT sát nghĩa, tự nhiên (${pronounHint}; cấm giữ chữ gốc).
+Bối cảnh:${shortCtx || "đầu"}. Tên:${glossaryLines || "nhất quán"}.
+Dịch thoại, suy nghĩ, chiêu thức, dẫn truyện. Bỏ SFX (boom,clank,ドン,んっ,두근...), watermark, credit/Ko-fi.
+r=[ymin,xmin,ymax,xmax] (0..1000) ôm đúng chữ trong bong bóng; khung nối 2 nhánh (Z/L/2 bầu dính nhau) BẮT BUỘC tách 2 phần tử riêng theo chiều đọc ${orderLabel}.
+s:d(thoại)|a(hét)|k(chiêu)|n(dẫn). g:s(bong bóng trắng kín)|o(chữ suy nghĩ/dẫn trên nền tối KHÔNG viền kín)|n(khung vuông).
+JSON duy nhất (dùng ' trong câu): {"b":[{"r":[y1,x1,y2,x2],"s":"d","g":"s","t":"..."}],"c":"tên+xưng hô ≤10 từ"}`;
 }
 
 const STYLE_SHORT_MAP = { d: "dialogue", a: "action", k: "skill", n: "narration" };
@@ -359,17 +358,17 @@ function buildModelChain(settings, preferredModel = "", exhaustedModels = new Se
 }
 
 function getModelRpmCap(model) {
-  // Conservative caps below Google AI Studio Free Tier limits so parallel workers never trigger 429 bursts
-  if (/^gemma-4-/i.test(model)) return 20; // AI Studio cap: 30 RPM (also keeps safely below 16K TPM)
-  if (model.includes("flash-lite")) return 11; // AI Studio cap: 15 RPM
+  // Tuned for MINIMAL thinking (~450 tok/page -> fits ~28 req/min inside Gemma 4's 16K TPM & 30 RPM)
+  if (/^gemma-4-/i.test(model)) return 24; // AI Studio cap: 30 RPM
+  if (model.includes("flash-lite")) return 12; // AI Studio cap: 15 RPM
   return 3; // AI Studio cap: 5 RPM
 }
 
 function getModelMinGapMs(model) {
-  // Minimum spacing between requests to the SAME model to prevent burst 429/503
-  if (/^gemma-4-/i.test(model)) return 1800;
-  if (model.includes("flash-lite")) return 3500;
-  return 9500;
+  // Snappy spacing between requests to the SAME model (40% faster while still preventing burst 429/503)
+  if (/^gemma-4-/i.test(model)) return 1050;
+  if (model.includes("flash-lite")) return 2500;
+  return 8500;
 }
 
 async function paceModelRequest(apiKey, model) {
@@ -525,6 +524,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
 }
 
 // Per-model learned capabilities (persisted across MV3 SW restarts to prevent repeat 400 errors!)
+const CAPS_CACHE_VERSION = 2;
 const _modelThinkingMode = new Map();
 const _noMediaResModels = new Set();
 const _noJsonMimeModels = new Set();
@@ -536,16 +536,21 @@ async function hydrateModelCapabilities() {
   try {
     if (typeof chrome !== "undefined" && chrome.storage?.local) {
       const { modelCapabilitiesCache = {} } = await chrome.storage.local.get("modelCapabilitiesCache");
-      if (modelCapabilitiesCache.thinkingMode && typeof modelCapabilitiesCache.thinkingMode === "object") {
-        for (const [k, v] of Object.entries(modelCapabilitiesCache.thinkingMode)) {
-          _modelThinkingMode.set(k, v);
+      // Reset stale v1 cache where Gemma 4 was poisoned into "none" (which defaults Gemma 4 to slow HIGH thinking!)
+      if (modelCapabilitiesCache.version === CAPS_CACHE_VERSION) {
+        if (modelCapabilitiesCache.thinkingMode && typeof modelCapabilitiesCache.thinkingMode === "object") {
+          for (const [k, v] of Object.entries(modelCapabilitiesCache.thinkingMode)) {
+            _modelThinkingMode.set(k, v);
+          }
         }
-      }
-      if (Array.isArray(modelCapabilitiesCache.noMediaRes)) {
-        for (const m of modelCapabilitiesCache.noMediaRes) _noMediaResModels.add(m);
-      }
-      if (Array.isArray(modelCapabilitiesCache.noJsonMime)) {
-        for (const m of modelCapabilitiesCache.noJsonMime) _noJsonMimeModels.add(m);
+        if (Array.isArray(modelCapabilitiesCache.noMediaRes)) {
+          for (const m of modelCapabilitiesCache.noMediaRes) _noMediaResModels.add(m);
+        }
+        if (Array.isArray(modelCapabilitiesCache.noJsonMime)) {
+          for (const m of modelCapabilitiesCache.noJsonMime) _noJsonMimeModels.add(m);
+        }
+      } else {
+        persistModelCapabilities();
       }
     }
   } catch {
@@ -558,6 +563,7 @@ function persistModelCapabilities() {
     if (typeof chrome !== "undefined" && chrome.storage?.local) {
       chrome.storage.local.set({
         modelCapabilitiesCache: {
+          version: CAPS_CACHE_VERSION,
           thinkingMode: Object.fromEntries(_modelThinkingMode.entries()),
           noMediaRes: Array.from(_noMediaResModels),
           noJsonMime: Array.from(_noJsonMimeModels)
@@ -577,35 +583,31 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
   const isGemma = /^gemma-/i.test(model);
-  // Gemma 4 does not accept thinkingConfig on v1beta -> default straight to "none" so we NEVER waste a 400 request!
-  const thinkMode = _modelThinkingMode.get(model) || (isGemma ? "none" : "level_minimal");
+  // Both Gemma 4 and Gemini 3+ support thinkingLevel: "MINIMAL" (0 thought tokens, 2-3x faster!).
+  // Gemma 4 defaults to slow HIGH thinking if thinkingConfig is omitted, and rejects thinkingBudget with 400.
+  const thinkMode = _modelThinkingMode.get(model) || "level_minimal";
   const useMediaRes = !isGemma && !_noMediaResModels.has(model);
   const useJsonMime = !_noJsonMimeModels.has(model);
 
   const generationConfig = {
     temperature: 0.2,
-    // Tighter output cap keeps Gemma 4 snappy while leaving enough room for full JSON
-    maxOutputTokens: isGemma
-      ? thinkMode === "none"
-        ? (singleBubble ? 768 : 1600)
-        : (singleBubble ? 512 : 1400)
-      : singleBubble
-        ? 320
-        : 1200
+    // With 0 thought tokens under MINIMAL, compact output cap finishes fast without truncating JSON
+    maxOutputTokens: singleBubble ? 280 : (thinkMode === "none" && isGemma ? 1500 : 1100)
   };
   if (useJsonMime) {
     generationConfig.responseMimeType = "application/json";
   }
   if (thinkMode === "level_minimal") {
-    generationConfig.thinkingConfig = { thinkingLevel: "minimal" };
-  } else if (thinkMode === "budget_zero") {
+    generationConfig.thinkingConfig = { thinkingLevel: "MINIMAL" };
+  } else if (thinkMode === "budget_zero" && !isGemma) {
     generationConfig.thinkingConfig = { thinkingBudget: 0 };
   }
   if (useMediaRes) {
     generationConfig.mediaResolution = singleBubble ? "MEDIA_RESOLUTION_LOW" : "MEDIA_RESOLUTION_MEDIUM";
   }
 
-  const timeoutMs = isGemma ? (singleBubble ? 16000 : 28000) : singleBubble ? 15000 : 25000;
+  // Fast-fail 16s timeout (11s single bubble) so a stalled Google server rotates immediately instead of hanging 28s
+  const timeoutMs = singleBubble ? 11000 : 16000;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -657,15 +659,16 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
       persistModelCapabilities();
       return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt);
     }
-    if (thinkMode === "level_minimal") {
-      _modelThinkingMode.set(model, "budget_zero");
+    if (thinkMode === "level_minimal" && /think/i.test(text)) {
+      // Gemma 4 rejects thinkingBudget with 400 -> skip straight to "none" only if thinkingLevel itself was rejected
+      _modelThinkingMode.set(model, isGemma ? "none" : "budget_zero");
       persistModelCapabilities();
-      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt);
+      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt);
     }
     if (thinkMode === "budget_zero") {
       _modelThinkingMode.set(model, "none");
       persistModelCapabilities();
-      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt);
+      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt);
     }
     if (useMediaRes) {
       _noMediaResModels.add(model);

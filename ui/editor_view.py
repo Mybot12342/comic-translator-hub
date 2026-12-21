@@ -462,7 +462,7 @@ class EditorView(QWidget):
             self.db.record_usage(cfg.provider, model_id, 0, account_id=account_id)
 
         try:
-            workers = min(3, max(1, len(cfg.enabled_models or [])), len(pending))
+            workers = min(4, max(1, len(cfg.enabled_models or []) + 1), len(pending))
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 fut_map = {
                     pool.submit(

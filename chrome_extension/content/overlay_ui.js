@@ -447,13 +447,16 @@
   }
 
   /**
-   * Compress & resize image sent to AI (maxWidth 640px, JPEG 0.66) to cut Vision tokens & upload time
-   * while keeping FULL-RESOLUTION display & crisp HiDPI text rendering.
+   * Compress & resize image aligned to Google Vision 768x768 tiles (~258 tok/tile)
+   * while keeping speech-bubble text crisp and full-resolution display untouched.
    */
-  function compressForAI(im, maxWidth = 640, quality = 0.66) {
+  function compressForAI(im, maxWidth = 584, quality = 0.58, maxHeight = 824) {
     const srcW = im.naturalWidth || im.width;
     const srcH = im.naturalHeight || im.height;
-    const scale = srcW > maxWidth ? maxWidth / srcW : 1;
+    const isDoubleSpread = srcW > srcH * 1.15;
+    const capW = isDoubleSpread ? Math.max(maxWidth, 840) : maxWidth;
+    const capH = isDoubleSpread ? 768 : maxHeight;
+    const scale = Math.min(1, capW / Math.max(1, srcW), capH / Math.max(1, srcH));
     const dstW = Math.max(1, Math.round(srcW * scale));
     const dstH = Math.max(1, Math.round(srcH * scale));
     const c = document.createElement("canvas");
@@ -462,6 +465,37 @@
     const ctx = c.getContext("2d");
     ctx.drawImage(im, 0, 0, dstW, dstH);
     return c.toDataURL("image/jpeg", quality);
+  }
+
+  /**
+   * Build a 4-worker capacity-weighted pool across the top-3 primary models:
+   * Gemma 4 models (30 RPM, 14.4K RPD) share ~3 threads evenly, while Flash Lite (15 RPM, 500 RPD) takes 1 thread.
+   */
+  function buildWeightedWorkerSlots(primaryModels) {
+    const base = Array.isArray(primaryModels) && primaryModels.length
+      ? primaryModels.slice(0, 3)
+      : ["gemma-4-31b-it", "gemma-4-26b-a4b-it", "gemini-3.5-flash-lite"];
+    if (base.length === 1) return [base[0], base[0]];
+    const gemmas = base.filter((m) => /^gemma-4-/i.test(m));
+    if (base.length >= 3 && gemmas.length >= 2) {
+      // 4 slots: [gemmaA, gemmaB, thirdModel, "__ALT_GEMMA__"] -> 37.5% gemmaA, 37.5% gemmaB, 25% thirdModel
+      const others = base.filter((m) => !/^gemma-4-/i.test(m));
+      return [gemmas[0], gemmas[1], others[0] || base[2], "__ALT_GEMMA__"];
+    }
+    if (gemmas.length === 1) {
+      return [...base, gemmas[0]].slice(0, 4);
+    }
+    return [...base, base[0]].slice(0, 4);
+  }
+
+  function resolveWorkerModel(slots, workerIdx, stepCounter, primaryModels) {
+    const raw = slots[workerIdx % slots.length];
+    if (raw === "__ALT_GEMMA__") {
+      const gemmas = (primaryModels || []).filter((m) => /^gemma-4-/i.test(m));
+      if (gemmas.length >= 2) return gemmas[stepCounter % gemmas.length];
+      return gemmas[0] || primaryModels[0];
+    }
+    return raw;
   }
 
   /**
@@ -502,8 +536,8 @@
       };
     }
 
-    if (h <= 3400 || h / Math.max(1, w) <= 3.3) {
-      const aiDataUrl = compressForAI(im, 640, 0.60);
+    if (h <= 2800 || h / Math.max(1, w) <= 3.0) {
+      const aiDataUrl = compressForAI(im, 584, 0.58, 1536);
       const resp = await sendBg({
         type: "TRANSLATE_PAGE",
         imageUrl: p.url.startsWith("blob:") ? "" : p.url,
@@ -519,11 +553,12 @@
       return { ...resp, imageDataUrl: dataUrl };
     }
 
-    // Slice into ~3000px tall compressed segments (fewer API calls) and translate in parallel across top-3 primary models!
-    const sliceH = 3000;
+    // Slice into 2400px segments aligned to 768px tiles (max 576x1536 = 2 tiles instead of 4!) across 4 weighted threads
+    const sliceH = 2400;
     const numSlices = Math.ceil(h / sliceH);
     const mergedBubbles = [];
     let runningCtx = prevContext;
+    const sliceCtxByIdx = new Map();
     let latestQuota = state.quota;
     let limitHitLocal = false;
 
@@ -536,7 +571,7 @@
       if (state.cancelRequested) break;
       const sy = s * sliceH;
       const sh = Math.min(sliceH, h - sy);
-      const dstScale = w > 640 ? 640 / w : 1;
+      const dstScale = Math.min(1, 576 / Math.max(1, w), 1536 / Math.max(1, sh));
       tmpCanvas.width = Math.max(1, Math.round(w * dstScale));
       tmpCanvas.height = Math.max(1, Math.round(sh * dstScale));
       tmpCtx.clearRect(0, 0, tmpCanvas.width, tmpCanvas.height);
@@ -549,7 +584,7 @@
         s,
         sy,
         sh,
-        dataUrl: tmpCanvas.toDataURL("image/jpeg", 0.58)
+        dataUrl: tmpCanvas.toDataURL("image/jpeg", 0.56)
       });
     }
 
@@ -568,17 +603,32 @@
       Array.isArray(workerModels) && workerModels.length > 0
         ? workerModels.slice(0, 3)
         : [preferredModel || state.settings.geminiModel || "gemma-4-31b-it"];
-    const sliceConcurrency = Math.min(3, slicePool.length, totalActive);
+    const sliceSlots = buildWeightedWorkerSlots(slicePool);
+    const sliceConcurrency = Math.min(4, sliceSlots.length, totalActive);
     let doneSlices = 0;
+    let sliceStep = 0;
     let renderChain = Promise.resolve();
+
+    const getForwardSliceCtx = (sIdx) => {
+      let bestK = -1;
+      let bestV = prevContext || "";
+      for (const [k, v] of sliceCtxByIdx.entries()) {
+        if (k < sIdx && k > bestK && v) {
+          bestK = k;
+          bestV = v;
+        }
+      }
+      return bestV;
+    };
 
     const sliceWorkers = Array.from({ length: sliceConcurrency }, async (_, wi) => {
       if (wi > 0) {
-        await new Promise((r) => setTimeout(r, wi * 250));
+        await new Promise((r) => setTimeout(r, wi * 160));
       }
-      const modelForWorker = slicePool[wi % slicePool.length];
       while (sliceQueue.length > 0 && !state.cancelRequested && !limitHitLocal) {
         const sl = sliceQueue.shift();
+        const modelForWorker = resolveWorkerModel(sliceSlots, wi, sliceStep++, slicePool);
+        const forwardCtx = getForwardSliceCtx(sl.s);
         setPageBadge(
           rec,
           `Long Strip: lát ${doneSlices + 1}/${totalActive} (${modelForWorker.replace("gemini-", "")})...`
@@ -594,7 +644,7 @@
             pageUrl: window.location.href,
             pageIndex,
             totalPages,
-            prevContext: runningCtx,
+            prevContext: forwardCtx,
             bypassCache: true,
             preferredModel: modelForWorker
           });
@@ -606,7 +656,10 @@
           }
 
           latestQuota = resp.quota;
-          if (resp.context_summary) runningCtx = resp.context_summary;
+          if (resp.context_summary) {
+            sliceCtxByIdx.set(sl.s, resp.context_summary);
+            runningCtx = resp.context_summary;
+          }
 
           for (const b of resp.bubbles || []) {
             const [ymin, xmin, ymax, xmax] = b.box_2d;
@@ -858,6 +911,19 @@
           : { hits: {} };
       const cacheHits = cacheResp?.hits || {};
 
+      const contextByPageIdx = new Map();
+      const getForwardPageContext = (targetIdx) => {
+        let bestK = -1;
+        let bestV = "";
+        for (const [k, v] of contextByPageIdx.entries()) {
+          if (k < targetIdx && k > bestK && v) {
+            bestK = k;
+            bestV = v;
+          }
+        }
+        return bestV;
+      };
+
       const toTranslate = [];
       for (const it of validLoaded) {
         if (state.chapterIsGrayscale && it.isColor) {
@@ -869,6 +935,7 @@
           const rec = ensureCanvasForPage(it.p.img, it.p.url);
           rec.bubbles = cacheHits[it.p.url].bubbles;
           rec.context_summary = cacheHits[it.p.url].context_summary || "";
+          if (rec.context_summary) contextByPageIdx.set(it.idx, rec.context_summary);
           rec.sourceDataUrl = it.dataUrl;
           totalBubbles += rec.bubbles.length;
           if (rec.bubbles.length > 0) {
@@ -891,7 +958,7 @@
       stepFilter.sec = Math.max(1, Math.round((Date.now() - stepFilter.startAt) / 1000));
       stepFilter.detail = `Cần dịch ${toTranslate.length} • Cache ${cachedCount} • Bỏ trang màu ${skippedCount}`;
 
-      // STEP 4 & 5: Translate in parallel across 3 free AI Studio models + render live!
+      // STEP 4 & 5: Translate in parallel across 4 capacity-weighted workers over top-3 primary models!
       stepTrans.status = toTranslate.length ? "running" : "done";
       stepTrans.startAt = Date.now();
       stepTrans.detail = `Đã dịch ${totalBubbles} vùng chữ`;
@@ -901,17 +968,20 @@
       emitPipeline(pipe, true);
 
       let translatedCount = 0;
+      let dispatchStep = 0;
       const transQueue = [...toTranslate];
+      const workerSlots = buildWeightedWorkerSlots(workerModels);
 
-      const concurrency = Math.min(3, Math.max(1, workerModels.length), toTranslate.length);
+      const concurrency = Math.min(4, Math.max(1, workerSlots.length), toTranslate.length);
       const transWorkers = Array.from({ length: concurrency }, async (_, workerIdx) => {
         if (workerIdx > 0) {
-          // Stagger workers so they don't hit the same model at the exact same millisecond
-          await new Promise((r) => setTimeout(r, workerIdx * 400));
+          // Light stagger so 4 workers don't fire on the exact same millisecond
+          await new Promise((r) => setTimeout(r, workerIdx * 180));
         }
-        const preferredModel = workerModels[workerIdx % workerModels.length];
         while (transQueue.length > 0 && !state.cancelRequested && !limitHit) {
           const it = transQueue.shift();
+          const preferredModel = resolveWorkerModel(workerSlots, workerIdx, dispatchStep++, workerModels);
+          const forwardContext = getForwardPageContext(it.idx);
           const p = it.p;
           const rec = ensureCanvasForPage(p.img, p.url);
           setPageBadge(rec, `Đang dịch (${preferredModel.replace("gemini-", "")})...`);
@@ -924,14 +994,14 @@
                 rec,
                 pageIndex: it.idx + 1,
                 totalPages: pages.length,
-                prevContext,
+                prevContext: forwardContext,
                 bypassCache,
                 preferredModel,
                 preloadedDataUrl: it.dataUrl,
                 workerModels
               });
             } else {
-              const aiDataUrl = compressForAI(it.im, 640, 0.60);
+              const aiDataUrl = compressForAI(it.im, 584, 0.58, 824);
               const r = await sendBg({
                 type: "TRANSLATE_PAGE",
                 imageUrl: p.url.startsWith("blob:") ? "" : p.url,
@@ -940,7 +1010,7 @@
                 pageUrl: window.location.href,
                 pageIndex: it.idx + 1,
                 totalPages: pages.length,
-                prevContext,
+                prevContext: forwardContext,
                 bypassCache,
                 preferredModel
               });
@@ -970,9 +1040,12 @@
             }
 
             state.quota = resp.quota;
-            if (resp.context_summary) prevContext = resp.context_summary;
+            if (resp.context_summary) {
+              prevContext = resp.context_summary;
+              contextByPageIdx.set(it.idx, resp.context_summary);
+            }
             rec.bubbles = resp.bubbles || [];
-            rec.context_summary = prevContext;
+            rec.context_summary = resp.context_summary || forwardContext || prevContext;
             rec.sourceDataUrl = resp.imageDataUrl || it.dataUrl;
             totalBubbles += rec.bubbles.length;
             translatedCount++;
@@ -998,7 +1071,7 @@
             stepRender.pct = Math.round((renderedCount / pages.length) * 100);
             stepRender.sec = Math.max(1, Math.round((Date.now() - stepRender.startAt) / 1000));
             setPageBadge(rec, "");
-            setStatus(`⚡ Song song 3 luồng: ${renderedCount}/${pages.length} trang • ${totalBubbles} vùng chữ...`);
+            setStatus(`⚡ Song song ${concurrency} luồng: ${renderedCount}/${pages.length} trang • ${totalBubbles} vùng chữ...`);
             emitPipeline(pipe);
 
             if (!resp.fromCache && state.quota?.isWarning && !warned80) {
@@ -1130,14 +1203,14 @@
       const img = p.img;
       const w = img.naturalWidth || img.getBoundingClientRect().width || 800;
       const h = img.naturalHeight || img.getBoundingClientRect().height || 1200;
-      const estSlices = mode === "long_strip" && h > 3400 && h / Math.max(1, w) > 3.2 ? Math.ceil(h / 3000) : 1;
+      const estSlices = mode === "long_strip" && h > 2800 && h / Math.max(1, w) > 3.0 ? Math.ceil(h / 2400) : 1;
       slicesTotal += estSlices;
-      // With compact JSON keys + 640px JPEG: ~550 tokens/slice
-      totalEstTokens += estSlices * 550;
+      // With thinkingLevel: MINIMAL (0 thought tokens) + 768px-tile-aligned JPEG + compact prompt: ~430 tokens/slice
+      totalEstTokens += estSlices * 430;
     }
     const uncachedPages = Math.max(0, pages.length - cachedCount);
     const estRpd = slicesTotal; // 1 API request (RPD) per uncached page or Long Strip slice
-    const avgPerPage = uncachedPages > 0 ? Math.round(totalEstTokens / uncachedPages) : 550;
+    const avgPerPage = uncachedPages > 0 ? Math.round(totalEstTokens / uncachedPages) : 430;
     const avgRpdPerPage = uncachedPages > 0 ? +(estRpd / uncachedPages).toFixed(1) : 1;
 
     // Calculate real remaining RPD across enabled, non-exhausted models

@@ -110,12 +110,23 @@ def discover_gemini_models(api_key: str) -> list[dict[str, str]]:
     return out
 
 
-def _compress_image_to_base64(image_path: str | None = None, pil_image: Image.Image | None = None, max_width: int = 768, quality: int = 72) -> tuple[str, str, int, int]:
+def _compress_image_to_base64(
+    image_path: str | None = None,
+    pil_image: Image.Image | None = None,
+    max_width: int = 584,
+    quality: int = 58,
+    max_height: int | None = 824,
+) -> tuple[str, str, int, int]:
     im = pil_image.convert("RGB") if pil_image is not None else Image.open(image_path).convert("RGB")
     orig_w, orig_h = im.size
-    if orig_w > max_width:
-        scale = max_width / orig_w
-        im = im.resize((max_width, max(1, int(orig_h * scale))), Image.Resampling.LANCZOS)
+    is_double = orig_w > orig_h * 1.15
+    cap_w = max(max_width, 840) if is_double else max_width
+    cap_h = 768 if is_double else max_height
+    scale = min(1.0, cap_w / max(1, orig_w))
+    if cap_h:
+        scale = min(scale, cap_h / max(1, orig_h))
+    if scale < 1.0:
+        im = im.resize((max(1, int(orig_w * scale)), max(1, int(orig_h * scale))), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     im.save(buf, format="JPEG", quality=quality)
     return "image/jpeg", base64.b64encode(buf.getvalue()).decode("ascii"), orig_w, orig_h
@@ -188,13 +199,11 @@ def _call_gemini_single(
     gen_cfg: dict[str, Any] = {
         "temperature": 0.2,
         "responseMimeType": "application/json",
-        "maxOutputTokens": ((768 if think_mode == "none" else 512) if single_bubble else (1600 if think_mode == "none" else 1400))
-        if is_gemma
-        else (320 if single_bubble else 1200),
+        "maxOutputTokens": 280 if single_bubble else (1500 if (is_gemma and think_mode == "none") else 1100),
     }
     if think_mode == "level_minimal":
-        gen_cfg["thinkingConfig"] = {"thinkingLevel": "minimal"}
-    elif think_mode == "budget_zero":
+        gen_cfg["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
+    elif think_mode == "budget_zero" and not is_gemma:
         gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
     if use_media_res:
         gen_cfg["mediaResolution"] = "MEDIA_RESOLUTION_LOW" if single_bubble else "MEDIA_RESOLUTION_MEDIUM"
@@ -215,7 +224,7 @@ def _call_gemini_single(
             on_attempt(model)
         except Exception:
             pass
-    timeout_sec = (18 if single_bubble else 28) if is_gemma else (20 if single_bubble else 45)
+    timeout_sec = 11 if single_bubble else 16
     try:
         resp = requests.post(url, params={"key": api_key}, json=payload, timeout=timeout_sec)
     except requests.Timeout as exc:
@@ -227,8 +236,8 @@ def _call_gemini_single(
         if use_media_res and "mediaResolution" in resp.text:
             _NO_MEDIA_RES_MODELS.add(model)
             return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble, on_attempt=on_attempt)
-        if think_mode == "level_minimal":
-            _MODEL_THINKING_MODE[model] = "budget_zero"
+        if think_mode == "level_minimal" and "think" in resp.text.lower():
+            _MODEL_THINKING_MODE[model] = "none" if is_gemma else "budget_zero"
             return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble, on_attempt=on_attempt)
         if think_mode == "budget_zero":
             _MODEL_THINKING_MODE[model] = "none"
@@ -396,17 +405,18 @@ def auto_detect_and_translate_page(
     model_usage_today: dict[str, int] | None = None,
     on_attempt=None,
 ) -> tuple[list[dict[str, Any]], str, int, str]:
-    """Auto-detect all speech bubbles + translate into Vietnamese (compact JSON for ~50% fewer tokens)."""
-    mime, img_b64, orig_w, orig_h = _compress_image_to_base64(image_path=image_path, max_width=640, quality=60)
+    """Auto-detect all speech bubbles + translate into Vietnamese (MINIMAL thinking + 768px-tile JPEG)."""
+    mime, img_b64, orig_w, orig_h = _compress_image_to_base64(image_path=image_path, max_width=584, quality=58, max_height=824)
     order = reading_order or cfg.default_reading_order or "RTL"
     order_label = "R→L" if order.upper() == "RTL" else "L→R"
+    type_hint = COMIC_TYPE_HINTS.get(cfg.comic_type, COMIC_TYPE_HINTS["manga"])
     prompt = (
-        f"Dịch lời thoại {cfg.comic_type} ({genre or cfg.default_genre}, đọc {order_label}) sang TIẾNG VIỆT tự nhiên (không giữ tiếng gốc).\n"
-        f"Ngữ cảnh:{prev_context[:90] or 'đầu'}.\n"
-        "Bỏ SFX (clank,keng,boom,climb,ドン,んっ,두근...), watermark, credit/Ko-fi.\n"
-        "r=[y1,x1,y2,x2] (0..1000) ôm sát chữ trong bong bóng; nếu bong bóng nối liền 2 nhánh (chữ L/Z/2 bầu dính nhau) thì BẮT BUỘC tách thành 2 phần tử riêng trong \"b\".\n"
-        'JSON duy nhất: {"b":[{"r":[y1,x1,y2,x2],"g":"s","t":"..."}],"c":"tóm tắt ngắn"}\n'
-        'Chữ suy nghĩ nổi trên nền tối/xám (không có bong bóng viền kín) BẮT BUỘC dùng "g":"o".'
+        f"Dịch thoại {cfg.comic_type} ({genre or cfg.default_genre}, đọc {order_label}) sang TIẾNG VIỆT sát nghĩa, tự nhiên ({type_hint}; cấm giữ chữ gốc).\n"
+        f"Bối cảnh:{prev_context[:75] or 'đầu'}.\n"
+        "Bỏ SFX (boom,clank,ドン,んっ,두근...), watermark, credit/Ko-fi.\n"
+        f"r=[y1,x1,y2,x2] (0..1000) ôm sát chữ trong bong bóng; khung nối 2 nhánh (Z/L/2 bầu dính nhau) BẮT BUỘC tách 2 phần tử riêng theo chiều đọc {order_label}.\n"
+        'Chữ suy nghĩ nổi trên nền tối/xám (không viền kín) BẮT BUỘC dùng "g":"o".\n'
+        'JSON duy nhất: {"b":[{"r":[y1,x1,y2,x2],"g":"s","t":"..."}],"c":"tên+xưng hô ≤10 từ"}'
     )
     raw, tokens, model = _call_gemini_pool(
         cfg, prompt, mime, img_b64, single_bubble=False, model_usage_today=model_usage_today, on_attempt=on_attempt
