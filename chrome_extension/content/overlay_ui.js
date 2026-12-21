@@ -1204,16 +1204,20 @@
       const xmax = Math.max(0, Math.min(1000, Math.round(((rx2 - r.left) / Math.max(1, r.width)) * 1000)));
       const ymax = Math.max(0, Math.min(1000, Math.round(((ry2 - r.top) / Math.max(1, r.height)) * 1000)));
 
-      const sx = Math.floor((xmin / 1000) * iw);
-      const sy = Math.floor((ymin / 1000) * ih);
-      const sw = Math.max(20, Math.ceil(((xmax - xmin) / 1000) * iw));
-      const sh = Math.max(20, Math.ceil(((ymax - ymin) / 1000) * ih));
+      const sx = Math.max(0, Math.min(iw - 1, Math.floor((xmin / 1000) * iw)));
+      const sy = Math.max(0, Math.min(ih - 1, Math.floor((ymin / 1000) * ih)));
+      const sw = Math.max(8, Math.min(iw - sx, Math.ceil(((xmax - xmin) / 1000) * iw)));
+      const sh = Math.max(8, Math.min(ih - sy, Math.ceil(((ymax - ymin) / 1000) * ih)));
 
-      // Crop tiny bubble image -> super fast & low tokens (~350-500 tokens!)
+      // Upscale tiny crops to >= 240px wide on white bg so Gemini Vision reads clearly & never returns 400
+      const upScale = sw < 240 ? Math.min(3, 240 / sw) : 1;
       const cropCanvas = document.createElement("canvas");
-      cropCanvas.width = sw;
-      cropCanvas.height = sh;
-      cropCanvas.getContext("2d").drawImage(im, sx, sy, sw, sh, 0, 0, sw, sh);
+      cropCanvas.width = Math.max(32, Math.round(sw * upScale));
+      cropCanvas.height = Math.max(32, Math.round(sh * upScale));
+      const cropCtx = cropCanvas.getContext("2d");
+      cropCtx.fillStyle = "#FFFFFF";
+      cropCtx.fillRect(0, 0, cropCanvas.width, cropCanvas.height);
+      cropCtx.drawImage(im, sx, sy, sw, sh, 0, 0, cropCanvas.width, cropCanvas.height);
       const cropDataUrl = cropCanvas.toDataURL("image/jpeg", 0.85);
 
       const resp = await sendBg({
@@ -1225,7 +1229,8 @@
         pageIndex: page.index || 1,
         totalPages: 1,
         prevContext: rec.context_summary || "",
-        bypassCache: true
+        bypassCache: true,
+        singleBubble: true
       });
 
       if (resp.limitReached) {

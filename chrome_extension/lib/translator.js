@@ -183,6 +183,17 @@ function normalizeBubbles(rawBubbles) {
     .filter((b) => b.box_2d[2] - b.box_2d[0] >= 8 && b.box_2d[3] - b.box_2d[1] >= 8);
 }
 
+function buildSingleBubblePrompt({ comicType, genre, sourceLang, prevContext }) {
+  const typeHint = COMIC_TYPE_HINTS[comicType] || COMIC_TYPE_HINTS.manga;
+  const shortCtx = String(prevContext || "").slice(0, 120);
+  return `Đây là 1 khung thoại cắt từ truyện tranh (${typeHint}; thể loại: ${genre}; nguồn: ${sourceLang}).
+Ngữ cảnh trước: ${shortCtx || "Không có"}.
+Hãy đọc toàn bộ lời thoại trong ảnh và dịch sang TIẾNG VIỆT tự nhiên, giàu nghĩa, KHÔNG chép nguyên tiếng nước ngoài.
+Trả DUY NHẤT JSON (dùng nháy đơn ' trong lời thoại):
+{"text_vi":"bản dịch tiếng Việt","style":"dialogue","bg_type":"solid_bubble"}
+Trong đó style là "dialogue" | "action" | "skill" | "narration"; bg_type là "solid_bubble" | "action_overlay" | "narration_box".`;
+}
+
 export async function translateComicImage({
   settings,
   mimeType,
@@ -196,18 +207,26 @@ export async function translateComicImage({
   pageIndex = 1,
   totalPages = 1,
   preferredModel = "",
-  exhaustedModels = new Set()
+  exhaustedModels = new Set(),
+  singleBubble = false
 }) {
-  const prompt = buildAutoScanPrompt({
-    comicType: comicType || settings.comicType || "manga",
-    genre: genre || settings.defaultGenre,
-    readingOrder: readingOrder || settings.readingOrder,
-    sourceLang: sourceLang || settings.sourceLang,
-    glossary: glossary || [],
-    prevContext: prevContext || "",
-    pageIndex,
-    totalPages
-  });
+  const prompt = singleBubble
+    ? buildSingleBubblePrompt({
+        comicType: comicType || settings.comicType || "manga",
+        genre: genre || settings.defaultGenre,
+        sourceLang: sourceLang || settings.sourceLang,
+        prevContext: prevContext || ""
+      })
+    : buildAutoScanPrompt({
+        comicType: comicType || settings.comicType || "manga",
+        genre: genre || settings.defaultGenre,
+        readingOrder: readingOrder || settings.readingOrder,
+        sourceLang: sourceLang || settings.sourceLang,
+        glossary: glossary || [],
+        prevContext: prevContext || "",
+        pageIndex,
+        totalPages
+      });
 
   let result;
   if (settings.provider === "openai") {
@@ -217,6 +236,23 @@ export async function translateComicImage({
   }
 
   const parsed = extractJson(result.rawText);
+  if (singleBubble) {
+    const textVi = String(parsed.text_vi || parsed.bubbles?.[0]?.text_vi || "").trim();
+    const validStyles = new Set(["dialogue", "action", "skill", "narration"]);
+    const validBg = new Set(["solid_bubble", "action_overlay", "narration_box"]);
+    const style = validStyles.has(parsed.style) ? parsed.style : "dialogue";
+    const bgType = validBg.has(parsed.bg_type) ? parsed.bg_type : "solid_bubble";
+    return {
+      bubbles: textVi
+        ? [{ id: "single", order: 1, box_2d: [0, 0, 1000, 1000], style, bg_type: bgType, text_vi: textVi }]
+        : [],
+      context_summary: prevContext || "",
+      glossary_updates: [],
+      tokensUsed: result.tokensUsed || 0,
+      usedModel: result.usedModel || ""
+    };
+  }
+
   return {
     bubbles: normalizeBubbles(parsed.bubbles),
     context_summary: String(parsed.context_summary || prevContext || "").trim(),

@@ -353,6 +353,10 @@ document.getElementById("btn-reset-font").addEventListener("click", () => {
   document.getElementById("custom-font-status").textContent = "Đã đặt lại về 3 font mặc định (bấm Lưu cài đặt).";
 });
 
+document.getElementById("btn-open-aistudio-quota")?.addEventListener("click", () => {
+  chrome.tabs.create({ url: "https://aistudio.google.com/rate-limit" });
+});
+
 document.getElementById("btn-save-ai").addEventListener("click", async () => {
   const enabledModels = Array.from(document.querySelectorAll(".ai-enable:checked")).map((el) => el.dataset.model);
   const msg = document.getElementById("ai-save-msg");

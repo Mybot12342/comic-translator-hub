@@ -300,7 +300,8 @@ async function handleMessage(msg, sender) {
         totalPages = 1,
         prevContext = "",
         bypassCache = false,
-        preferredModel = ""
+        preferredModel = "",
+        singleBubble = false
       } = msg;
 
       const settings = await getSettings();
@@ -359,7 +360,8 @@ async function handleMessage(msg, sender) {
         pageIndex,
         totalPages,
         preferredModel,
-        exhaustedModels
+        exhaustedModels,
+        singleBubble
       });
 
       // 5. Save cache, per-model token usage counter, and series/history Hub
