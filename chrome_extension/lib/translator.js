@@ -463,8 +463,11 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
   }
 
   const listStr = (triedModels.length ? triedModels : chain).join(", ");
+  const saw503 = /503|quá tải|UNAVAILABLE|timeout|quá chậm/i.test(String(lastError?.message || ""));
   const finalErr = new QuotaExceededError(
-    `Đã thử xoay vòng các model (${listStr}) nhưng đều đang chạm giới hạn (429) hoặc hết lượt tạm thời. Hãy đợi ~1 phút hoặc chờ reset 00:00 PT.`
+    saw503
+      ? `Đã thử xoay vòng các model (${listStr}) nhưng server AI đang quá tải (503) hoặc phản hồi quá chậm. Hãy đợi ~1 phút rồi thử lại.`
+      : `Đã thử xoay vòng các model (${listStr}) nhưng đều đang chạm giới hạn (429) hoặc hết lượt tạm thời. Hãy đợi ~1 phút hoặc chờ reset 00:00 PT.`
   );
   finalErr.dailyExhausted = dailyExhausted;
   throw finalErr;

@@ -65,6 +65,37 @@
     });
   }
 
+  function showStopNoticeModal({ title, message, level = "warn", confirmStop = false }) {
+    return new Promise((resolve) => {
+      const root = ensureOverlayRoot();
+      const backdrop = document.createElement("div");
+      backdrop.className = "cth-modal-backdrop";
+      backdrop.style.cssText =
+        "position:fixed;inset:0;background:rgba(2,6,23,.68);z-index:2147483647;display:flex;align-items:center;justify-content:center;padding:16px;font-family:'Segoe UI',system-ui,sans-serif;";
+      const accent = level === "error" ? "#ef4444" : "#f59e0b";
+      const box = document.createElement("div");
+      box.style.cssText =
+        `background:#0f172a;border:1px solid ${accent};border-radius:14px;max-width:420px;width:100%;padding:18px 20px;color:#f8fafc;box-shadow:0 20px 50px rgba(0,0,0,.55);`;
+      box.innerHTML = `
+        <div style="font-size:15px;font-weight:700;color:${accent};margin-bottom:8px;">${title}</div>
+        <div style="font-size:13px;line-height:1.5;color:#cbd5e1;margin-bottom:14px;white-space:pre-line;">${message}</div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          ${confirmStop ? `<button type="button" data-act="continue" style="background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:8px;padding:7px 14px;font-weight:600;cursor:pointer;">Tiếp tục dịch</button>` : ""}
+          <button type="button" data-act="stop" style="background:${accent};color:#0b1120;border:none;border-radius:8px;padding:7px 16px;font-weight:700;cursor:pointer;">${confirmStop ? "Dừng lại" : "Đã hiểu"}</button>
+        </div>
+      `;
+      backdrop.appendChild(box);
+      root.appendChild(backdrop);
+
+      const close = (shouldStop) => {
+        backdrop.remove();
+        resolve(shouldStop);
+      };
+      box.querySelector('[data-act="stop"]')?.addEventListener("click", () => close(true));
+      box.querySelector('[data-act="continue"]')?.addEventListener("click", () => close(false));
+    });
+  }
+
   function ensureOverlayRoot() {
     if (!overlayRoot || !document.body.contains(overlayRoot)) {
       overlayRoot = document.createElement("div");
@@ -669,6 +700,7 @@
     let skippedCount = 0;
     let cachedCount = 0;
     let limitHit = false;
+    let stopNoticeShown = false;
 
     const enabledRaw =
       Array.isArray(state.settings.enabledModels) && state.settings.enabledModels.length > 0
@@ -882,13 +914,21 @@
               setPageBadge(rec, "");
               limitHit = true;
               const q = resp.quota;
-              window.alert(
-                `⛔ ĐÃ HẾT HẠN MỨC TOKEN TRONG NGÀY (${q.usedTokens.toLocaleString("vi-VN")}/${q.dailyTokenLimit.toLocaleString("vi-VN")} token).\nExtension đã khóa dịch để tránh vượt sang trả phí.`
-              );
-              setStatus(
-                `⛔ Đã hết hạn mức token (${q.usedTokens.toLocaleString("vi-VN")}/${q.dailyTokenLimit.toLocaleString("vi-VN")}) — đã khóa dịch.`,
-                "error"
-              );
+              const usedRpd = Number(q.usedRequests || 0).toLocaleString("vi-VN");
+              const limRpd = Number(q.dailyRpdLimit || 0).toLocaleString("vi-VN");
+              const usedTok = Number(q.usedTokens || 0).toLocaleString("vi-VN");
+              setStatus(`⛔ Đã hết hạn mức RPD hôm nay (${usedRpd}/${limRpd} lượt • ${usedTok} tok) — đã dừng.`, "error");
+              if (!stopNoticeShown) {
+                stopNoticeShown = true;
+                await showStopNoticeModal({
+                  title: "⛔ Đã hết hạn mức hôm nay (đã dừng dịch)",
+                  message:
+                    `Bạn đã dùng ${usedRpd}/${limRpd} lượt RPD (${usedTok} token) trong chu kỳ PT hôm nay.\n` +
+                    `Đã dịch xong ${renderedCount}/${pages.length} trang. Bạn có thể chuyển sang tài khoản Google khác trong tab AI & Hạn mức hoặc chờ reset lúc ${q.resetHourLocal || "15:00"} giờ VN.`,
+                  level: "error",
+                  confirmStop: false
+                });
+              }
               break;
             }
 
@@ -926,19 +966,48 @@
 
             if (!resp.fromCache && state.quota?.isWarning && !warned80) {
               warned80 = true;
-              setStatus(
-                `⚠ Sắp hết hạn mức token: ${state.quota.usedTokens.toLocaleString("vi-VN")}/${state.quota.dailyTokenLimit.toLocaleString("vi-VN")} token (${state.quota.percent}%).`,
-                "warn"
-              );
+              const usedRpd = Number(state.quota.usedRequests || 0).toLocaleString("vi-VN");
+              const limRpd = Number(state.quota.dailyRpdLimit || 0).toLocaleString("vi-VN");
+              const pct = state.quota.percent || 80;
+              setStatus(`⚠ Sắp hết hạn mức RPD (${usedRpd}/${limRpd} lượt — ${pct}%).`, "warn");
+              const shouldStop = await showStopNoticeModal({
+                title: `⚠ Sắp hết hạn mức (${pct}%)`,
+                message:
+                  `Bạn đã dùng ${usedRpd}/${limRpd} lượt RPD hôm nay (${Number(state.quota.usedTokens || 0).toLocaleString("vi-VN")} token).\n` +
+                  `Đã dịch xong ${renderedCount}/${pages.length} trang. Bạn muốn dừng lại ngay hay tiếp tục dịch các trang còn lại?`,
+                level: "warn",
+                confirmStop: true
+              });
+              if (shouldStop) {
+                limitHit = true;
+                setStatus(`⏸ Đã dừng theo lựa chọn của bạn (${renderedCount}/${pages.length} trang).`, "warn");
+                break;
+              }
             }
           } catch (pageErr) {
-            logPageError(it.idx + 1, pageErr?.message || String(pageErr), preferredModel);
+            const errMsg = pageErr?.message || String(pageErr);
+            logPageError(it.idx + 1, errMsg, preferredModel);
             setPageBadge(rec, "Bỏ qua trang lỗi");
             console.warn("[CTH] Bỏ qua trang lỗi:", it.idx + 1, pageErr);
-            if (pageErr?.quotaExceeded) {
-              // Stop spamming remaining pages with 429 errors once all models are cooling down
+            const isOverloadOrLimit =
+              Boolean(pageErr?.quotaExceeded) || /quá tải|503|429|chạm giới hạn|hết lượt/i.test(errMsg);
+            if (isOverloadOrLimit) {
               limitHit = true;
-              setStatus(`⚠ ${pageErr.message}`, "warn");
+              setStatus(`⏳ Đã tạm dừng: ${errMsg}`, "warn");
+              if (!stopNoticeShown) {
+                stopNoticeShown = true;
+                const is503 = /quá tải|503/i.test(errMsg);
+                await showStopNoticeModal({
+                  title: is503
+                    ? "⏳ Server AI đang quá tải (503) — Đã dừng lại"
+                    : "⏳ Đã chạm giới hạn / hết lượt tạm thời — Đã dừng lại",
+                  message:
+                    `${errMsg}\n\n` +
+                    `Đã lưu xong ${renderedCount}/${pages.length} trang đã dịch. Hãy đợi khoảng 1 phút rồi bấm dịch tiếp để tránh gửi lỗi liên tục.`,
+                  level: "warn",
+                  confirmStop: false
+                });
+              }
               break;
             }
           }
