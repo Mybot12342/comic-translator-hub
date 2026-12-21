@@ -15,10 +15,12 @@ def find_vietnamese_font(preferred_path: str = "") -> str:
     if preferred_path:
         candidates.append(preferred_path)
 
-    # Bundled font next to app
+    # Bundled Vietnamese comic font (Mali Bold from chrome_extension or PyInstaller bundle)
     app_root = Path(__file__).resolve().parent.parent
     candidates.extend(
         [
+            str(app_root / "chrome_extension" / "assets" / "fonts" / "ComicDialogue.ttf"),
+            str(app_root / "assets" / "fonts" / "ComicDialogue.ttf"),
             str(app_root / "assets" / "fonts" / "NotoSans-Bold.ttf"),
             str(app_root / "assets" / "fonts" / "NotoSans-Regular.ttf"),
         ]

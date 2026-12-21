@@ -374,48 +374,24 @@ class EditorView(QWidget):
 
     def _translate_current_page(self) -> None:
         if not self.current_series or not self.current_page_id or not self.current_image_path:
-            QMessageBox.information(self, "Thông báo", "Hãy thêm và chọn một trang ảnh trước.")
-            return
-        if not self.bubbles:
-            QMessageBox.information(self, "Chưa có khung thoại", "Hãy kéo chuột vẽ ít nhất 1 khung thoại trên ảnh trước khi dịch.")
+            QMessageBox.information(self, "Thông báo", "Hãy tải ảnh truyện lên và chọn một trang trước.")
             return
 
         cfg: AppConfig = self._get_cfg()
-        status = self.tracker.get_status(cfg)
-        if status.is_reached:
-            reply = QMessageBox.warning(
-                self,
-                "Đã đạt giới hạn miễn phí trong ngày",
-                f"Hôm nay bạn đã dịch {status.used_today}/{status.daily_limit} lượt.\n"
-                "Để tránh phát sinh chi phí trả phí, app đã tạm dừng.\n\n"
-                "Bạn vẫn muốn tiếp tục dịch lượt này?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if reply != QMessageBox.StandardButton.Yes:
-                return
-        elif status.is_warning:
-            QMessageBox.information(
-                self,
-                "Nhắc nhở giới hạn miễn phí",
-                f"Bạn đã dùng {status.used_today}/{status.daily_limit} lượt miễn phí hôm nay ({status.percent:.0f}%).\n"
-                "Sắp chạm giới hạn — hãy lưu ý để tránh bị yêu cầu trả phí!",
-            )
-
         try:
             glossary = json.loads(self.current_series.get("glossary_json") or "[]")
         except json.JSONDecodeError:
             glossary = []
 
         self.translate_btn.setEnabled(False)
-        self.translate_btn.setText("Đang dịch...")
+        self.translate_btn.setText("Đang quét & dịch...")
         try:
             translated_bubbles, new_summary = translate_page_bubbles(
                 cfg=cfg,
                 image_path=self.current_image_path,
                 bubbles=self.bubbles,
-                genre=self.current_series.get("genre", "Học đường"),
-                reading_order=self.current_series.get("reading_order", "RTL"),
+                genre=self.current_series.get("genre", cfg.default_genre),
+                reading_order=self.current_series.get("reading_order", cfg.default_reading_order),
                 source_lang=self.current_series.get("source_lang", "Tự động"),
                 glossary=glossary,
                 prev_context=self._get_prev_page_context(),

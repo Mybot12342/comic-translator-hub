@@ -29,19 +29,25 @@ jobs:
       - name: Build ComicTranslatorHub.exe
         run: pyinstaller build_windows.spec --clean --noconfirm
 
-      - name: Package Windows App & Chrome Extension
+      - name: Package Windows App & Chrome Extension with version suffix
         shell: pwsh
         run: |
-          Compress-Archive -Path dist/ComicTranslatorHub.exe -DestinationPath ComicTranslatorHub-Windows.zip -Force
-          Compress-Archive -Path chrome_extension/* -DestinationPath ComicTranslator-ChromeExtension.zip -Force
+          $ver = "${{ github.ref_name }}"
+          if (-not $ver -or -not $ver.StartsWith("v")) { $ver = "dev" }
+          $winZip = "ComicTranslatorHub-Windows-$ver.zip"
+          $extZip = "ComicTranslator-ChromeExtension-$ver.zip"
+          Compress-Archive -Path dist/ComicTranslatorHub.exe -DestinationPath $winZip -Force
+          Compress-Archive -Path chrome_extension/* -DestinationPath $extZip -Force
+          "WIN_ZIP=$winZip" >> $env:GITHUB_ENV
+          "EXT_ZIP=$extZip" >> $env:GITHUB_ENV
 
       - name: Upload Release Assets
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            ComicTranslator-ChromeExtension.zip
-            ComicTranslatorHub-Windows.zip
+            ${{ env.EXT_ZIP }}
+            ${{ env.WIN_ZIP }}
           generate_release_notes: true
 
       - name: Delete old releases & tags (keep latest 1 to save storage)
@@ -65,5 +71,5 @@ jobs:
         with:
           name: ComicTranslatorHub-All
           path: |
-            ComicTranslator-ChromeExtension.zip
-            ComicTranslatorHub-Windows.zip
+            ${{ env.EXT_ZIP }}
+            ${{ env.WIN_ZIP }}

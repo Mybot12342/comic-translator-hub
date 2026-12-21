@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 
 import requests
+from PIL import Image
 
-from core.config import AppConfig
+from core.config import AppConfig, FREE_GEMINI_MODELS
 
 
 class QuotaExceededError(RuntimeError):
@@ -19,8 +22,18 @@ class TranslationError(RuntimeError):
     """Raised on general API or parsing failures."""
 
 
+COMIC_TYPE_HINTS = {
+    "manga": "Manga Nhật (xưng hô tự nhiên kiểu Nhật: cậu/tớ, anh/em, đàn anh)",
+    "manhwa": "Manhwa Hàn (văn phong hiện đại/thợ săn/học đường Hàn: anh/em, tiền bối, hệ thống)",
+    "manhua": "Manhua Trung (văn phong Trung/tu tiên/đô thị: ta/ngươi, huynh/đệ, sư huynh)",
+    "comic": "Comic Âu Mỹ (văn phong thoại tự nhiên, ngắn gọn, hiện đại)",
+}
+
+_MODEL_THINKING_MODE: dict[str, str] = {}
+_MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
+
+
 def sort_bubbles_reading_order(bubbles: list[dict[str, Any]], reading_order: str = "RTL") -> list[dict[str, Any]]:
-    """Sort bubbles into reading order (row-banded top-to-bottom, then RTL or LTR)."""
     if not bubbles:
         return []
 
@@ -30,7 +43,6 @@ def sort_bubbles_reading_order(bubbles: list[dict[str, Any]], reading_order: str
     def cx(b: dict[str, Any]) -> float:
         return float(b["x"]) + float(b["w"]) / 2.0
 
-    # Group into approximate horizontal bands so slight vertical offsets don't swap reading order
     heights = [float(b["h"]) for b in bubbles if float(b["h"]) > 0]
     row_threshold = (sum(heights) / len(heights) * 0.65) if heights else 60.0
 
@@ -58,17 +70,68 @@ def sort_bubbles_reading_order(bubbles: list[dict[str, Any]], reading_order: str
     return ordered
 
 
-def _encode_image_base64(image_path: str) -> tuple[str, str]:
-    path = Path(image_path)
-    ext = path.suffix.lower()
-    mime = {
-        ".png": "image/png",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".webp": "image/webp",
-    }.get(ext, "image/png")
-    data = base64.b64encode(path.read_bytes()).decode("ascii")
-    return mime, data
+def discover_gemini_models(api_key: str) -> list[dict[str, str]]:
+    key = api_key.strip()
+    if not key:
+        raise TranslationError("Chưa nhập Gemini API Key.")
+    resp = requests.get(
+        f"https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key={key}",
+        timeout=30,
+    )
+    if not resp.ok:
+        raise TranslationError(f"Không quét được danh sách model ({resp.status_code}).")
+    data = resp.json()
+    exclude = re.compile(r"(embedding|imagen|veo|lyria|tts|transcribe|live|aqa|nano-banana|genie|decision|robotics|audio)", re.I)
+    out: list[dict[str, str]] = []
+    for m in data.get("models", []):
+        methods = m.get("supportedGenerationMethods") or []
+        if "generateContent" not in methods:
+            continue
+        mid = str(m.get("name", "")).replace("models/", "")
+        if not mid or exclude.search(mid):
+            continue
+        out.append({"id": mid, "label": str(m.get("displayName") or mid)})
+    return out
+
+
+def _compress_image_to_base64(image_path: str | None = None, pil_image: Image.Image | None = None, max_width: int = 768, quality: int = 72) -> tuple[str, str, int, int]:
+    im = pil_image.convert("RGB") if pil_image is not None else Image.open(image_path).convert("RGB")
+    orig_w, orig_h = im.size
+    if orig_w > max_width:
+        scale = max_width / orig_w
+        im = im.resize((max_width, max(1, int(orig_h * scale))), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=quality)
+    return "image/jpeg", base64.b64encode(buf.getvalue()).decode("ascii"), orig_w, orig_h
+
+
+def _extract_balanced_json(text: str) -> str:
+    start = text.find("{")
+    if start == -1:
+        return ""
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if esc:
+            esc = False
+            continue
+        if ch == "\\":
+            esc = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+            continue
+        if in_str:
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : i + 1]
+    return text[start:]
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -76,107 +139,33 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", text, re.DOTALL)
-        if match:
-            return json.loads(match.group(0))
-        raise TranslationError(f"Không đọc được kết quả JSON từ AI:\n{raw_text[:400]}")
+    for candidate in (text, _extract_balanced_json(text)):
+        if not candidate:
+            continue
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            repaired = re.sub(r",\s*([}\]])", r"\1", candidate).replace("\u201c", "'").replace("\u201d", "'")
+            try:
+                return json.loads(repaired)
+            except json.JSONDecodeError:
+                pass
+    raise TranslationError(f"Không đọc được kết quả JSON từ AI:\n{raw_text[:300]}")
 
 
-def _build_prompt(
-    bubbles: list[dict[str, Any]],
-    genre: str,
-    reading_order: str,
-    source_lang: str,
-    glossary: list[dict[str, str]],
-    prev_context: str,
-) -> str:
-    glossary_lines = []
-    for g in glossary:
-        src = g.get("source", "").strip()
-        dst = g.get("target", "").strip()
-        note = g.get("note", "").strip()
-        if src and dst:
-            glossary_lines.append(f"- {src} => {dst}" + (f" ({note})" if note else ""))
-    glossary_block = "\n".join(glossary_lines) if glossary_lines else "(Chưa có)"
+def _call_gemini_single(api_key: str, model: str, prompt: str, mime: str, img_b64: str, single_bubble: bool = False) -> tuple[str, int]:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    think_mode = _MODEL_THINKING_MODE.get(model, "level_minimal")
+    gen_cfg: dict[str, Any] = {
+        "temperature": 0.2,
+        "responseMimeType": "application/json",
+        "maxOutputTokens": 256 if single_bubble else 1024,
+    }
+    if think_mode == "level_minimal":
+        gen_cfg["thinkingConfig"] = {"thinkingLevel": "minimal"}
+    elif think_mode == "budget_zero":
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
 
-    bubble_desc = []
-    for b in bubbles:
-        bubble_desc.append(
-            {
-                "id": b["id"],
-                "order": b["order"],
-                "bbox_px": [int(b["x"]), int(b["y"]), int(b["w"]), int(b["h"])],
-                "existing_orig_text": b.get("text_orig", ""),
-            }
-        )
-
-    order_text = "Phải sang Trái (Manga Nhật)" if reading_order.upper() == "RTL" else "Trái sang Phải (Manhwa/Manhua/Comic)"
-    return (
-        "Bạn là dịch giả truyện tranh chuyên nghiệp sang tiếng Việt.\n"
-        f"- Thể loại / văn phong: {genre}\n"
-        f"- Ngôn ngữ gốc: {source_lang}\n"
-        f"- Thứ tự đọc: {order_text}\n"
-        f"- Ngữ cảnh trang trước: {prev_context or '(Trang đầu / chưa có)'}\n"
-        f"- Bảng thuật ngữ & xưng hô bắt buộc:\n{glossary_block}\n\n"
-        "Hãy xem ảnh trang truyện và đọc chữ bên trong từng khung thoại theo tọa độ pixel `bbox_px = [x, y, w, h]` dưới đây "
-        "(nếu `existing_orig_text` đã có sẵn thì có thể tham khảo nhưng vẫn ưu tiên chữ nhìn thấy trong ảnh).\n"
-        "Yêu cầu dịch:\n"
-        "1. Dịch TẤT CẢ các khung trong một mạch ngữ cảnh thống nhất (biết ai đang nói, biểu cảm, quan hệ nhân vật).\n"
-        "2. Câu dịch tiếng Việt phải tự nhiên, ngắn gọn vừa khung thoại, đúng xưng hô.\n"
-        "3. Trả về DUY NHẤT một JSON hợp lệ theo mẫu:\n"
-        '{\n'
-        '  "items": [{"id": "...", "text_orig": "...", "text_vi": "..."}],\n'
-        '  "context_summary": "tóm tắt 1-2 câu diễn biến & xưng hô của trang này để dùng cho trang sau"\n'
-        '}\n\n'
-        f"Danh sách khung:\n{json.dumps(bubble_desc, ensure_ascii=False, indent=2)}"
-    )
-
-
-def translate_page_bubbles(
-    cfg: AppConfig,
-    image_path: str,
-    bubbles: list[dict[str, Any]],
-    genre: str = "Học đường",
-    reading_order: str = "RTL",
-    source_lang: str = "Tự động",
-    glossary: list[dict[str, str]] | None = None,
-    prev_context: str = "",
-) -> tuple[list[dict[str, Any]], str]:
-    if not bubbles:
-        return [], prev_context
-
-    ordered = sort_bubbles_reading_order([dict(b) for b in bubbles], reading_order)
-    prompt = _build_prompt(ordered, genre, reading_order, source_lang, glossary or [], prev_context)
-    mime, img_b64 = _encode_image_base64(image_path)
-
-    if cfg.provider == "gemini":
-        raw = _call_gemini(cfg, prompt, mime, img_b64)
-    else:
-        raw = _call_openai_compatible(cfg, prompt, mime, img_b64)
-
-    parsed = _extract_json_object(raw)
-    items_by_id = {str(item.get("id")): item for item in parsed.get("items", []) if isinstance(item, dict)}
-
-    for b in ordered:
-        item = items_by_id.get(str(b["id"]))
-        if item:
-            if item.get("text_orig"):
-                b["text_orig"] = str(item["text_orig"]).strip()
-            if item.get("text_vi"):
-                b["text_vi"] = str(item["text_vi"]).strip()
-
-    new_summary = str(parsed.get("context_summary", prev_context)).strip()
-    return ordered, new_summary
-
-
-def _call_gemini(cfg: AppConfig, prompt: str, mime: str, img_b64: str) -> str:
-    if not cfg.gemini_api_key.strip():
-        raise TranslationError("Chưa nhập Gemini API Key. Hãy mở Cài đặt để dán API Key miễn phí từ Google AI Studio.")
-
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{cfg.gemini_model}:generateContent"
     payload = {
         "contents": [
             {
@@ -186,63 +175,170 @@ def _call_gemini(cfg: AppConfig, prompt: str, mime: str, img_b64: str) -> str:
                 ]
             }
         ],
-        "generationConfig": {
-            "temperature": 0.3,
-            "responseMimeType": "application/json",
-        },
+        "generationConfig": gen_cfg,
     }
     try:
-        resp = requests.post(url, params={"key": cfg.gemini_api_key.strip()}, json=payload, timeout=90)
+        resp = requests.post(url, params={"key": api_key}, json=payload, timeout=90)
     except requests.RequestException as exc:
         raise TranslationError(f"Lỗi kết nối Gemini API: {exc}") from exc
 
+    if resp.status_code == 400:
+        if think_mode == "level_minimal":
+            _MODEL_THINKING_MODE[model] = "budget_zero"
+            return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble)
+        if think_mode == "budget_zero":
+            _MODEL_THINKING_MODE[model] = "none"
+            return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble)
+
     if resp.status_code == 429 or "RESOURCE_EXHAUSTED" in resp.text:
-        raise QuotaExceededError(
-            "Đã chạm giới hạn miễn phí của Gemini API (lỗi 429 / RESOURCE_EXHAUSTED). "
-            "Hãy nghỉ vài phút hoặc chờ sang ngày mai. Không nên bật thanh toán nếu bạn chỉ muốn dùng miễn phí."
-        )
+        raise QuotaExceededError(f"Model {model} chạm giới hạn miễn phí (429).")
+    if resp.status_code in (404, 500, 503) or "UNAVAILABLE" in resp.text:
+        raise TranslationError(f"Model {model} tạm không khả dụng ({resp.status_code}).")
     if not resp.ok:
-        raise TranslationError(f"Gemini API lỗi ({resp.status_code}): {resp.text[:300]}")
+        raise TranslationError(f"Gemini API lỗi ({resp.status_code}): {resp.text[:250]}")
 
     data = resp.json()
     try:
-        return data["candidates"][0]["content"]["parts"][0]["text"]
+        out_text = data["candidates"][0]["content"]["parts"][0]["text"]
     except (KeyError, IndexError) as exc:
         raise TranslationError(f"Phản hồi Gemini không hợp lệ: {data}") from exc
 
+    usage = data.get("usageMetadata") or {}
+    tokens = int(usage.get("totalTokenCount") or (int(usage.get("promptTokenCount") or 0) + int(usage.get("candidatesTokenCount") or 0)) or 750)
+    return out_text, tokens
 
-def _call_openai_compatible(cfg: AppConfig, prompt: str, mime: str, img_b64: str) -> str:
-    if not cfg.openai_api_key.strip():
-        raise TranslationError("Chưa nhập OpenAI API Key trong Cài đặt.")
 
-    base = cfg.openai_base_url.rstrip("/")
-    url = f"{base}/chat/completions"
-    payload = {
-        "model": cfg.openai_model,
-        "temperature": 0.3,
-        "messages": [
+def _call_gemini_pool(cfg: AppConfig, prompt: str, mime: str, img_b64: str, single_bubble: bool = False) -> tuple[str, int, str]:
+    api_key = cfg.gemini_api_key.strip()
+    if not api_key:
+        raise TranslationError("Chưa nhập Gemini API Key trong tab Cài đặt.")
+
+    chain = list(dict.fromkeys([*(cfg.enabled_models or []), cfg.gemini_model, *FREE_GEMINI_MODELS]))
+    last_err: Exception | None = None
+    now = time.time()
+
+    for model in chain:
+        if not model:
+            continue
+        if _MODEL_COOLDOWN_UNTIL.get(model, 0) > now:
+            continue
+        try:
+            text, tokens = _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble)
+            return text, tokens, model
+        except QuotaExceededError as exc:
+            last_err = exc
+            _MODEL_COOLDOWN_UNTIL[model] = time.time() + 65
+        except TranslationError as exc:
+            last_err = exc
+            if "404" in str(exc):
+                _MODEL_COOLDOWN_UNTIL[model] = time.time() + 3600
+            elif "503" in str(exc) or "500" in str(exc):
+                _MODEL_COOLDOWN_UNTIL[model] = time.time() + 25
+            else:
+                raise
+
+    raise last_err or QuotaExceededError("Tất cả model miễn phí đang tạm nghỉ/hết lượt. Hãy thử lại sau 1 phút.")
+
+
+def translate_single_overlay_image(cfg: AppConfig, pil_image: Image.Image) -> tuple[str, int, str]:
+    """Translate a single screen-captured speech bubble image for the Windows Overlay mode."""
+    mime, img_b64, _, _ = _compress_image_to_base64(pil_image=pil_image, max_width=384, quality=75)
+    prompt = (
+        f"Dịch thoại {cfg.comic_type} ({cfg.default_genre}) sang tiếng Việt tự nhiên, không chép tiếng gốc. "
+        'Trả JSON: {"text_vi":"..."}'
+    )
+    raw, tokens, model = _call_gemini_pool(cfg, prompt, mime, img_b64, single_bubble=True)
+    parsed = _extract_json_object(raw)
+    text_vi = str(parsed.get("text_vi") or "").strip()
+    return text_vi, tokens, model
+
+
+def auto_detect_and_translate_page(
+    cfg: AppConfig,
+    image_path: str,
+    genre: str = "",
+    reading_order: str = "",
+    prev_context: str = "",
+) -> tuple[list[dict[str, Any]], str, int, str]:
+    """Auto-detect all speech bubbles + translate into Vietnamese (exact parity with Chrome Extension)."""
+    mime, img_b64, orig_w, orig_h = _compress_image_to_base64(image_path=image_path, max_width=768, quality=72)
+    order = reading_order or cfg.default_reading_order or "RTL"
+    type_hint = COMIC_TYPE_HINTS.get(cfg.comic_type, COMIC_TYPE_HINTS["manga"])
+    order_label = "Phải→Trái" if order.upper() == "RTL" else "Trái→Phải"
+    prompt = (
+        f"Dịch TOÀN BỘ lời thoại trang truyện tranh sang TIẾNG VIỆT ({type_hint}; thể loại: {genre or cfg.default_genre}; đọc {order_label}).\n"
+        f"Ngữ cảnh trước: {prev_context[:140] or 'Trang đầu'}.\n"
+        "100% text_vi PHẢI LÀ TIẾNG VIỆT tự nhiên, bỏ qua SFX (clank, keng, boom...), watermark và trang credit.\n"
+        "box_2d = [ymin,xmin,ymax,xmax] thang 0..1000 ôm sát khối chữ bên trong bong bóng.\n"
+        'Trả DUY NHẤT JSON: {"bubbles":[{"id":"1","box_2d":[y1,x1,y2,x2],"style":"dialogue","bg_type":"solid_bubble","text_vi":"..."}],"context_summary":"1 câu ngắn"}'
+    )
+    raw, tokens, model = _call_gemini_pool(cfg, prompt, mime, img_b64, single_bubble=False)
+    parsed = _extract_json_object(raw)
+
+    bubbles: list[dict[str, Any]] = []
+    for idx, b in enumerate(parsed.get("bubbles") or [], start=1):
+        box = b.get("box_2d")
+        text_vi = str(b.get("text_vi") or "").strip()
+        if not text_vi or not isinstance(box, list) or len(box) != 4:
+            continue
+        ymin, xmin, ymax, xmax = [max(0, min(1000, float(n))) for n in box]
+        if ymax < ymin:
+            ymin, ymax = ymax, ymin
+        if xmax < xmin:
+            xmin, xmax = xmax, xmin
+        x = int(round((xmin / 1000.0) * orig_w))
+        y = int(round((ymin / 1000.0) * orig_h))
+        w = max(24, int(round(((xmax - xmin) / 1000.0) * orig_w)))
+        h = max(20, int(round(((ymax - ymin) / 1000.0) * orig_h)))
+        bubbles.append(
             {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{img_b64}"}},
-                ],
+                "id": str(b.get("id") or f"b{idx}"),
+                "order": idx,
+                "x": x,
+                "y": y,
+                "w": w,
+                "h": h,
+                "text_orig": "",
+                "text_vi": text_vi,
+                "bg_mode": "white" if b.get("bg_type") == "solid_bubble" else "auto",
+                "font_size": cfg.default_font_size,
+                "color": "#0A0A0A",
             }
-        ],
-    }
-    headers = {"Authorization": f"Bearer {cfg.openai_api_key.strip()}", "Content-Type": "application/json"}
-    try:
-        resp = requests.post(url, headers=headers, json=payload, timeout=90)
-    except requests.RequestException as exc:
-        raise TranslationError(f"Lỗi kết nối API: {exc}") from exc
+        )
 
-    if resp.status_code == 429:
-        raise QuotaExceededError("Đã chạm giới hạn lượt gọi API (lỗi 429). Vui lòng thử lại sau.")
-    if not resp.ok:
-        raise TranslationError(f"API lỗi ({resp.status_code}): {resp.text[:300]}")
+    summary = str(parsed.get("context_summary") or prev_context).strip()
+    return bubbles, summary, tokens, model
 
-    data = resp.json()
-    try:
-        return data["choices"][0]["message"]["content"]
-    except (KeyError, IndexError) as exc:
-        raise TranslationError(f"Phản hồi API không hợp lệ: {data}") from exc
+
+def translate_page_bubbles(
+    cfg: AppConfig,
+    image_path: str,
+    bubbles: list[dict[str, Any]],
+    genre: str = "Hành động / Fantasy",
+    reading_order: str = "RTL",
+    source_lang: str = "Tự động",
+    glossary: list[dict[str, str]] | None = None,
+    prev_context: str = "",
+) -> tuple[list[dict[str, Any]], str]:
+    """Translate manually drawn bubbles or auto-detect if none drawn."""
+    if not bubbles:
+        detected, summary, _, _ = auto_detect_and_translate_page(cfg, image_path, genre, reading_order, prev_context)
+        return detected, summary
+
+    ordered = sort_bubbles_reading_order([dict(b) for b in bubbles], reading_order)
+    mime, img_b64, _, _ = _compress_image_to_base64(image_path=image_path, max_width=768, quality=72)
+    bubble_desc = [{"id": b["id"], "order": b["order"], "bbox_px": [int(b["x"]), int(b["y"]), int(b["w"]), int(b["h"])]} for b in ordered]
+    prompt = (
+        f"Dịch các khung thoại trong ảnh sang TIẾNG VIỆT tự nhiên ({cfg.comic_type}, {genre}, đọc {reading_order}).\n"
+        f"Ngữ cảnh trước: {prev_context[:140] or 'Trang đầu'}.\n"
+        'Trả DUY NHẤT JSON: {"items":[{"id":"...","text_vi":"..."}],"context_summary":"1 câu ngắn"}\n'
+        f"Khung: {json.dumps(bubble_desc, ensure_ascii=False)}"
+    )
+    raw, _, _ = _call_gemini_pool(cfg, prompt, mime, img_b64, single_bubble=False)
+    parsed = _extract_json_object(raw)
+    items_by_id = {str(it.get("id")): it for it in parsed.get("items") or [] if isinstance(it, dict)}
+    for b in ordered:
+        it = items_by_id.get(str(b["id"]))
+        if it and it.get("text_vi"):
+            b["text_vi"] = str(it["text_vi"]).strip()
+    return ordered, str(parsed.get("context_summary") or prev_context).strip()

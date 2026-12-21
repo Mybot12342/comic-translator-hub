@@ -4,7 +4,7 @@ a = Analysis(
     ['app.py'],
     pathex=['.'],
     binaries=[],
-    datas=[],
+    datas=[('chrome_extension/assets/fonts/ComicDialogue.ttf', 'assets/fonts')],
     hiddenimports=['PySide6', 'PIL', 'cv2', 'numpy', 'requests'],
     hookspath=[],
     hooksconfig={},
