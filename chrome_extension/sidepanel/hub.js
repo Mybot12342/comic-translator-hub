@@ -266,6 +266,8 @@ const AI_MODEL_CATALOG = [
 
 let discoveredModelsCache = [];
 
+const EXCLUDED_MODEL_RE = /(embedding|imagen|veo|lyria|tts|transcribe|live|aqa|nano[- ]?banana|image|genie|decision|robotics|computer[- ]?use|audio|gemma|antigravity|deep[- ]?research|latest|gemini[- ]?2\.5|gemini[- ]?2\.0|gemini[- ]?1\.5|\bpro\b|argon|carbon|neon)/i;
+
 function buildModelDisplayList() {
   const seen = new Set();
   const out = [];
@@ -275,6 +277,7 @@ function buildModelDisplayList() {
   }
   for (const d of discoveredModelsCache || []) {
     if (!d?.id || seen.has(d.id)) continue;
+    if (EXCLUDED_MODEL_RE.test(`${d.id} ${d.label || ""}`)) continue;
     seen.add(d.id);
     out.push({
       id: d.id,

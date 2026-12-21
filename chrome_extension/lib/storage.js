@@ -58,6 +58,16 @@ export const DEFAULT_SETTINGS = {
 
 const DEPRECATED_MODELS = new Set(["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-1.5-flash"]);
 
+export const EXCLUDED_MODEL_RE = /(embedding|imagen|veo|lyria|tts|transcribe|live|aqa|nano[- ]?banana|image|genie|decision|robotics|computer[- ]?use|audio|gemma|antigravity|deep[- ]?research|latest|gemini[- ]?2\.5|gemini[- ]?2\.0|gemini[- ]?1\.5|\bpro\b|argon|carbon|neon)/i;
+
+export function isUsableTranslationModel(id, label = "") {
+  const s = `${id || ""} ${label || ""}`.trim();
+  if (!id) return false;
+  if (FREE_GEMINI_MODELS.includes(id)) return true;
+  if (DEPRECATED_MODELS.has(id)) return false;
+  return !EXCLUDED_MODEL_RE.test(s);
+}
+
 function todayKey() {
   // Google AI Studio resets daily RPD/TPD quotas at midnight Pacific Time (America/Los_Angeles)
   try {
@@ -146,7 +156,11 @@ export async function getModelQuotas(settingsOverride = null, tpmByModel = {}) {
 
   const seen = new Set();
   const list = [];
-  for (const m of [...FREE_GEMINI_MODELS, ...discovered.map((d) => d.id), ...(settings.enabledModels || [])]) {
+  for (const m of [
+    ...FREE_GEMINI_MODELS,
+    ...discovered.filter((d) => isUsableTranslationModel(d?.id, d?.label)).map((d) => d.id),
+    ...(settings.enabledModels || []).filter((id) => isUsableTranslationModel(id))
+  ]) {
     if (m && !seen.has(m)) {
       seen.add(m);
       list.push(m);

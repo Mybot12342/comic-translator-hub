@@ -70,6 +70,20 @@ def sort_bubbles_reading_order(bubbles: list[dict[str, Any]], reading_order: str
     return ordered
 
 
+EXCLUDED_MODEL_RE = re.compile(
+    r"(embedding|imagen|veo|lyria|tts|transcribe|live|aqa|nano[- ]?banana|image|genie|decision|robotics|computer[- ]?use|audio|gemma|antigravity|deep[- ]?research|latest|gemini[- ]?2\.5|gemini[- ]?2\.0|gemini[- ]?1\.5|\bpro\b|argon|carbon|neon)",
+    re.I,
+)
+
+
+def is_usable_translation_model(model_id: str, label: str = "") -> bool:
+    if not model_id:
+        return False
+    if model_id in FREE_GEMINI_MODELS:
+        return True
+    return not EXCLUDED_MODEL_RE.search(f"{model_id} {label}")
+
+
 def discover_gemini_models(api_key: str) -> list[dict[str, str]]:
     key = api_key.strip()
     if not key:
@@ -81,16 +95,18 @@ def discover_gemini_models(api_key: str) -> list[dict[str, str]]:
     if not resp.ok:
         raise TranslationError(f"Không quét được danh sách model ({resp.status_code}).")
     data = resp.json()
-    exclude = re.compile(r"(embedding|imagen|veo|lyria|tts|transcribe|live|aqa|nano-banana|genie|decision|robotics|audio)", re.I)
     out: list[dict[str, str]] = []
+    seen: set[str] = set()
     for m in data.get("models", []):
         methods = m.get("supportedGenerationMethods") or []
         if "generateContent" not in methods:
             continue
         mid = str(m.get("name", "")).replace("models/", "")
-        if not mid or exclude.search(mid):
+        label = str(m.get("displayName") or mid)
+        if not mid or mid in seen or not is_usable_translation_model(mid, label):
             continue
-        out.append({"id": mid, "label": str(m.get("displayName") or mid)})
+        seen.add(mid)
+        out.append({"id": mid, "label": label})
     return out
 
 

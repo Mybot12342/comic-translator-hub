@@ -424,6 +424,18 @@ input[type="range"] {
   line-height: 1.45;
 }
 
+.ai-sync-toggle {
+  background: #0f172a;
+  color: #93c5fd;
+  border: 1px solid #3b82f6;
+  padding: 4px 8px;
+}
+
+.ai-sync-toggle:hover {
+  background: #1d4ed8;
+  color: #fff;
+}
+
 .ai-sync-box {
   display: none;
   margin-top: 8px;

@@ -17,6 +17,7 @@ import {
   getSeriesGlossary,
   getSeriesLibrary,
   getSettings,
+  isUsableTranslationModel,
   markModelDailyExhausted,
   normalizeSeriesKey,
   saveDiscoveredModels,
@@ -186,7 +187,7 @@ async function handleMessage(msg, sender) {
         throw new Error(`Không quét được danh sách model (${res.status}).`);
       }
       const data = await res.json();
-      const EXCLUDE_RE = /(embedding|imagen|veo|lyria|tts|transcribe|live|aqa|nano-banana|genie|decision|robotics|computer-use|audio)/i;
+      const seenIds = new Set();
       const models = (data.models || [])
         .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes("generateContent"))
         .map((m) => {
@@ -197,7 +198,12 @@ async function handleMessage(msg, sender) {
             inputTokenLimit: Number(m.inputTokenLimit || 0)
           };
         })
-        .filter((m) => m.id && !EXCLUDE_RE.test(m.id));
+        .filter((m) => {
+          if (!m.id || seenIds.has(m.id)) return false;
+          if (!isUsableTranslationModel(m.id, m.label)) return false;
+          seenIds.add(m.id);
+          return true;
+        });
 
       await saveDiscoveredModels(models);
       return {

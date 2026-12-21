@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 
 from core.config import AppConfig, DEFAULT_MODEL_RPD_LIMITS, FREE_GEMINI_MODELS, load_config, save_config
 from core.database import Database, get_pt_reset_info
-from core.translator import TranslationError, discover_gemini_models
+from core.translator import TranslationError, discover_gemini_models, is_usable_translation_model
 from core.updater import APP_VERSION, check_for_update
 from core.usage_tracker import UsageTracker
 from ui.editor_view import EditorView
@@ -222,9 +222,10 @@ class MainWindow(QMainWindow):
             models.append((mid, mid))
         for d in self.cfg.discovered_models or []:
             mid = d.get("id", "")
-            if mid and mid not in seen:
+            label = d.get("label") or mid
+            if mid and mid not in seen and is_usable_translation_model(mid, label):
                 seen.add(mid)
-                models.append((mid, d.get("label") or mid))
+                models.append((mid, label))
 
         rpm_badges = {
             "gemini-3.5-flash-lite": "15 RPM • 250K TPM • Nhanh nhất",
