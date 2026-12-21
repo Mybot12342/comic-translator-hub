@@ -315,9 +315,9 @@
       ctx.lineJoin = "round";
       ctx.miterLimit = 2;
 
-      const isLightBg = bg.luma >= 120 || bgType === "action_overlay";
-      const fillColor = isLightBg ? "#0E0E10" : "#F8FAFC";
-      const strokeColor = isLightBg ? "#FFFFFF" : "#0F172A";
+      const isLightBg = bg.luma >= 120;
+      const fillColor = isLightBg ? "#0E0E10" : "#FFFFFF";
+      const strokeColor = isLightBg ? "#FFFFFF" : "#0B0F19";
 
       const totalH = fitted.lines.length * fitted.lineH;
       let curY = y + (h - totalH) / 2 + fitted.lineH / 2;

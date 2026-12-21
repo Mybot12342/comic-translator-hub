@@ -41,7 +41,9 @@ function buildAutoScanPrompt({ genre, readingOrder, sourceLang, glossary, prevCo
 
   return `Bạn là chuyên gia scanlation & dịch giả truyện tranh chuyên nghiệp sang tiếng Việt.
 Hãy QUÉT TOÀN BỘ trang truyện này (Trang ${pageIndex}/${totalPages}) để:
-1. CHỈ PHÁT HIỆN VÀ DỊCH LỜI THOẠI TRUYỆN: bong bóng thoại, bóng suy nghĩ, tên chiêu thức/kỹ năng, và khung thuyết minh cốt truyện.
+1. CHỈ PHÁT HIỆN VÀ DỊCH LỜI THOẠI & LỜI DẪN TRUYỆN:
+   - Bong bóng thoại, bóng suy nghĩ, tên chiêu thức/kỹ năng.
+   - Khung thuyết minh VÀ **cả chữ dẫn truyện / độc thoại nội tâm viết trực tiếp trên nền tranh hoặc nền đen/khói tối không có khung viền** (rất phổ biến trong Manhwa/Webtoon — bắt buộc phải dịch hết!).
 2. TUYỆT ĐỐI KHÔNG DỊCH (BỎ QUA HOÀN TOÀN):
    - Hiệu ứng âm thanh / SFX vẽ trên tranh (ví dụ: CLIMB, MMNGH, BAM, WHOOSH, んっ, よじ, ドン, 두근...).
    - Watermark, logo trang web, chữ ký nhóm dịch ở mép/góc ảnh.
@@ -171,6 +173,35 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// Sliding 60-second window to stay comfortably under Gemini Free Tier 15 RPM
+const _recentRequestTimestamps = [];
+const MAX_RPM_WINDOW = 13;
+
+async function paceForRpmLimit() {
+  const now = Date.now();
+  while (_recentRequestTimestamps.length && now - _recentRequestTimestamps[0] > 61000) {
+    _recentRequestTimestamps.shift();
+  }
+  if (_recentRequestTimestamps.length >= MAX_RPM_WINDOW) {
+    const waitMs = Math.max(1500, 61500 - (now - _recentRequestTimestamps[0]));
+    await sleep(waitMs);
+    const after = Date.now();
+    while (_recentRequestTimestamps.length && after - _recentRequestTimestamps[0] > 61000) {
+      _recentRequestTimestamps.shift();
+    }
+  }
+  _recentRequestTimestamps.push(Date.now());
+}
+
+function parseRetrySeconds(rawText) {
+  const m = String(rawText || "").match(/retry\s+in\s+(\d+(?:\.\d+)?)s/i) ||
+    String(rawText || "").match(/"retryDelay"\s*:\s*"(\d+)s"/i);
+  if (m) {
+    return Math.min(65, Math.max(5, Math.ceil(parseFloat(m[1])) + 1));
+  }
+  return 20;
+}
+
 async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data) {
   const apiKey = (settings.geminiApiKey || "").trim();
   if (!apiKey) {
@@ -186,18 +217,28 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     modelsToTry.push(fallback);
   }
 
-  const retryDelays = [2000, 4000, 6000];
+  const retryDelays = [2500, 5000, 8000];
   let lastError = null;
 
   for (const model of modelsToTry) {
+    let rateLimitRetries = 0;
     for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
       try {
+        await paceForRpmLimit();
         return await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data);
       } catch (err) {
         lastError = err;
-        // Never retry quota exceeded or auth errors on same model
         if (err instanceof QuotaExceededError) {
-          throw err;
+          // If it's a per-minute (RPM) spike, auto-wait and retry up to 2 times before switching/giving up
+          if (rateLimitRetries < 2) {
+            rateLimitRetries++;
+            const waitSec = err.retrySeconds || 20;
+            await sleep(waitSec * 1000);
+            attempt = Math.max(0, attempt - 1);
+            continue;
+          }
+          // Try fallback model if available
+          break;
         }
         const isOverloaded = Boolean(err?.isOverloaded);
         if (!isOverloaded) {
@@ -237,9 +278,11 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data) {
 
   const text = await res.text();
   if (res.status === 429 || text.includes("RESOURCE_EXHAUSTED")) {
-    throw new QuotaExceededError(
-      "Đã chạm giới hạn miễn phí của Gemini API (429 / RESOURCE_EXHAUSTED). Hãy nghỉ vài phút hoặc đợi sang ngày mai — không bật thanh toán nếu bạn chỉ muốn dùng miễn phí."
+    const err = new QuotaExceededError(
+      "Đã chạm giới hạn tốc độ (15 lượt/phút) hoặc hạn mức ngày của Gemini miễn phí (429). Đợi 1 phút rồi bấm quét tiếp — không cần bật thanh toán."
     );
+    err.retrySeconds = parseRetrySeconds(text);
+    throw err;
   }
   if (res.status === 503 || res.status === 500 || text.includes("UNAVAILABLE")) {
     const err = new TranslationError(`Model ${model} đang quá tải (503).`);
