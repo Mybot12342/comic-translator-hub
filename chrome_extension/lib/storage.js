@@ -1,8 +1,15 @@
+export const FREE_GEMINI_MODELS = [
+  "gemini-3.5-flash-lite",
+  "gemini-helium",
+  "gemini-4-hydrogen",
+  "gemini-3.1-flash-lite"
+];
+
 export const DEFAULT_SETTINGS = {
   provider: "gemini", // "gemini" | "openai"
   geminiApiKey: "",
   geminiModel: "gemini-3.5-flash-lite",
-  geminiFallbackModel: "gemini-3.1-flash-lite",
+  geminiFallbackModel: "gemini-helium, gemini-4-hydrogen, gemini-3.1-flash-lite",
   openaiApiKey: "",
   openaiBaseUrl: "https://api.openai.com/v1",
   openaiModel: "gpt-4o-mini",

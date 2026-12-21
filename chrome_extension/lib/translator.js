@@ -129,37 +129,72 @@ export async function translateComicImage({
   };
 }
 
+const FREE_MODEL_POOL = [
+  "gemini-3.5-flash-lite",
+  "gemini-helium",
+  "gemini-4-hydrogen",
+  "gemini-3.1-flash-lite"
+];
+
+// Per-model sliding 60s request history & cooldown timestamp
+const _modelRequests = new Map();
+const _modelCooldownUntil = new Map();
+
+function buildModelChain(settings) {
+  const primary = (settings.geminiModel || "gemini-3.5-flash-lite").trim();
+  const rawFallbacks = String(settings.geminiFallbackModel || "")
+    .split(/[,;\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const seen = new Set();
+  const chain = [];
+  for (const m of [primary, ...rawFallbacks, ...FREE_MODEL_POOL]) {
+    if (m && !seen.has(m)) {
+      seen.add(m);
+      chain.push(m);
+    }
+  }
+  return chain;
+}
+
+function getModelRpmCap(model) {
+  // Based on Google AI Studio Free Tier limits
+  if (model.includes("flash-lite")) return 14;
+  return 5;
+}
+
+function isModelCoolingDown(model) {
+  const until = _modelCooldownUntil.get(model) || 0;
+  return Date.now() < until;
+}
+
+function recordModelRequest(model) {
+  const now = Date.now();
+  const list = (_modelRequests.get(model) || []).filter((t) => now - t < 61000);
+  list.push(now);
+  _modelRequests.set(model, list);
+}
+
+function isModelNearRpmCap(model) {
+  const now = Date.now();
+  const list = (_modelRequests.get(model) || []).filter((t) => now - t < 61000);
+  _modelRequests.set(model, list);
+  return list.length >= getModelRpmCap(model);
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// Sliding 60-second window to stay comfortably under Gemini Free Tier 15 RPM
-const _recentRequestTimestamps = [];
-const MAX_RPM_WINDOW = 13;
-
-async function paceForRpmLimit() {
-  const now = Date.now();
-  while (_recentRequestTimestamps.length && now - _recentRequestTimestamps[0] > 61000) {
-    _recentRequestTimestamps.shift();
-  }
-  if (_recentRequestTimestamps.length >= MAX_RPM_WINDOW) {
-    const waitMs = Math.max(1500, 61500 - (now - _recentRequestTimestamps[0]));
-    await sleep(waitMs);
-    const after = Date.now();
-    while (_recentRequestTimestamps.length && after - _recentRequestTimestamps[0] > 61000) {
-      _recentRequestTimestamps.shift();
-    }
-  }
-  _recentRequestTimestamps.push(Date.now());
-}
-
 function parseRetrySeconds(rawText) {
-  const m = String(rawText || "").match(/retry\s+in\s+(\d+(?:\.\d+)?)s/i) ||
+  const m =
+    String(rawText || "").match(/retry\s+in\s+(\d+(?:\.\d+)?)s/i) ||
     String(rawText || "").match(/"retryDelay"\s*:\s*"(\d+)s"/i);
   if (m) {
-    return Math.min(65, Math.max(5, Math.ceil(parseFloat(m[1])) + 1));
+    return Math.min(3600, Math.max(15, Math.ceil(parseFloat(m[1])) + 2));
   }
-  return 20;
+  return 65;
 }
 
 async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data) {
@@ -170,48 +205,69 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     );
   }
 
-  const primary = (settings.geminiModel || "gemini-3.5-flash-lite").trim();
-  const fallback = (settings.geminiFallbackModel || "gemini-3.1-flash-lite").trim();
-  const modelsToTry = [primary];
-  if (fallback && fallback !== primary) {
-    modelsToTry.push(fallback);
-  }
-
-  const retryDelays = [2500, 5000, 8000];
+  const chain = buildModelChain(settings);
   let lastError = null;
 
-  for (const model of modelsToTry) {
-    let rateLimitRetries = 0;
-    for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
-      try {
-        await paceForRpmLimit();
-        return await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data);
-      } catch (err) {
-        lastError = err;
-        if (err instanceof QuotaExceededError) {
-          // If it's a per-minute (RPM) spike, auto-wait and retry up to 2 times before switching/giving up
-          if (rateLimitRetries < 2) {
-            rateLimitRetries++;
-            const waitSec = err.retrySeconds || 20;
-            await sleep(waitSec * 1000);
-            attempt = Math.max(0, attempt - 1);
-            continue;
-          }
-          // Try fallback model if available
-          break;
-        }
-        const isOverloaded = Boolean(err?.isOverloaded);
-        if (!isOverloaded) {
-          throw err;
-        }
-        if (attempt < retryDelays.length) {
-          await sleep(retryDelays[attempt]);
+  // Pass 1: try every model that isn't cooling down or at RPM cap
+  for (const model of chain) {
+    if (isModelCoolingDown(model) || isModelNearRpmCap(model)) {
+      continue;
+    }
+    try {
+      recordModelRequest(model);
+      return await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data);
+    } catch (err) {
+      lastError = err;
+      if (err instanceof QuotaExceededError) {
+        const waitSec = err.retrySeconds || 65;
+        _modelCooldownUntil.set(model, Date.now() + waitSec * 1000);
+        continue; // Immediately rotate to next free model!
+      }
+      if (err?.isNotFound) {
+        // Model ID not enabled on this project -> skip for 1 hour
+        _modelCooldownUntil.set(model, Date.now() + 3600 * 1000);
+        continue;
+      }
+      if (err?.isOverloaded) {
+        // One quick retry on 503 before rotating to next model
+        await sleep(2000);
+        try {
+          recordModelRequest(model);
+          return await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data);
+        } catch (retryErr) {
+          lastError = retryErr;
+          _modelCooldownUntil.set(model, Date.now() + 30000);
+          continue;
         }
       }
+      throw err;
     }
   }
 
-  throw lastError || new TranslationError("Máy chủ Gemini đang quá tải. Vui lòng thử lại sau ít phút.");
+  // Pass 2: if all models are briefly cooling down, wait for the soonest one (up to 65s) and retry once
+  let soonestModel = null;
+  let soonestTime = Infinity;
+  for (const model of chain) {
+    const until = _modelCooldownUntil.get(model) || 0;
+    if (until < soonestTime) {
+      soonestTime = until;
+      soonestModel = model;
+    }
+  }
+
+  if (soonestModel && soonestTime - Date.now() <= 65000) {
+    const waitMs = Math.max(1500, soonestTime - Date.now());
+    await sleep(waitMs);
+    recordModelRequest(soonestModel);
+    return await callGeminiSingle(apiKey, soonestModel, prompt, mimeType, base64Data);
+  }
+
+  throw (
+    lastError ||
+    new QuotaExceededError(
+      "Tất cả model miễn phí trong danh sách (3.5 Flash Lite, Helium, 4 Hydrogen, 3.1 Flash Lite) đều đã hết lượt/token tạm thời. Vui lòng nghỉ vài phút hoặc đợi sang ngày mai."
+    )
+  );
 }
 
 async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data) {
@@ -239,9 +295,14 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data) {
   const text = await res.text();
   if (res.status === 429 || text.includes("RESOURCE_EXHAUSTED")) {
     const err = new QuotaExceededError(
-      "Đã chạm giới hạn tốc độ (15 lượt/phút) hoặc hạn mức ngày của Gemini miễn phí (429). Đợi 1 phút rồi bấm quét tiếp — không cần bật thanh toán."
+      `Model ${model} đã chạm giới hạn miễn phí (429). Đang chuyển model dự phòng...`
     );
     err.retrySeconds = parseRetrySeconds(text);
+    throw err;
+  }
+  if (res.status === 404) {
+    const err = new TranslationError(`Model ${model} không khả dụng trên project này (404).`);
+    err.isNotFound = true;
     throw err;
   }
   if (res.status === 503 || res.status === 500 || text.includes("UNAVAILABLE")) {
