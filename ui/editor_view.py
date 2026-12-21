@@ -408,7 +408,7 @@ class EditorView(QWidget):
                 source_lang=self.current_series.get("source_lang", "Tự động"),
                 glossary=glossary,
                 prev_context=self._get_prev_page_context(),
-                model_usage_today=self.db.get_tokens_today_by_model(),
+                model_usage_today=self.db.get_tokens_today_by_model(cfg.active_google_account_id or "default"),
             )
             self.bubbles[:] = translated_bubbles
             self.context_edit.setPlainText(new_summary)
@@ -449,7 +449,8 @@ class EditorView(QWidget):
         total_tokens = 0
         errors = 0
 
-        model_usage_today = self.db.get_tokens_today_by_model()
+        account_id = cfg.active_google_account_id or "default"
+        model_usage_today = self.db.get_tokens_today_by_model(account_id)
 
         try:
             workers = min(3, max(1, len(cfg.enabled_models or [])), len(pending))
@@ -471,7 +472,7 @@ class EditorView(QWidget):
                     try:
                         bubbles, summary, tokens, model = fut.result()
                         self.db.save_page_bubbles(int(p["id"]), bubbles, context_summary=summary, translated=True)
-                        self.db.record_usage(cfg.provider, model, tokens)
+                        self.db.record_usage(cfg.provider, model, tokens, account_id=account_id)
                         total_tokens += tokens
                         done += 1
                     except Exception:

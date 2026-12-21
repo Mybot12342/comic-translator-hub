@@ -6,6 +6,7 @@ import {
   clearErrorLogs,
   clearTranslationCache,
   deleteChapterTranslationCache,
+  deleteGoogleAccount,
   deleteHistoryItem,
   deleteSeries,
   getCachedPage,
@@ -25,6 +26,8 @@ import {
   setCachedPage,
   setChapterCache,
   setModelUsageOverride,
+  switchGoogleAccount,
+  upsertGoogleAccount,
   upsertSeriesProgress
 } from "./lib/storage.js";
 import { QuotaExceededError, translateComicImage } from "./lib/translator.js";
@@ -172,6 +175,27 @@ async function handleMessage(msg, sender) {
         clearLock: Boolean(msg.clearLock)
       });
       return { quota: await getQuotaStatus(settings, getTpmSnapshot()) };
+    }
+
+    case "UPSERT_GOOGLE_ACCOUNT": {
+      const settings = await upsertGoogleAccount({
+        id: msg.id || "",
+        label: msg.label || "",
+        email: msg.email || "",
+        apiKey: msg.apiKey || "",
+        setActive: msg.setActive !== false
+      });
+      return { settings, quota: await getQuotaStatus(settings, getTpmSnapshot()) };
+    }
+
+    case "SWITCH_GOOGLE_ACCOUNT": {
+      const settings = await switchGoogleAccount(msg.accountId);
+      return { settings, quota: await getQuotaStatus(settings, getTpmSnapshot()) };
+    }
+
+    case "DELETE_GOOGLE_ACCOUNT": {
+      const settings = await deleteGoogleAccount(msg.accountId);
+      return { settings, quota: await getQuotaStatus(settings, getTpmSnapshot()) };
     }
 
     case "DISCOVER_GEMINI_MODELS": {

@@ -414,6 +414,96 @@ function renderAiModelsTab(settings, quota) {
   }
 }
 
+function maskApiKey(key) {
+  const k = String(key || "").trim();
+  if (!k) return "Chưa có key";
+  if (k.length <= 10) return "••••••";
+  return `${k.slice(0, 6)}•••${k.slice(-4)}`;
+}
+
+function openAccountForm(acc = null) {
+  const form = document.getElementById("google-account-form");
+  if (!form) return;
+  document.getElementById("acc-edit-id").value = acc?.id || "";
+  document.getElementById("acc-label").value = acc?.label || "";
+  document.getElementById("acc-email").value = acc?.email || "";
+  document.getElementById("acc-key").value = acc?.apiKey || "";
+  document.getElementById("acc-form-msg").textContent = "";
+  form.classList.add("open");
+}
+
+function closeAccountForm() {
+  const form = document.getElementById("google-account-form");
+  if (!form) return;
+  form.classList.remove("open");
+  document.getElementById("acc-edit-id").value = "";
+  document.getElementById("acc-form-msg").textContent = "";
+}
+
+function renderGoogleAccounts(settings) {
+  const badge = document.getElementById("active-account-badge");
+  const list = document.getElementById("google-account-list");
+  if (!list || !badge) return;
+  const accounts = Array.isArray(settings.googleAccounts) ? settings.googleAccounts : [];
+  const activeId = settings.activeGoogleAccountId || accounts[0]?.id || "";
+  const active = accounts.find((a) => a.id === activeId);
+
+  if (!accounts.length) {
+    badge.innerHTML = "Chưa thêm tài khoản Google nào. Bấm <b>+ Thêm tài khoản</b> để lưu Email &amp; API Key AI Studio.";
+    list.innerHTML = "";
+    return;
+  }
+
+  badge.innerHTML = active
+    ? `Đang dùng: <b>${active.label}</b>${active.email ? ` (${active.email})` : ""} • Key: <code>${maskApiKey(active.apiKey)}</code>`
+    : "Hãy chọn một tài khoản Google bên dưới.";
+  list.innerHTML = "";
+
+  for (const acc of accounts) {
+    const isActive = acc.id === activeId;
+    const card = document.createElement("div");
+    card.className = `account-card${isActive ? " active" : ""}`;
+    card.innerHTML = `
+      <div class="account-head">
+        <span class="account-name"></span>
+        <span class="ai-rpm">${isActive ? "✓ Đang dùng" : "Sẵn sàng"}</span>
+      </div>
+      <div class="account-email"></div>
+      <div class="account-actions">
+        ${isActive ? "" : `<button type="button" class="btn btn-primary btn-small acc-switch">Chuyển sang</button>`}
+        <button type="button" class="btn btn-small acc-edit">Sửa</button>
+        <button type="button" class="btn btn-small acc-studio">AI Studio</button>
+        <button type="button" class="btn btn-small acc-del">Xóa</button>
+      </div>
+    `;
+    card.querySelector(".account-name").textContent = acc.label || "Tài khoản Google";
+    card.querySelector(".account-email").textContent =
+      `${acc.email || "Chưa điền email"} • ${maskApiKey(acc.apiKey)}`;
+
+    card.querySelector(".acc-switch")?.addEventListener("click", async () => {
+      const resp = await sendBg({ type: "SWITCH_GOOGLE_ACCOUNT", accountId: acc.id });
+      currentSettings = { ...resp.settings };
+      populateSettings(resp.settings);
+      renderGoogleAccounts(resp.settings);
+      renderQuota(resp.quota);
+      renderAiModelsTab(resp.settings, resp.quota);
+    });
+    card.querySelector(".acc-edit").addEventListener("click", () => openAccountForm(acc));
+    card.querySelector(".acc-studio").addEventListener("click", () => {
+      chrome.tabs.create({ url: "https://aistudio.google.com/apikey" });
+    });
+    attachInlineConfirm(card.querySelector(".acc-del"), "Xóa", "Xác nhận xóa?", async () => {
+      const resp = await sendBg({ type: "DELETE_GOOGLE_ACCOUNT", accountId: acc.id });
+      currentSettings = { ...resp.settings };
+      populateSettings(resp.settings);
+      renderGoogleAccounts(resp.settings);
+      renderQuota(resp.quota);
+      renderAiModelsTab(resp.settings, resp.quota);
+    });
+    list.appendChild(card);
+  }
+}
+
 async function refreshAll() {
   const data = await sendBg({ type: "GET_BOOTSTRAP" });
   discoveredModelsCache = data.discoveredModels || [];
@@ -422,6 +512,7 @@ async function refreshAll() {
   renderHistory(data.history);
   renderErrorLogs(data.errorLogs);
   populateSettings(data.settings);
+  renderGoogleAccounts(data.settings);
   renderAiModelsTab(data.settings, data.quota);
   const p = await sendBg({ type: "GET_PIPELINE" }).catch(() => null);
   if (p?.pipelineStatus) renderPipeline(p.pipelineStatus);
@@ -482,6 +573,34 @@ document.getElementById("btn-enable-all-models")?.addEventListener("click", () =
   });
   const msg = document.getElementById("ai-save-msg");
   msg.textContent = "Đã tick bật tất cả model — bấm 'Lưu lựa chọn AI & Hạn mức' để áp dụng!";
+});
+
+document.getElementById("btn-toggle-account-form")?.addEventListener("click", () => {
+  const form = document.getElementById("google-account-form");
+  if (form?.classList.contains("open")) closeAccountForm();
+  else openAccountForm(null);
+});
+
+document.getElementById("btn-cancel-account")?.addEventListener("click", closeAccountForm);
+
+document.getElementById("btn-save-account")?.addEventListener("click", async () => {
+  const id = document.getElementById("acc-edit-id").value.trim();
+  const label = document.getElementById("acc-label").value.trim();
+  const email = document.getElementById("acc-email").value.trim();
+  const apiKey = document.getElementById("acc-key").value.trim();
+  const msg = document.getElementById("acc-form-msg");
+  try {
+    const resp = await sendBg({ type: "UPSERT_GOOGLE_ACCOUNT", id, label, email, apiKey, setActive: true });
+    currentSettings = { ...resp.settings };
+    populateSettings(resp.settings);
+    renderGoogleAccounts(resp.settings);
+    renderQuota(resp.quota);
+    renderAiModelsTab(resp.settings, resp.quota);
+    sendToActiveTab({ type: "CMD_SETTINGS_UPDATED", settings: resp.settings }).catch(() => {});
+    closeAccountForm();
+  } catch (err) {
+    msg.textContent = `⚠ ${err.message}`;
+  }
 });
 
 document.getElementById("btn-open-aistudio-quota")?.addEventListener("click", () => {

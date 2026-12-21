@@ -32,6 +32,8 @@ def get_app_data_dir() -> Path:
 @dataclass
 class AppConfig:
     gemini_api_key: str = ""
+    google_accounts: list[dict[str, str]] = field(default_factory=list)
+    active_google_account_id: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
     enabled_models: list[str] = field(default_factory=lambda: list(FREE_GEMINI_MODELS))
     model_token_limits: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_MODEL_LIMITS))
@@ -61,6 +63,16 @@ def load_config() -> AppConfig:
             cfg = AppConfig(**valid_fields)
             if not cfg.enabled_models:
                 cfg.enabled_models = ["gemini-3.5-flash-lite", "gemini-helium", "gemini-4-hydrogen"]
+            if not isinstance(cfg.google_accounts, list):
+                cfg.google_accounts = []
+            if not cfg.google_accounts and cfg.gemini_api_key:
+                cfg.google_accounts = [
+                    {"id": "default", "label": "Tài khoản chính", "email": "", "api_key": cfg.gemini_api_key}
+                ]
+                cfg.active_google_account_id = "default"
+            elif cfg.google_accounts and not cfg.active_google_account_id:
+                cfg.active_google_account_id = cfg.google_accounts[0].get("id", "default")
+                cfg.gemini_api_key = cfg.google_accounts[0].get("api_key", cfg.gemini_api_key)
             return cfg
         except (OSError, json.JSONDecodeError, TypeError):
             pass

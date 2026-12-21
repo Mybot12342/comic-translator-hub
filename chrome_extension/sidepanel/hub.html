@@ -12,7 +12,7 @@
       <img src="../assets/icons/icon48.png" alt="Logo" />
       <div>
         <h1>COMIC TRANSLATOR HUB</h1>
-        <span class="subtitle">v2.8.2 • 7 model AI miễn phí xoay vòng</span>
+        <span class="subtitle">v2.8.3 • 7 model AI miễn phí xoay vòng</span>
       </div>
     </div>
     <div id="quota-box" class="quota-box">
@@ -85,6 +85,29 @@
 
   <!-- TAB 2: AI MODELS & PER-MODEL QUOTAS -->
   <main id="tab-ai" class="panel">
+    <section class="section" style="margin-bottom:14px;">
+      <div class="sec-head">
+        <h2>Tài khoản Google (AI Studio)</h2>
+        <button id="btn-toggle-account-form" type="button" class="btn btn-small ai-sync-toggle">+ Thêm tài khoản</button>
+      </div>
+      <div id="active-account-badge" class="hint" style="margin-top:0;">Chưa thêm tài khoản Google nào.</div>
+      <div id="google-account-list" class="card-list" style="margin-bottom:6px;"></div>
+      <div id="google-account-form" class="ai-sync-box">
+        <input id="acc-edit-id" type="hidden" value="" />
+        <label style="margin-top:0;">Tên gợi nhớ (vd: Tài khoản chính, Nick phụ 2)</label>
+        <input id="acc-label" type="text" placeholder="Tài khoản chính" />
+        <label>Email Google (để dễ phân biệt)</label>
+        <input id="acc-email" type="text" placeholder="example@gmail.com" />
+        <label>Gemini API Key (từ aistudio.google.com/apikey)</label>
+        <input id="acc-key" type="password" placeholder="AIza..." />
+        <div style="display:flex;gap:6px;margin-top:8px;">
+          <button id="btn-save-account" type="button" class="btn btn-primary btn-small" style="flex:1;">Lưu &amp; dùng tài khoản này</button>
+          <button id="btn-cancel-account" type="button" class="btn btn-small">Hủy</button>
+        </div>
+        <div id="acc-form-msg" class="hint" style="margin-bottom:0;"></div>
+      </div>
+    </section>
+
     <section class="section">
       <div class="sec-head">
         <h2>Chọn AI dịch &amp; Hạn mức token từng AI</h2>

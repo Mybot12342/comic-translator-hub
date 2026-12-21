@@ -33,6 +33,8 @@ export const DEFAULT_MODEL_RPD_LIMITS = {
 export const DEFAULT_SETTINGS = {
   provider: "gemini", // "gemini" | "openai"
   geminiApiKey: "",
+  googleAccounts: [], // [{ id, label, email, apiKey }]
+  activeGoogleAccountId: "",
   geminiModel: "gemini-3.5-flash-lite",
   geminiFallbackModel: "gemini-3.1-flash-lite, gemini-helium, gemini-4-hydrogen, gemini-3.8-flash, gemini-3.6-flash, gemini-3-flash",
   enabledModels: [...FREE_GEMINI_MODELS],
@@ -117,10 +119,107 @@ export async function getSettings() {
     merged.geminiFallbackModel = DEFAULT_SETTINGS.geminiFallbackModel;
     migrated = true;
   }
+  if (!Array.isArray(merged.googleAccounts)) {
+    merged.googleAccounts = [];
+    migrated = true;
+  }
+  if (merged.googleAccounts.length === 0 && merged.geminiApiKey) {
+    merged.googleAccounts = [
+      {
+        id: "default",
+        label: "Tài khoản chính",
+        email: "",
+        apiKey: merged.geminiApiKey
+      }
+    ];
+    merged.activeGoogleAccountId = "default";
+    migrated = true;
+  } else if (merged.googleAccounts.length > 0 && !merged.activeGoogleAccountId) {
+    merged.activeGoogleAccountId = merged.googleAccounts[0].id;
+    merged.geminiApiKey = merged.googleAccounts[0].apiKey || merged.geminiApiKey;
+    migrated = true;
+  }
   if (migrated && settings) {
     await chrome.storage.local.set({ settings: merged });
   }
   return merged;
+}
+
+export async function upsertGoogleAccount({ id = "", label = "", email = "", apiKey = "", setActive = true }) {
+  const settings = await getSettings();
+  const cleanKey = String(apiKey || "").trim();
+  const cleanLabel = String(label || "").trim() || String(email || "").trim() || "Tài khoản Google";
+  const cleanEmail = String(email || "").trim();
+  if (!cleanKey) {
+    throw new Error("Hãy nhập API Key AI Studio cho tài khoản này.");
+  }
+
+  const accounts = [...(settings.googleAccounts || [])];
+  let targetId = id ? String(id) : "";
+  const idx = targetId ? accounts.findIndex((a) => a.id === targetId) : -1;
+  if (idx >= 0) {
+    accounts[idx] = { ...accounts[idx], label: cleanLabel, email: cleanEmail, apiKey: cleanKey };
+  } else {
+    targetId = accounts.length === 0 ? "default" : `acc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+    accounts.push({ id: targetId, label: cleanLabel, email: cleanEmail, apiKey: cleanKey });
+  }
+
+  const nextActive = setActive ? targetId : settings.activeGoogleAccountId || targetId;
+  const activeAcc = accounts.find((a) => a.id === nextActive) || accounts[0];
+  return saveSettings({
+    googleAccounts: accounts,
+    activeGoogleAccountId: activeAcc.id,
+    geminiApiKey: activeAcc.apiKey || ""
+  });
+}
+
+export async function switchGoogleAccount(accountId) {
+  const settings = await getSettings();
+  const accounts = settings.googleAccounts || [];
+  const target = accounts.find((a) => a.id === accountId);
+  if (!target) {
+    throw new Error("Không tìm thấy tài khoản Google đã chọn.");
+  }
+  return saveSettings({
+    activeGoogleAccountId: target.id,
+    geminiApiKey: target.apiKey || ""
+  });
+}
+
+export async function deleteGoogleAccount(accountId) {
+  const settings = await getSettings();
+  const accounts = (settings.googleAccounts || []).filter((a) => a.id !== accountId);
+  const nextActive =
+    settings.activeGoogleAccountId === accountId
+      ? accounts[0]?.id || ""
+      : settings.activeGoogleAccountId;
+  const activeAcc = accounts.find((a) => a.id === nextActive);
+  return saveSettings({
+    googleAccounts: accounts,
+    activeGoogleAccountId: nextActive,
+    geminiApiKey: activeAcc?.apiKey || ""
+  });
+}
+
+function getActiveAccountKey(settings) {
+  return String(settings?.activeGoogleAccountId || "default") || "default";
+}
+
+function readAccountBuckets(raw, accountKey) {
+  if (accountKey === "default") {
+    return {
+      tokensByDay: raw.tokensByDay || {},
+      tokensByDayByModel: raw.tokensByDayByModel || {},
+      usageStatsByDayByModel: raw.usageStatsByDayByModel || {}
+    };
+  }
+  const all = raw.accountUsageByDay || {};
+  const bucket = all[accountKey] || {};
+  return {
+    tokensByDay: bucket.tokensByDay || {},
+    tokensByDayByModel: bucket.tokensByDayByModel || {},
+    usageStatsByDayByModel: bucket.usageStatsByDayByModel || {}
+  };
 }
 
 export async function saveSettings(partial) {
@@ -142,10 +241,13 @@ export async function saveDiscoveredModels(models) {
 
 export async function getModelQuotas(settingsOverride = null, tpmByModel = {}) {
   const settings = settingsOverride || (await getSettings());
-  const { tokensByDayByModel = {}, usageStatsByDayByModel = {} } = await chrome.storage.local.get([
+  const accountKey = getActiveAccountKey(settings);
+  const rawStore = await chrome.storage.local.get([
     "tokensByDayByModel",
-    "usageStatsByDayByModel"
+    "usageStatsByDayByModel",
+    "accountUsageByDay"
   ]);
+  const { tokensByDayByModel, usageStatsByDayByModel } = readAccountBuckets(rawStore, accountKey);
   const discovered = await getDiscoveredModels();
   const { day: key, resetHourLocal } = getPtResetInfo();
   const dayMap = tokensByDayByModel[key] || {};
@@ -216,7 +318,9 @@ export async function getModelQuotas(settingsOverride = null, tpmByModel = {}) {
 
 export async function getQuotaStatus(settingsOverride = null, tpmByModel = {}) {
   const settings = settingsOverride || (await getSettings());
-  const { tokensByDay = {} } = await chrome.storage.local.get("tokensByDay");
+  const accountKey = getActiveAccountKey(settings);
+  const rawStore = await chrome.storage.local.get(["tokensByDay", "accountUsageByDay"]);
+  const { tokensByDay } = readAccountBuckets(rawStore, accountKey);
   const modelQuotas = await getModelQuotas(settings, tpmByModel);
   const { day: key, resetHourLocal } = getPtResetInfo();
   const enabled =
@@ -265,6 +369,8 @@ function trimStoreToDays(store, maxDays = 14) {
 }
 
 export async function addTokenUsage(usageInfo, modelName = "") {
+  const settings = await getSettings();
+  const accountKey = getActiveAccountKey(settings);
   const isObj = usageInfo && typeof usageInfo === "object";
   const totalDelta = Math.max(0, Math.round(Number(isObj ? usageInfo.totalTokens : usageInfo) || 0));
   const promptDelta = Math.max(0, Math.round(Number(isObj ? usageInfo.promptTokens : 0) || 0));
@@ -272,11 +378,13 @@ export async function addTokenUsage(usageInfo, modelName = "") {
   const thoughtsDelta = Math.max(0, Math.round(Number(isObj ? usageInfo.thoughtsTokens : 0) || 0));
   const reqDelta = isObj && usageInfo.requests !== undefined ? Math.max(0, Number(usageInfo.requests) || 0) : 1;
 
-  const { tokensByDay = {}, tokensByDayByModel = {}, usageStatsByDayByModel = {} } = await chrome.storage.local.get([
+  const rawStore = await chrome.storage.local.get([
     "tokensByDay",
     "tokensByDayByModel",
-    "usageStatsByDayByModel"
+    "usageStatsByDayByModel",
+    "accountUsageByDay"
   ]);
+  const { tokensByDay, tokensByDayByModel, usageStatsByDayByModel } = readAccountBuckets(rawStore, accountKey);
   const key = todayKey();
   tokensByDay[key] = Number(tokensByDay[key] || 0) + totalDelta;
 
@@ -300,13 +408,22 @@ export async function addTokenUsage(usageInfo, modelName = "") {
   for (const store of [tokensByDay, tokensByDayByModel, usageStatsByDayByModel]) {
     trimStoreToDays(store, 14);
   }
-  await chrome.storage.local.set({ tokensByDay, tokensByDayByModel, usageStatsByDayByModel });
-  return getQuotaStatus();
+  if (accountKey === "default") {
+    await chrome.storage.local.set({ tokensByDay, tokensByDayByModel, usageStatsByDayByModel });
+  } else {
+    const accountUsageByDay = rawStore.accountUsageByDay || {};
+    accountUsageByDay[accountKey] = { tokensByDay, tokensByDayByModel, usageStatsByDayByModel };
+    await chrome.storage.local.set({ accountUsageByDay });
+  }
+  return getQuotaStatus(settings);
 }
 
 export async function markModelDailyExhausted(modelName, reason = "Chạm giới hạn RPD Google AI Studio") {
-  if (!modelName) return getQuotaStatus();
-  const { usageStatsByDayByModel = {} } = await chrome.storage.local.get("usageStatsByDayByModel");
+  const settings = await getSettings();
+  if (!modelName) return getQuotaStatus(settings);
+  const accountKey = getActiveAccountKey(settings);
+  const rawStore = await chrome.storage.local.get(["usageStatsByDayByModel", "accountUsageByDay", "tokensByDay", "tokensByDayByModel"]);
+  const { tokensByDay, tokensByDayByModel, usageStatsByDayByModel } = readAccountBuckets(rawStore, accountKey);
   const key = todayKey();
   if (!usageStatsByDayByModel[key]) usageStatsByDayByModel[key] = {};
   const prev = usageStatsByDayByModel[key][modelName] || {};
@@ -320,20 +437,30 @@ export async function markModelDailyExhausted(modelName, reason = "Chạm giới
     isManualSync: Boolean(prev.isManualSync)
   };
   trimStoreToDays(usageStatsByDayByModel, 14);
-  await chrome.storage.local.set({ usageStatsByDayByModel });
-  return getQuotaStatus();
+  if (accountKey === "default") {
+    await chrome.storage.local.set({ usageStatsByDayByModel });
+  } else {
+    const accountUsageByDay = rawStore.accountUsageByDay || {};
+    accountUsageByDay[accountKey] = { tokensByDay, tokensByDayByModel, usageStatsByDayByModel };
+    await chrome.storage.local.set({ accountUsageByDay });
+  }
+  return getQuotaStatus(settings);
 }
 
 export async function setModelUsageOverride(modelName, { usedTokens = 0, usedRequests = 0, clearLock = false } = {}) {
-  if (!modelName) return getQuotaStatus();
+  const settings = await getSettings();
+  if (!modelName) return getQuotaStatus(settings);
+  const accountKey = getActiveAccountKey(settings);
   const nextTokens = Math.max(0, Math.round(Number(usedTokens) || 0));
   const nextReqs = Math.max(0, Math.round(Number(usedRequests) || 0));
 
-  const { tokensByDay = {}, tokensByDayByModel = {}, usageStatsByDayByModel = {} } = await chrome.storage.local.get([
+  const rawStore = await chrome.storage.local.get([
     "tokensByDay",
     "tokensByDayByModel",
-    "usageStatsByDayByModel"
+    "usageStatsByDayByModel",
+    "accountUsageByDay"
   ]);
+  const { tokensByDay, tokensByDayByModel, usageStatsByDayByModel } = readAccountBuckets(rawStore, accountKey);
   const key = todayKey();
   if (!tokensByDayByModel[key]) tokensByDayByModel[key] = {};
   if (!usageStatsByDayByModel[key]) usageStatsByDayByModel[key] = {};
@@ -353,8 +480,14 @@ export async function setModelUsageOverride(modelName, { usedTokens = 0, usedReq
     isManualSync: true
   };
 
-  await chrome.storage.local.set({ tokensByDay, tokensByDayByModel, usageStatsByDayByModel });
-  return getQuotaStatus();
+  if (accountKey === "default") {
+    await chrome.storage.local.set({ tokensByDay, tokensByDayByModel, usageStatsByDayByModel });
+  } else {
+    const accountUsageByDay = rawStore.accountUsageByDay || {};
+    accountUsageByDay[accountKey] = { tokensByDay, tokensByDayByModel, usageStatsByDayByModel };
+    await chrome.storage.local.set({ accountUsageByDay });
+  }
+  return getQuotaStatus(settings);
 }
 
 export function normalizeSeriesKey(pageTitle, pageUrl) {

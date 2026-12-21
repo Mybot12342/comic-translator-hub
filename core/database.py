@@ -110,6 +110,7 @@ class Database:
                 ("thoughts_tokens", "INTEGER DEFAULT 0"),
                 ("is_manual", "INTEGER DEFAULT 0"),
                 ("manual_requests", "INTEGER DEFAULT 0"),
+                ("account_id", "TEXT DEFAULT 'default'"),
             ):
                 if col_name not in cols:
                     conn.execute(f"ALTER TABLE usage_logs ADD COLUMN {col_name} {col_def}")
@@ -304,7 +305,7 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    # --- Usage (aligned with Google AI Studio 00:00 PT reset) ---
+    # --- Usage (aligned with Google AI Studio 00:00 PT reset, per Google account) ---
     def record_usage(
         self,
         provider: str,
@@ -315,15 +316,17 @@ class Database:
         thoughts_tokens: int = 0,
         is_manual: int = 0,
         manual_requests: int = 0,
+        account_id: str = "default",
     ) -> None:
         now = datetime.now()
         pt_day = ai_studio_day_key()
+        acc = account_id or "default"
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO usage_logs
-                    (provider, model, tokens, prompt_tokens, candidates_tokens, thoughts_tokens, is_manual, manual_requests, day, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (provider, model, tokens, prompt_tokens, candidates_tokens, thoughts_tokens, is_manual, manual_requests, account_id, day, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     provider,
@@ -334,31 +337,35 @@ class Database:
                     max(0, int(thoughts_tokens)),
                     1 if is_manual else 0,
                     max(0, int(manual_requests)),
+                    acc,
                     pt_day,
                     now.strftime("%Y-%m-%d %H:%M:%S"),
                 ),
             )
 
-    def count_usage_today(self) -> int:
+    def count_usage_today(self, account_id: str = "default") -> int:
         day = ai_studio_day_key()
+        acc = account_id or "default"
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT is_manual, manual_requests FROM usage_logs WHERE day = ?",
-                (day,),
+                "SELECT is_manual, manual_requests FROM usage_logs WHERE day = ? AND COALESCE(account_id, 'default') = ?",
+                (day, acc),
             ).fetchall()
             return sum(int(r["manual_requests"] or 0) if r["is_manual"] else 1 for r in rows)
 
-    def get_tokens_today_by_model(self) -> dict[str, int]:
+    def get_tokens_today_by_model(self, account_id: str = "default") -> dict[str, int]:
         day = ai_studio_day_key()
+        acc = account_id or "default"
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT model, COALESCE(SUM(tokens), 0) AS total FROM usage_logs WHERE day = ? GROUP BY model",
-                (day,),
+                "SELECT model, COALESCE(SUM(tokens), 0) AS total FROM usage_logs WHERE day = ? AND COALESCE(account_id, 'default') = ? GROUP BY model",
+                (day, acc),
             ).fetchall()
             return {str(r["model"]): int(r["total"]) for r in rows}
 
-    def get_usage_today_by_model(self) -> dict[str, dict[str, Any]]:
+    def get_usage_today_by_model(self, account_id: str = "default") -> dict[str, dict[str, Any]]:
         day = ai_studio_day_key()
+        acc = account_id or "default"
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -371,10 +378,10 @@ class Database:
                     COALESCE(SUM(CASE WHEN is_manual = 1 THEN manual_requests ELSE 1 END), 0) AS requests,
                     MAX(is_manual) AS has_manual
                 FROM usage_logs
-                WHERE day = ?
+                WHERE day = ? AND COALESCE(account_id, 'default') = ?
                 GROUP BY model
                 """,
-                (day,),
+                (day, acc),
             ).fetchall()
             return {
                 str(r["model"]): {
@@ -388,16 +395,27 @@ class Database:
                 for r in rows
             }
 
-    def set_model_usage_override(self, provider: str, model: str, total_tokens: int, requests: int) -> None:
+    def set_model_usage_override(
+        self,
+        provider: str,
+        model: str,
+        total_tokens: int,
+        requests: int,
+        account_id: str = "default",
+    ) -> None:
         day = ai_studio_day_key()
+        acc = account_id or "default"
         with self._connect() as conn:
-            conn.execute("DELETE FROM usage_logs WHERE day = ? AND model = ?", (day, model))
+            conn.execute(
+                "DELETE FROM usage_logs WHERE day = ? AND model = ? AND COALESCE(account_id, 'default') = ?",
+                (day, model, acc),
+            )
             if total_tokens > 0 or requests > 0:
                 conn.execute(
                     """
                     INSERT INTO usage_logs
-                        (provider, model, tokens, prompt_tokens, candidates_tokens, thoughts_tokens, is_manual, manual_requests, day, created_at)
-                    VALUES (?, ?, ?, 0, 0, 0, 1, ?, ?, ?)
+                        (provider, model, tokens, prompt_tokens, candidates_tokens, thoughts_tokens, is_manual, manual_requests, account_id, day, created_at)
+                    VALUES (?, ?, ?, 0, 0, 0, 1, ?, ?, ?, ?)
                     """,
-                    (provider, model, max(0, int(total_tokens)), max(0, int(requests)), day, _now_iso()),
+                    (provider, model, max(0, int(total_tokens)), max(0, int(requests)), acc, day, _now_iso()),
                 )

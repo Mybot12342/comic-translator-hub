@@ -49,14 +49,14 @@ class MainWindow(QMainWindow):
         self.overlay = ScreenOverlaySelector(
             lambda: self.cfg,
             self._on_overlay_tokens,
-            usage_getter=self.db.get_tokens_today_by_model,
+            usage_getter=lambda: self.db.get_tokens_today_by_model(self._active_account_id()),
         )
         self.floating_bar = FloatingDesktopBar(
             self.overlay,
             lambda: self.cfg,
             self._bring_hub_to_front,
             self._on_overlay_tokens,
-            usage_getter=self.db.get_tokens_today_by_model,
+            usage_getter=lambda: self.db.get_tokens_today_by_model(self._active_account_id()),
         )
 
         central = QWidget()
@@ -141,11 +141,42 @@ class MainWindow(QMainWindow):
         self._apply_theme()
         self._update_quota_badge()
 
+    def _active_account_id(self) -> str:
+        return self.cfg.active_google_account_id or "default"
+
     def _build_ai_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(18, 18, 18, 18)
         lay.setSpacing(10)
+
+        # Google Account switcher card (multiple AI Studio accounts with separate quota counters)
+        acc_card = QFrame()
+        acc_card.setStyleSheet("background: #1E293B; border: 1px solid #334155; border-radius: 10px; padding: 10px;")
+        acc_lay = QHBoxLayout(acc_card)
+        acc_lay.setSpacing(8)
+        acc_lbl = QLabel("Tài khoản Google:")
+        acc_lbl.setStyleSheet("font-weight: bold; color: #F8FAFC; border: none;")
+        acc_lay.addWidget(acc_lbl)
+        self.account_combo = QComboBox()
+        self.account_combo.setMinimumWidth(260)
+        self.account_combo.currentIndexChanged.connect(self._on_account_combo_changed)
+        acc_lay.addWidget(self.account_combo, 1)
+
+        add_acc_btn = QPushButton("+ Thêm")
+        add_acc_btn.setStyleSheet("background: #2563EB; color: white; font-weight: bold; padding: 5px 10px; border-radius: 7px;")
+        add_acc_btn.clicked.connect(lambda: self._open_account_dialog(None))
+        acc_lay.addWidget(add_acc_btn)
+
+        edit_acc_btn = QPushButton("Sửa")
+        edit_acc_btn.clicked.connect(self._edit_active_account)
+        acc_lay.addWidget(edit_acc_btn)
+
+        del_acc_btn = QPushButton("Xóa")
+        del_acc_btn.clicked.connect(self._delete_active_account)
+        acc_lay.addWidget(del_acc_btn)
+        lay.addWidget(acc_card)
+        self._refresh_account_combo()
 
         top = QHBoxLayout()
         title = QLabel("Chọn AI dịch & Hạn mức token từng AI (giống Extension)")
@@ -236,7 +267,7 @@ class MainWindow(QMainWindow):
             "gemini-3.6-flash": "5 RPM • 250K TPM • 20 RPD",
             "gemini-3-flash": "5 RPM • 250K TPM • 20 RPD",
         }
-        usage_by_model = self.db.get_usage_today_by_model()
+        usage_by_model = self.db.get_usage_today_by_model(self._active_account_id())
         enabled = set(self.cfg.enabled_models or FREE_GEMINI_MODELS[:3])
 
         for mid, label in models:
@@ -362,9 +393,134 @@ class MainWindow(QMainWindow):
         form.addRow(btns)
 
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            self.db.set_model_usage_override(self.cfg.provider, model_id, tok_sp.value(), req_sp.value())
+            self.db.set_model_usage_override(
+                self.cfg.provider,
+                model_id,
+                tok_sp.value(),
+                req_sp.value(),
+                account_id=self._active_account_id(),
+            )
             self._rebuild_ai_rows()
             self._update_quota_badge()
+
+    def _refresh_account_combo(self) -> None:
+        if not hasattr(self, "account_combo"):
+            return
+        self.account_combo.blockSignals(True)
+        self.account_combo.clear()
+        accounts = self.cfg.google_accounts or []
+        if not accounts:
+            self.account_combo.addItem("Chưa có tài khoản Google nào", "")
+        else:
+            sel = 0
+            for idx, acc in enumerate(accounts):
+                lbl = acc.get("label") or "Tài khoản Google"
+                em = acc.get("email") or ""
+                text = f"{lbl} ({em})" if em else lbl
+                self.account_combo.addItem(text, acc.get("id", ""))
+                if acc.get("id") == self.cfg.active_google_account_id:
+                    sel = idx
+            self.account_combo.setCurrentIndex(sel)
+        self.account_combo.blockSignals(False)
+
+    def _on_account_combo_changed(self) -> None:
+        acc_id = self.account_combo.currentData()
+        if not acc_id:
+            return
+        acc = next((a for a in (self.cfg.google_accounts or []) if a.get("id") == acc_id), None)
+        if not acc:
+            return
+        self.cfg.active_google_account_id = acc_id
+        self.cfg.gemini_api_key = acc.get("api_key", "")
+        if hasattr(self, "key_edit"):
+            self.key_edit.setText(self.cfg.gemini_api_key)
+        save_config(self.cfg)
+        self._rebuild_ai_rows()
+        self._update_quota_badge()
+
+    def _open_account_dialog(self, existing: dict | None = None) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Sửa tài khoản Google" if existing else "Thêm tài khoản Google (AI Studio)")
+        form = QFormLayout(dlg)
+        lbl_edit = QLineEdit(existing.get("label", "") if existing else "")
+        lbl_edit.setPlaceholderText("Vd: Tài khoản chính, Nick phụ 2")
+        email_edit = QLineEdit(existing.get("email", "") if existing else "")
+        email_edit.setPlaceholderText("example@gmail.com")
+        key_edit = QLineEdit(existing.get("api_key", "") if existing else "")
+        key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        key_edit.setPlaceholderText("AIza... (lấy tại aistudio.google.com/apikey)")
+        form.addRow("Tên gợi nhớ:", lbl_edit)
+        form.addRow("Email Google:", email_edit)
+        form.addRow("Gemini API Key:", key_edit)
+
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        form.addRow(btns)
+
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        api_key = key_edit.text().strip()
+        if not api_key:
+            QMessageBox.warning(self, "Thiếu API Key", "Hãy nhập Gemini API Key cho tài khoản này!")
+            return
+        label = lbl_edit.text().strip() or email_edit.text().strip() or "Tài khoản Google"
+        email = email_edit.text().strip()
+
+        import time
+        accounts = list(self.cfg.google_accounts or [])
+        if existing:
+            acc_id = existing["id"]
+            for a in accounts:
+                if a.get("id") == acc_id:
+                    a["label"] = label
+                    a["email"] = email
+                    a["api_key"] = api_key
+                    break
+        else:
+            acc_id = "default" if not accounts else f"acc_{int(time.time())}"
+            accounts.append({"id": acc_id, "label": label, "email": email, "api_key": api_key})
+
+        self.cfg.google_accounts = accounts
+        self.cfg.active_google_account_id = acc_id
+        self.cfg.gemini_api_key = api_key
+        if hasattr(self, "key_edit"):
+            self.key_edit.setText(api_key)
+        save_config(self.cfg)
+        self._refresh_account_combo()
+        self._rebuild_ai_rows()
+        self._update_quota_badge()
+
+    def _edit_active_account(self) -> None:
+        acc_id = self.cfg.active_google_account_id
+        acc = next((a for a in (self.cfg.google_accounts or []) if a.get("id") == acc_id), None)
+        if not acc:
+            self._open_account_dialog(None)
+            return
+        self._open_account_dialog(acc)
+
+    def _delete_active_account(self) -> None:
+        acc_id = self.cfg.active_google_account_id
+        accounts = self.cfg.google_accounts or []
+        if not accounts or not acc_id:
+            return
+        reply = QMessageBox.question(self, "Xác nhận xóa", "Xóa tài khoản Google đang chọn khỏi danh sách?")
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        remaining = [a for a in accounts if a.get("id") != acc_id]
+        self.cfg.google_accounts = remaining
+        if remaining:
+            self.cfg.active_google_account_id = remaining[0]["id"]
+            self.cfg.gemini_api_key = remaining[0].get("api_key", "")
+        else:
+            self.cfg.active_google_account_id = ""
+            self.cfg.gemini_api_key = ""
+        if hasattr(self, "key_edit"):
+            self.key_edit.setText(self.cfg.gemini_api_key)
+        save_config(self.cfg)
+        self._refresh_account_combo()
+        self._rebuild_ai_rows()
+        self._update_quota_badge()
 
     def _enable_all_models(self) -> None:
         for cb in self._ai_checks.values():
@@ -474,7 +630,12 @@ class MainWindow(QMainWindow):
         self.activateWindow()
 
     def _on_overlay_tokens(self, tokens: int, model: str) -> None:
-        self.db.record_usage(self.cfg.provider, model or self.cfg.gemini_model, tokens)
+        self.db.record_usage(
+            self.cfg.provider,
+            model or self.cfg.gemini_model,
+            tokens,
+            account_id=self._active_account_id(),
+        )
         self._rebuild_ai_rows()
         self._update_quota_badge()
 
