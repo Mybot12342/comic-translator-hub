@@ -378,16 +378,19 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
   );
 }
 
+const _noThinkingConfigModels = new Set();
+
 async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, disableThinking = true) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
+  const useThinkingZero = disableThinking && !_noThinkingConfigModels.has(model);
   const generationConfig = {
     temperature: 0.2,
     responseMimeType: "application/json",
     maxOutputTokens: 1024
   };
-  if (disableThinking) {
-    // Turn off hidden thinking tokens -> cuts Manhwa token usage by 60-80%!
+  if (useThinkingZero) {
+    // Turn off hidden thinking tokens where supported -> cuts token usage by 60-80%
     generationConfig.thinkingConfig = { thinkingBudget: 0 };
   }
 
@@ -408,8 +411,9 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, dis
   });
 
   const text = await res.text();
-  // If a specific model doesn't support thinkingConfig, retry once without it
-  if (res.status === 400 && disableThinking && /thinking/i.test(text)) {
+  // Some models reject thinkingConfig with generic "Request contains an invalid argument." (400)
+  if (res.status === 400 && useThinkingZero) {
+    _noThinkingConfigModels.add(model);
     return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, false);
   }
   if (res.status === 429 || text.includes("RESOURCE_EXHAUSTED")) {
