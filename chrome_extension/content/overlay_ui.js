@@ -324,6 +324,42 @@
   }
 
   /**
+   * Detect whether a comic page is mostly grayscale (B&W manga) or strongly colored (e.g. Ko-fi credit banner).
+   */
+  function isColorPage(im) {
+    const sw = 48;
+    const sh = Math.max(12, Math.min(96, Math.round((im.naturalHeight / Math.max(1, im.naturalWidth)) * sw)));
+    const c = document.createElement("canvas");
+    c.width = sw;
+    c.height = sh;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(im, 0, 0, sw, sh);
+    const data = ctx.getImageData(0, 0, sw, sh).data;
+    let colorful = 0;
+    let total = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      const spread = Math.max(r, g, b) - Math.min(r, g, b);
+      total++;
+      if (spread > 28) colorful++;
+    }
+    return total > 0 && colorful / total > 0.22;
+  }
+
+  function logPageError(pageIndex, reason, model = "") {
+    sendBg({
+      type: "ADD_ERROR_LOG",
+      pageTitle: document.title,
+      pageUrl: window.location.href,
+      pageIndex,
+      reason,
+      model
+    }).catch(() => {});
+  }
+
+  /**
    * Compress & resize image sent to AI (maxWidth 1024px, JPEG 0.78) to cut Vision tokens
    * dramatically while keeping the FULL-RESOLUTION image for on-screen display & crisp text overlay.
    */
@@ -366,6 +402,18 @@
     const im = await loadImageFromDataUrl(dataUrl);
     const w = im.naturalWidth || im.width;
     const h = im.naturalHeight || im.height;
+
+    // Skip colored promo/credit pages when reading B&W manga chapters
+    if (state.settings.skipColorCreditInManga !== false && state.chapterIsGrayscale && isColorPage(im)) {
+      return {
+        fromCache: true,
+        skippedColor: true,
+        bubbles: [],
+        context_summary: prevContext,
+        imageDataUrl: dataUrl,
+        quota: state.quota
+      };
+    }
 
     if (h <= 2200 || h / Math.max(1, w) <= 2.4) {
       const aiDataUrl = compressForAI(im, 1024, 0.78);
@@ -483,6 +531,24 @@
     let warned80 = false;
     let doneCount = 0;
 
+    // Sample first few loaded pages to detect if this chapter is black-and-white manga
+    state.chapterIsGrayscale = false;
+    if (pages.length >= 3 && state.settings.skipColorCreditInManga !== false) {
+      let bwCount = 0;
+      let checked = 0;
+      for (let k = 0; k < Math.min(4, pages.length); k++) {
+        try {
+          const sampleUrl = await getPageDataUrl(pages[k].img, pages[k].url);
+          const sampleIm = await loadImageFromDataUrl(sampleUrl);
+          checked++;
+          if (!isColorPage(sampleIm)) bwCount++;
+        } catch {
+          // ignore sample error
+        }
+      }
+      state.chapterIsGrayscale = checked >= 2 && bwCount / checked >= 0.75;
+    }
+
     try {
       for (let i = 0; i < pages.length; i++) {
         if (state.cancelRequested) {
@@ -521,6 +587,7 @@
             });
           }
         } catch (pageErr) {
+          logPageError(i + 1, pageErr?.message || String(pageErr));
           if (pageErr?.quotaExceeded) {
             throw pageErr;
           }
@@ -585,6 +652,7 @@
       }
     } catch (err) {
       setStatus(`Lỗi: ${err.message}`, err.quotaExceeded ? "warn" : "error");
+      logPageError(0, err?.message || String(err));
     } finally {
       state.scanning = false;
       state.cancelRequested = false;

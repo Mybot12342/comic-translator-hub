@@ -193,27 +193,31 @@
   }
 
   function cleanActionOverlay(ctx, srcCanvas, x, y, w, h, bg) {
-    const pad = Math.max(5, Math.round(Math.min(w, h) * 0.1));
+    // Tight, subtle cleanup so speedlines/artwork stay crisp instead of a giant white smudge
+    const pad = Math.max(2, Math.round(Math.min(w, h) * 0.04));
     const rx = Math.max(0, x - pad);
     const ry = Math.max(0, y - pad);
     const rw = Math.min(srcCanvas.width - rx, w + pad * 2);
     const rh = Math.min(srcCanvas.height - ry, h + pad * 2);
 
     ctx.save();
-    drawRoundedRect(ctx, rx, ry, rw, rh, Math.min(rw, rh) * 0.24);
+    drawRoundedRect(ctx, rx, ry, rw, rh, Math.min(rw, rh) * 0.22);
     ctx.clip();
-    ctx.filter = "blur(9px)";
+    ctx.filter = "blur(5px)";
+    ctx.globalAlpha = 0.72;
     ctx.drawImage(srcCanvas, rx, ry, rw, rh, rx, ry, rw, rh);
     ctx.filter = "none";
 
+    // Soft core tint only where the text sits
     const cx = x + w / 2;
     const cy = y + h / 2;
     const fillTone = bg.luma >= 120 ? [252, 252, 252] : [18, 18, 22];
+    ctx.globalAlpha = 1;
     ctx.translate(cx, cy);
-    ctx.scale(w * 0.64, h * 0.64);
-    const grad = ctx.createRadialGradient(0, 0, 0.28, 0, 0, 1.0);
-    grad.addColorStop(0, `rgba(${fillTone[0]},${fillTone[1]},${fillTone[2]},0.92)`);
-    grad.addColorStop(0.78, `rgba(${fillTone[0]},${fillTone[1]},${fillTone[2]},0.72)`);
+    ctx.scale(w * 0.56, h * 0.56);
+    const grad = ctx.createRadialGradient(0, 0, 0.2, 0, 0, 1.0);
+    grad.addColorStop(0, `rgba(${fillTone[0]},${fillTone[1]},${fillTone[2]},0.62)`);
+    grad.addColorStop(0.7, `rgba(${fillTone[0]},${fillTone[1]},${fillTone[2]},0.34)`);
     grad.addColorStop(1, `rgba(${fillTone[0]},${fillTone[1]},${fillTone[2]},0)`);
     ctx.fillStyle = grad;
     ctx.beginPath();
@@ -299,16 +303,19 @@
     return lines.length ? lines : [text];
   }
 
-  function fitTextToBox(ctx, text, spec, maxW, maxH, globalScale = 1.0, bubbleScale = 1.0, imgW = 900) {
-    // Manga-proportioned cap so short lines like "RA LÀ VẬY..." never blow up giant
-    const pageCap = Math.max(16, Math.min(34, Math.round(imgW * 0.03)));
-    const areaEstimate = Math.round(Math.sqrt((maxW * maxH) / Math.max(10, text.length * 0.95)) * 0.78);
+  function fitTextToBox(ctx, text, spec, maxW, maxH, globalScale = 1.0, bubbleScale = 1.0, imgW = 900, isEmphasis = false) {
+    // Allow larger crisp lettering for skill/action titles (like Images 2 & 3), compact for normal bubbles
+    const capRatio = isEmphasis ? 0.044 : 0.03;
+    const capMax = isEmphasis ? 44 : 34;
+    const pageCap = Math.max(16, Math.min(capMax, Math.round(imgW * capRatio)));
+    const areaFactor = isEmphasis ? 0.96 : 0.78;
+    const areaEstimate = Math.round(Math.sqrt((maxW * maxH) / Math.max(8, text.length * 0.88)) * areaFactor);
     const startSize = Math.max(
-      10,
+      11,
       Math.min(pageCap, areaEstimate) * globalScale * bubbleScale
     );
-    const roundedStart = Math.max(10, Math.round(startSize));
-    const minSize = 9;
+    const roundedStart = Math.max(11, Math.round(startSize));
+    const minSize = isEmphasis ? 12 : 9;
 
     let best = { size: minSize, lines: [text], lineH: Math.round(minSize * spec.lineHeightRatio) };
     for (let size = roundedStart; size >= minSize; size--) {
@@ -391,12 +398,13 @@
       const spec = pickFontSpec(b, settings);
       const displayText = spec.uppercase || b.uppercase ? rawText.toLocaleUpperCase("vi-VN") : rawText;
 
-      const padX = bgType === "solid_bubble" ? box.w * 0.14 : box.w * 0.06;
-      const padY = bgType === "solid_bubble" ? box.h * 0.14 : box.h * 0.06;
+      const isEmphasis = b.style === "skill" || b.style === "action" || bgType === "action_overlay";
+      const padX = bgType === "solid_bubble" ? box.w * 0.14 : box.w * 0.03;
+      const padY = bgType === "solid_bubble" ? box.h * 0.14 : box.h * 0.03;
       const maxW = Math.max(24, box.w - padX * 2);
       const maxH = Math.max(20, box.h - padY * 2);
 
-      const fitted = fitTextToBox(ctx, displayText, spec, maxW, maxH, globalScale, Number(b.font_scale || 1.0), imgW);
+      const fitted = fitTextToBox(ctx, displayText, spec, maxW, maxH, globalScale, Number(b.font_scale || 1.0), imgW, isEmphasis);
 
       ctx.save();
       ctx.font = makeFontString(spec, fitted.size);
@@ -415,12 +423,8 @@
 
       for (const line of fitted.lines) {
         const ly = Math.round(curY);
-        if (b.style === "action" || bgType === "action_overlay") {
+        if (b.style === "action" || bgType === "action_overlay" || b.style === "skill") {
           ctx.lineWidth = Math.max(4, fitted.size * 0.24);
-          ctx.strokeStyle = strokeColor;
-          ctx.strokeText(line, cx, ly);
-        } else if (b.style === "skill") {
-          ctx.lineWidth = Math.max(2, fitted.size * 0.12);
           ctx.strokeStyle = strokeColor;
           ctx.strokeText(line, cx, ly);
         } else if (!isLightBg) {

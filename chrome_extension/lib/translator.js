@@ -44,9 +44,9 @@ Ngữ cảnh trước: ${shortCtx || "Trang đầu"}.
 Xưng hô/tên: ${glossaryLines || "Tự giữ nhất quán"}.
 
 BẮT BUỘC:
-1. 100% giá trị "text_vi" PHẢI ĐƯỢC DỊCH SANG TIẾNG VIỆT tự nhiên (ví dụ tiếng Indonesia/Anh "VR-NYA ADA DI KAMARKU" => "KÍNH VR ĐỂ TRONG PHÒNG TỚ"). TUYỆT ĐỐI KHÔNG chép lại nguyên văn tiếng nước ngoài vào "text_vi".
+1. 100% giá trị "text_vi" PHẢI ĐƯỢC DỊCH SANG TIẾNG VIỆT tự nhiên, giàu nghĩa, hợp ngữ cảnh truyện (KHÔNG dịch thô kệch từng chữ; tên chiêu thức dịch hay/gọn kiểu manga/game fantasy). TUYỆT ĐỐI KHÔNG chép lại nguyên văn tiếng nước ngoài vào "text_vi".
 2. PHÁT HIỆN HẾT mọi bong bóng thoại, suy nghĩ, tên chiêu thức, khung thuyết minh, VÀ chữ dẫn truyện viết trên nền tranh/nền tối không viền.
-3. BỎ QUA âm thanh SFX (clank, keng, clang, boom, bang, crack, swoosh, slash, thud, whoosh, tep, fidg, climb, mmngh, ドン, んっ, よじ, そわ, とっ, 두근, 콰앙, 철컹, 챙, 탁...), watermark/logo và trang credit.
+3. BỎ QUA âm thanh SFX (clank, keng, clang, boom, bang, crack, swoosh, slash, thud, whoosh, tep, fidg, climb, mmngh, ドン, んっ, よじ, そわ, とっ, 두근, 콰앙, 철컹, 챙, 탁...), watermark/logo, trang credit/donate (Ko-fi, Patreon, Discord, Master/Servant, cảm ơn ủng hộ -> trả về "bubbles":[]).
 
 Tọa độ box_2d = [ymin,xmin,ymax,xmax] thang 0..1000: BẮT BUỘC ôm trọn TOÀN BỘ khối chữ từ ký tự ngoài cùng bên trái đến ngoài cùng bên phải, trên cùng đến dưới cùng bên trong bong bóng.
 style: "dialogue" | "action" | "skill" | "narration".

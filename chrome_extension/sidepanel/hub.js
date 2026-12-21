@@ -167,6 +167,29 @@ function renderHistory(history) {
   }
 }
 
+function renderErrorLogs(errorLogs) {
+  const list = document.getElementById("error-log-list");
+  if (!list) return;
+  list.innerHTML = "";
+  if (!errorLogs || !errorLogs.length) {
+    list.innerHTML = `<div class="hint">Chưa có lỗi nào được ghi nhận.</div>`;
+    return;
+  }
+  for (const l of errorLogs.slice(0, 30)) {
+    const card = document.createElement("div");
+    card.className = "card";
+    card.style.borderColor = "#7f1d1d";
+    const pagePart = l.pageIndex ? ` • Trang ${l.pageIndex}` : "";
+    card.innerHTML = `
+      <div class="card-title" style="color:#fca5a5;"></div>
+      <div class="card-meta"></div>
+    `;
+    card.querySelector(".card-title").textContent = `${l.seriesTitle}${pagePart}`;
+    card.querySelector(".card-meta").textContent = `${l.reason} (${l.time})`;
+    list.appendChild(card);
+  }
+}
+
 function populateSettings(s) {
   currentSettings = { ...s };
   document.getElementById("set-provider").value = s.provider || "gemini";
@@ -185,6 +208,7 @@ function populateSettings(s) {
   document.getElementById("set-font-scale").value = s.fontScale || 1.0;
   document.getElementById("font-scale-val").textContent = `${Math.round((s.fontScale || 1) * 100)}%`;
   document.getElementById("set-show-fab").checked = s.showFab !== false;
+  document.getElementById("set-skip-color").checked = s.skipColorCreditInManga !== false;
   document.getElementById("set-custom-target").value = s.customFontTarget || "dialogue";
   document.getElementById("custom-font-status").textContent = s.customFontName
     ? `Đang dùng font riêng: ${s.customFontName}`
@@ -204,6 +228,7 @@ async function refreshAll() {
   renderQuota(data.quota);
   renderSeries(data.seriesLibrary);
   renderHistory(data.history);
+  renderErrorLogs(data.errorLogs);
   populateSettings(data.settings);
 }
 
@@ -260,6 +285,7 @@ document.getElementById("btn-save-settings").addEventListener("click", async () 
     defaultGenre: document.getElementById("set-genre").value,
     fontScale: parseFloat(document.getElementById("set-font-scale").value) || 1.0,
     showFab: document.getElementById("set-show-fab").checked,
+    skipColorCreditInManga: document.getElementById("set-skip-color").checked,
     customFontName: currentSettings.customFontName || "",
     customFontDataUrl: currentSettings.customFontDataUrl || "",
     customFontTarget: document.getElementById("set-custom-target").value
@@ -336,6 +362,16 @@ attachInlineConfirm(
   "Xác nhận xóa cache?",
   async () => {
     await sendBg({ type: "CLEAR_CACHE" });
+  }
+);
+
+attachInlineConfirm(
+  document.getElementById("btn-clear-logs"),
+  "Xóa log",
+  "Xác nhận xóa?",
+  async () => {
+    const resp = await sendBg({ type: "CLEAR_ERROR_LOGS" });
+    renderErrorLogs(resp.errorLogs);
   }
 );
 

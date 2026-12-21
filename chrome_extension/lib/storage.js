@@ -20,6 +20,7 @@ export const DEFAULT_SETTINGS = {
   defaultGenre: "Hành động / Fantasy",
   sourceLang: "Tự động",
   showFab: true,
+  skipColorCreditInManga: true,
   fontScale: 1.0,
   customFontName: "",
   customFontDataUrl: "",
@@ -315,4 +316,30 @@ export async function clearAllHistory(deleteAllCache = false) {
 export async function getHistory() {
   const { history = [] } = await chrome.storage.local.get("history");
   return history;
+}
+
+export async function addErrorLog({ seriesTitle, chapterTitle, pageIndex, pageUrl, reason, model = "" }) {
+  const { errorLogs = [] } = await chrome.storage.local.get("errorLogs");
+  errorLogs.unshift({
+    id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    time: new Date().toLocaleString("vi-VN"),
+    seriesTitle: String(seriesTitle || "Không rõ"),
+    chapterTitle: String(chapterTitle || ""),
+    pageIndex: pageIndex || 0,
+    pageUrl: String(pageUrl || ""),
+    reason: String(reason || "Lỗi không xác định").slice(0, 240),
+    model: String(model || "")
+  });
+  await chrome.storage.local.set({ errorLogs: errorLogs.slice(0, 80) });
+  return errorLogs.slice(0, 80);
+}
+
+export async function getErrorLogs() {
+  const { errorLogs = [] } = await chrome.storage.local.get("errorLogs");
+  return errorLogs;
+}
+
+export async function clearErrorLogs() {
+  await chrome.storage.local.set({ errorLogs: [] });
+  return [];
 }

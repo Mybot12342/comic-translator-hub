@@ -12,7 +12,7 @@
       <img src="../assets/icons/icon48.png" alt="Logo" />
       <div>
         <h1>COMIC TRANSLATOR HUB</h1>
-        <span class="subtitle">v2.2.5 • Gom chuẩn tên truyện &amp; Xóa nhanh</span>
+        <span class="subtitle">v2.2.6 • Lọc trang màu manga &amp; Log lỗi</span>
       </div>
     </div>
     <div id="quota-box" class="quota-box">
@@ -62,6 +62,14 @@
       </div>
       <p class="hint">Mở lại chap cũ từ lịch sử sẽ tự hiện bản dịch đã lưu (0 token). Có thể xóa riêng lịch sử hoặc xóa luôn bản dịch của từng chap.</p>
       <div id="history-list" class="card-list"></div>
+    </section>
+
+    <section class="section" style="margin-top:16px;">
+      <div class="sec-head">
+        <h2>Nhật ký lỗi (Log)</h2>
+        <button id="btn-clear-logs" class="btn btn-small">Xóa log</button>
+      </div>
+      <div id="error-log-list" class="card-list"></div>
     </section>
   </main>
 
@@ -149,6 +157,11 @@
       <label class="checkbox-row">
         <input id="set-show-fab" type="checkbox" />
         <span>Hiện thanh nút nổi gọn ở góc dưới trang truyện</span>
+      </label>
+
+      <label class="checkbox-row">
+        <input id="set-skip-color" type="checkbox" />
+        <span>Manga trắng đen: bỏ qua trang màu (Ko-fi / credit / giới thiệu)</span>
       </label>
 
       <h2 style="margin-top:16px;">Xem trước 3 Font đồng bộ sẵn</h2>

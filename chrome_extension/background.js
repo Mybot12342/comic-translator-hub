@@ -1,12 +1,15 @@
 import {
+  addErrorLog,
   addTokenUsage,
   clearAllHistory,
   clearAllSeries,
+  clearErrorLogs,
   clearTranslationCache,
   deleteChapterTranslationCache,
   deleteHistoryItem,
   deleteSeries,
   getCachedPage,
+  getErrorLogs,
   getHistory,
   getQuotaStatus,
   getSeriesGlossary,
@@ -127,7 +130,25 @@ async function handleMessage(msg, sender) {
       const quota = await getQuotaStatus(settings);
       const seriesLibrary = await getSeriesLibrary();
       const history = await getHistory();
-      return { settings, quota, seriesLibrary, history };
+      const errorLogs = await getErrorLogs();
+      return { settings, quota, seriesLibrary, history, errorLogs };
+    }
+
+    case "ADD_ERROR_LOG": {
+      const errorLogs = await addErrorLog({
+        seriesTitle: normalizeSeriesKey(msg.pageTitle, msg.pageUrl),
+        chapterTitle: msg.pageTitle || "",
+        pageIndex: msg.pageIndex,
+        pageUrl: msg.pageUrl,
+        reason: msg.reason,
+        model: msg.model || ""
+      });
+      return { errorLogs };
+    }
+
+    case "CLEAR_ERROR_LOGS": {
+      const errorLogs = await clearErrorLogs();
+      return { errorLogs };
     }
 
     case "SAVE_SETTINGS": {
