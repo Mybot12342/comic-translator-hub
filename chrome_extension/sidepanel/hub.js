@@ -409,6 +409,34 @@ document.getElementById("btn-save-settings").addEventListener("click", async () 
   setTimeout(() => (msg.textContent = ""), 2500);
 });
 
+document.getElementById("btn-estimate")?.addEventListener("click", async () => {
+  const box = document.getElementById("estimate-box");
+  const msg = document.getElementById("action-msg");
+  try {
+    const r = await sendToActiveTab({ type: "CMD_ESTIMATE_TOKENS" });
+    if (!r || !r.ok) {
+      msg.textContent = "Không quét được trang hiện tại để dự đoán token.";
+      return;
+    }
+    const fmt = (n) => Number(n || 0).toLocaleString("vi-VN");
+    box.style.display = "block";
+    box.className = `quota-box${r.enough ? "" : " warn"}`;
+    const statusLine = r.enough
+      ? `<span style="color:#86efac;font-weight:700;">✓ Đủ hạn mức hôm nay</span>`
+      : `<span style="color:#fde68a;font-weight:700;">⚠ Vượt hạn mức (dịch được ~${r.maxPagesFit}/${r.uncachedPages} trang)</span>`;
+    box.innerHTML = `
+      <div style="font-size:11.5px;line-height:1.5;">
+        <div><b>1 trang:</b> ~${fmt(r.avgPerPage)} token</div>
+        <div><b>Toàn chap (${r.totalPages} trang, ${r.cachedCount} cache = 0):</b> ~${fmt(r.totalEstTokens)} token</div>
+        <div><b>Còn lại hôm nay:</b> ${fmt(r.remainingQuota)} token • ${statusLine}</div>
+      </div>
+    `;
+    msg.textContent = "";
+  } catch (err) {
+    msg.textContent = err.message;
+  }
+});
+
 document.getElementById("btn-scan-all").addEventListener("click", async () => {
   const msg = document.getElementById("action-msg");
   try {

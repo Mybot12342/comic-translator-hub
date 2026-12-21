@@ -1128,6 +1128,61 @@
   setInterval(syncAllPositions, 700);
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg.type === "CMD_ESTIMATE_TOKENS") {
+      (async () => {
+        const boot = await sendBg({ type: "GET_BOOTSTRAP" }).catch(() => null);
+        const settings = boot?.settings || state.settings;
+        const quota = boot?.quota || state.quota || { usedTokens: 0, dailyTokenLimit: 750000 };
+        const { mode, pages } = window.CTHScanner.scanComicPages(
+          getSelectedLayoutMode(),
+          settings.readingOrder || "RTL"
+        );
+        const urls = pages.map((p) => p.url).filter((u) => u && !u.startsWith("blob:"));
+        const cacheResp = urls.length
+          ? await sendBg({ type: "GET_CACHED_PAGES", imageUrls: urls }).catch(() => ({ hits: {} }))
+          : { hits: {} };
+        const cacheHits = cacheResp?.hits || {};
+
+        let cachedCount = 0;
+        let totalEstTokens = 0;
+        let slicesTotal = 0;
+
+        for (const p of pages) {
+          if (cacheHits[p.url] && Array.isArray(cacheHits[p.url].bubbles)) {
+            cachedCount++;
+            continue;
+          }
+          const img = p.img;
+          const w = img.naturalWidth || img.getBoundingClientRect().width || 800;
+          const h = img.naturalHeight || img.getBoundingClientRect().height || 1200;
+          const estSlices = mode === "long_strip" && h > 2200 && h / Math.max(1, w) > 2.4 ? Math.ceil(h / 1600) : 1;
+          slicesTotal += estSlices;
+          // ~1,850 tokens per compressed 1024px JPEG comic slice (prompt + image + compact JSON output)
+          totalEstTokens += estSlices * 1850;
+        }
+
+        const uncachedPages = Math.max(0, pages.length - cachedCount);
+        const avgPerPage = uncachedPages > 0 ? Math.round(totalEstTokens / uncachedPages) : 1850;
+        const remainingQuota = Math.max(0, (quota.dailyTokenLimit || 0) - (quota.usedTokens || 0));
+        const enough = remainingQuota >= totalEstTokens;
+        const maxPagesFit = avgPerPage > 0 ? Math.floor(remainingQuota / avgPerPage) : uncachedPages;
+
+        sendResponse({
+          ok: true,
+          mode,
+          totalPages: pages.length,
+          cachedCount,
+          uncachedPages,
+          slicesTotal,
+          avgPerPage,
+          totalEstTokens,
+          remainingQuota,
+          enough,
+          maxPagesFit
+        });
+      })();
+      return true;
+    }
     if (msg.type === "CMD_SCAN_ALL") {
       stopScrollMode();
       scanFullChapter();
