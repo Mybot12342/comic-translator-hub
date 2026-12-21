@@ -41,8 +41,13 @@ function buildAutoScanPrompt({ genre, readingOrder, sourceLang, glossary, prevCo
 
   return `Bạn là chuyên gia scanlation & dịch giả truyện tranh chuyên nghiệp sang tiếng Việt.
 Hãy QUÉT TOÀN BỘ trang truyện này (Trang ${pageIndex}/${totalPages}) để:
-1. TỰ ĐỘNG PHÁT HIỆN MỌI KHUNG THOẠI và CHỮ NỔI NGOÀI KHUNG có chứa lời thoại, suy nghĩ, thuyết minh hoặc tên chiêu thức (bỏ qua watermark web nhỏ ở mép ảnh và chữ SFX quá nhỏ không mang nghĩa thoại).
-2. DỊCH TOÀN BỘ SANG TIẾNG VIỆT ĐÚNG NGỮ CẢNH theo mạch truyện xuyên suốt cả chapter.
+1. CHỈ PHÁT HIỆN VÀ DỊCH LỜI THOẠI TRUYỆN: bong bóng thoại, bóng suy nghĩ, tên chiêu thức/kỹ năng, và khung thuyết minh cốt truyện.
+2. TUYỆT ĐỐI KHÔNG DỊCH (BỎ QUA HOÀN TOÀN):
+   - Hiệu ứng âm thanh / SFX vẽ trên tranh (ví dụ: CLIMB, MMNGH, BAM, WHOOSH, んっ, よじ, ドン, 두근...).
+   - Watermark, logo trang web, chữ ký nhóm dịch ở mép/góc ảnh.
+   - Chữ trang trí nền (biển hiệu nhỏ, chữ trên áo, sách vở nền không phải lời thoại).
+   - Trang credit, trang tuyển nhân sự, trang kêu gọi Donate/Discord của nhóm dịch (nếu cả trang là trang credit/quảng cáo thì trả về "bubbles": []).
+3. DỊCH TOÀN BỘ LỜI THOẠI SANG TIẾNG VIỆT ĐÚNG NGỮ CẢNH theo mạch truyện xuyên suốt cả chapter.
 
 Thông tin ngữ cảnh:
 - Thể loại / Văn phong: ${genre}

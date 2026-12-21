@@ -1,31 +1,35 @@
 (() => {
   if (window.CTHScanner) return;
 
-  const AD_HINT_RE = /(ads|banner|logo|avatar|icon|emoji|thumb|sponsor|promo|button|badge|comment)/i;
+  const AD_HINT_RE = /(ads|banner|logo|avatar|icon|emoji|thumb|sponsor|promo|button|badge|comment|cover|recommend|related|sidebar|widget)/i;
 
-  function resolveImageUrl(img) {
-    const attrs = [
-      img.currentSrc,
-      img.src,
-      img.getAttribute("data-src"),
-      img.getAttribute("data-original"),
-      img.getAttribute("data-lazy-src"),
-      img.getAttribute("data-url")
-    ];
-    for (const candidate of attrs) {
-      if (candidate && !candidate.startsWith("data:image/gif") && !candidate.includes("loading")) {
-        try {
-          return new URL(candidate, window.location.href).href;
-        } catch {
-          return candidate;
-        }
+  const READER_SELECTORS = [
+    ".md--pages",
+    ".md--reader-pages",
+    "[class*='reader-pages']",
+    "#_imageList",
+    ".reading-content",
+    ".container-chapter-reader",
+    ".chapter-content",
+    ".page-chapter",
+    "#readerarea",
+    ".vung-doc"
+  ];
+
+  function findReaderContainer() {
+    for (const sel of READER_SELECTORS) {
+      const el = document.querySelector(sel);
+      if (el && el.querySelectorAll("img").length > 0) {
+        return el;
       }
     }
-    return "";
+    return null;
   }
 
-  function isLikelyComicPage(img) {
-    if (!img || img.closest("#cth-fab, #cth-bubble-editor, nav, header, footer")) return false;
+  function isLikelyComicPage(img, insideKnownReader = false) {
+    if (!img || img.closest("#cth-fab, #cth-bubble-editor, nav, header, footer, aside, [class*='comment'], [class*='sidebar'], [class*='recommend']")) {
+      return false;
+    }
     const style = window.getComputedStyle(img);
     if (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity) === 0) {
       return false;
@@ -34,16 +38,16 @@
     const rect = img.getBoundingClientRect();
     const w = Math.max(rect.width, img.naturalWidth || 0);
     const h = Math.max(rect.height, img.naturalHeight || 0);
-    if (w < 240 || h < 240) return false;
+    const minDim = insideKnownReader ? 200 : 380;
+    if (w < minDim || h < minDim) return false;
 
     const aspect = w / Math.max(1, h);
-    // Allow tall webtoon strips (aspect down to 0.03) and wide double spreads (up to 3.4)
-    if (aspect > 3.4 || aspect < 0.03) return false;
+    if (aspect > 2.6 || aspect < 0.03) return false;
 
     const url = resolveImageUrl(img);
     if (!url) return false;
     const meta = `${img.className || ""} ${img.id || ""} ${img.alt || ""}`;
-    if (AD_HINT_RE.test(meta) && w < 520) return false;
+    if (!insideKnownReader && AD_HINT_RE.test(meta) && w < 700) return false;
 
     return true;
   }
@@ -155,9 +159,34 @@
     }));
   }
 
+  function resolveImageUrl(img) {
+    const attrs = [
+      img.currentSrc,
+      img.src,
+      img.getAttribute("data-src"),
+      img.getAttribute("data-original"),
+      img.getAttribute("data-lazy-src"),
+      img.getAttribute("data-url")
+    ];
+    for (const candidate of attrs) {
+      if (candidate && !candidate.startsWith("data:image/gif") && !candidate.includes("loading")) {
+        if (candidate.startsWith("blob:") || candidate.startsWith("data:")) {
+          return candidate;
+        }
+        try {
+          return new URL(candidate, window.location.href).href;
+        } catch {
+          return candidate;
+        }
+      }
+    }
+    return "";
+  }
+
   function scanComicPages(layoutMode = "auto", readingOrder = "RTL") {
-    const allImgs = Array.from(document.querySelectorAll("img"));
-    const candidates = allImgs.filter(isLikelyComicPage);
+    const reader = findReaderContainer();
+    const allImgs = Array.from((reader || document).querySelectorAll("img"));
+    const candidates = allImgs.filter((img) => isLikelyComicPage(img, Boolean(reader)));
     const prelim = sortPagesForLayout(candidates, "long_strip", readingOrder);
     const resolvedMode = layoutMode === "auto" ? detectLayoutMode(prelim) : layoutMode;
     return {

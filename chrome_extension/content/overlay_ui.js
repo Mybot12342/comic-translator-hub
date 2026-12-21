@@ -272,37 +272,72 @@
     });
   }
 
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  /**
+   * Read blob: URLs (like MangaDex) or same-origin loaded images directly inside Content Script
+   * so Service Worker never fails trying to fetch page-scoped blob: URLs.
+   */
+  async function getPageDataUrl(img, url) {
+    if (url && url.startsWith("data:")) {
+      return url;
+    }
+    if (url && url.startsWith("blob:")) {
+      try {
+        const res = await fetch(url);
+        if (res.ok) {
+          const blob = await res.blob();
+          return await blobToDataUrl(blob);
+        }
+      } catch {
+        // fallback to canvas draw below
+      }
+      if (img && img.complete && img.naturalWidth > 0) {
+        const c = document.createElement("canvas");
+        c.width = img.naturalWidth;
+        c.height = img.naturalHeight;
+        c.getContext("2d").drawImage(img, 0, 0);
+        return c.toDataURL("image/jpeg", 0.92);
+      }
+    }
+    const resp = await sendBg({
+      type: "FETCH_IMAGE_BASE64",
+      imageUrl: url,
+      pageUrl: window.location.href
+    });
+    return resp.dataUrl;
+  }
+
   /**
    * For Long Strip webtoons with ultra-tall single images (>2400px & aspect >2.6),
    * slice into vertical segments so Vision AI reads small bubbles accurately, then remap coords.
    */
   async function translateTallLongStripImage({ p, rec, pageIndex, totalPages, prevContext, bypassCache }) {
-    // Check cache first via background
-    if (!bypassCache) {
+    // Check cache first via background (skip blob: URLs which change per session)
+    if (!bypassCache && p.url && !p.url.startsWith("blob:")) {
       const cacheCheck = await sendBg({ type: "GET_CACHED_PAGES", imageUrls: [p.url] });
       const cached = cacheCheck?.hits?.[p.url];
       if (cached && Array.isArray(cached.bubbles)) {
-        const imgResp = await sendBg({
-          type: "FETCH_IMAGE_BASE64",
-          imageUrl: p.url,
-          pageUrl: window.location.href
-        });
+        const dataUrl = await getPageDataUrl(p.img, p.url);
         return {
           fromCache: true,
           bubbles: cached.bubbles,
           context_summary: cached.context_summary || prevContext,
-          imageDataUrl: imgResp.dataUrl,
+          imageDataUrl: dataUrl,
           quota: state.quota
         };
       }
     }
 
-    const imgResp = await sendBg({
-      type: "FETCH_IMAGE_BASE64",
-      imageUrl: p.url,
-      pageUrl: window.location.href
-    });
-    const im = await loadImageFromDataUrl(imgResp.dataUrl);
+    const dataUrl = await getPageDataUrl(p.img, p.url);
+    const im = await loadImageFromDataUrl(dataUrl);
     const w = im.naturalWidth || im.width;
     const h = im.naturalHeight || im.height;
 
@@ -310,8 +345,8 @@
       // Normal height image -> single API call
       return sendBg({
         type: "TRANSLATE_PAGE",
-        imageUrl: p.url,
-        inlineDataUrl: imgResp.dataUrl,
+        imageUrl: p.url.startsWith("blob:") ? "" : p.url,
+        inlineDataUrl: dataUrl,
         pageTitle: document.title,
         pageUrl: window.location.href,
         pageIndex,
@@ -377,18 +412,20 @@
     }
 
     // Save merged full-strip result to cache
-    await sendBg({
-      type: "SAVE_MANUAL_EDIT",
-      imageUrl: p.url,
-      bubbles: mergedBubbles,
-      context_summary: runningCtx
-    }).catch(() => {});
+    if (p.url && !p.url.startsWith("blob:")) {
+      await sendBg({
+        type: "SAVE_MANUAL_EDIT",
+        imageUrl: p.url,
+        bubbles: mergedBubbles,
+        context_summary: runningCtx
+      }).catch(() => {});
+    }
 
     return {
       fromCache: false,
       bubbles: mergedBubbles,
       context_summary: runningCtx,
-      imageDataUrl: imgResp.dataUrl,
+      imageDataUrl: dataUrl,
       quota: latestQuota
     };
   }
@@ -429,26 +466,39 @@
         setPageBadge(rec, `Đang quét trang ${i + 1}/${pages.length}...`);
         setStatus(`[${MODE_LABELS[mode] || mode}] Đang dịch trang ${i + 1}/${pages.length}...`);
 
-        const resp =
-          mode === "long_strip"
-            ? await translateTallLongStripImage({
-                p,
-                rec,
-                pageIndex: i + 1,
-                totalPages: pages.length,
-                prevContext,
-                bypassCache
-              })
-            : await sendBg({
-                type: "TRANSLATE_PAGE",
-                imageUrl: p.url,
-                pageTitle: document.title,
-                pageUrl: window.location.href,
-                pageIndex: i + 1,
-                totalPages: pages.length,
-                prevContext,
-                bypassCache
-              });
+        let resp;
+        try {
+          if (mode === "long_strip") {
+            resp = await translateTallLongStripImage({
+              p,
+              rec,
+              pageIndex: i + 1,
+              totalPages: pages.length,
+              prevContext,
+              bypassCache
+            });
+          } else {
+            const inlineDataUrl = p.url && p.url.startsWith("blob:") ? await getPageDataUrl(p.img, p.url) : undefined;
+            resp = await sendBg({
+              type: "TRANSLATE_PAGE",
+              imageUrl: p.url.startsWith("blob:") ? "" : p.url,
+              inlineDataUrl,
+              pageTitle: document.title,
+              pageUrl: window.location.href,
+              pageIndex: i + 1,
+              totalPages: pages.length,
+              prevContext,
+              bypassCache
+            });
+          }
+        } catch (pageErr) {
+          if (pageErr?.quotaExceeded) {
+            throw pageErr;
+          }
+          setPageBadge(rec, "Bỏ qua trang lỗi");
+          console.warn("[CTH] Bỏ qua trang lỗi:", i + 1, pageErr);
+          continue;
+        }
 
         if (resp.limitReached) {
           setPageBadge(rec, "");
