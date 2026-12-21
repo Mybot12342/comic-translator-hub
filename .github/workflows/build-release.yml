@@ -44,6 +44,21 @@ jobs:
             ComicTranslatorHub-Windows.zip
           generate_release_notes: true
 
+      - name: Delete old releases & tags (keep latest 1 to save storage)
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $releases = gh release list --limit 30 --json tagName | ConvertFrom-Json
+          $currentTag = "${{ github.ref_name }}"
+          foreach ($rel in $releases) {
+            if ($rel.tagName -ne $currentTag) {
+              Write-Host "Deleting old release & tag: $($rel.tagName)"
+              gh release delete $rel.tagName --yes --cleanup-tag
+            }
+          }
+
       - name: Upload Artifacts (manual run)
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/upload-artifact@v4

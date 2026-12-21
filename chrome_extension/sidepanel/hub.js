@@ -495,4 +495,34 @@ chrome.storage.onChanged.addListener((changes) => {
   refreshAll().catch(() => {});
 });
 
+let _latestReleaseUrl = "https://github.com/Mybot12342/comic-translator-hub/releases/latest";
+
+async function checkForUpdate(manual = false) {
+  const banner = document.getElementById("update-banner");
+  const text = document.getElementById("update-text");
+  const msg = document.getElementById("save-msg");
+  try {
+    const resp = await sendBg({ type: "CHECK_UPDATE" });
+    if (resp.hasUpdate) {
+      _latestReleaseUrl = resp.releaseUrl || _latestReleaseUrl;
+      if (text) text.textContent = `Có bản mới v${resp.latestVersion} (hiện tại v${resp.currentVersion})`;
+      if (banner) banner.style.display = "block";
+      if (manual && msg) msg.textContent = `Đã có bản mới v${resp.latestVersion}!`;
+    } else if (manual && msg) {
+      msg.textContent = `✓ Bạn đang dùng bản mới nhất (v${resp.currentVersion}).`;
+    }
+  } catch {
+    if (manual && msg) msg.textContent = "Không kiểm tra được cập nhật lúc này.";
+  }
+}
+
+document.getElementById("btn-open-update")?.addEventListener("click", () => {
+  chrome.tabs.create({ url: _latestReleaseUrl });
+});
+
+document.getElementById("btn-check-update")?.addEventListener("click", () => {
+  checkForUpdate(true);
+});
+
 refreshAll();
+checkForUpdate(false);

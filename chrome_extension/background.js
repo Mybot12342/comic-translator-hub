@@ -234,6 +234,35 @@ async function handleMessage(msg, sender) {
       return { saved: true };
     }
 
+    case "CHECK_UPDATE": {
+      const currentVersion = chrome.runtime.getManifest().version;
+      const res = await fetch(
+        "https://api.github.com/repos/Mybot12342/comic-translator-hub/releases/latest",
+        { headers: { Accept: "application/vnd.github+json" } }
+      );
+      if (!res.ok) {
+        return { hasUpdate: false, currentVersion, latestVersion: currentVersion, error: `HTTP ${res.status}` };
+      }
+      const data = await res.json();
+      const latestTag = String(data.tag_name || "").replace(/^v/i, "").trim();
+      const compareVer = (a, b) => {
+        const pa = String(a).split(".").map((n) => parseInt(n, 10) || 0);
+        const pb = String(b).split(".").map((n) => parseInt(n, 10) || 0);
+        for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+          if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+        }
+        return 0;
+      };
+      const hasUpdate = Boolean(latestTag) && compareVer(latestTag, currentVersion) > 0;
+      return {
+        hasUpdate,
+        currentVersion,
+        latestVersion: latestTag || currentVersion,
+        releaseUrl: data.html_url || "https://github.com/Mybot12342/comic-translator-hub/releases/latest",
+        notes: String(data.name || data.tag_name || "")
+      };
+    }
+
     case "REPORT_PIPELINE": {
       await chrome.storage.local.set({ pipelineStatus: msg.status || null });
       return { saved: true };

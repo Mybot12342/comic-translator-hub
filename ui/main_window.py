@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from PySide6.QtCore import QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QStackedWidget,
     QVBoxLayout,
@@ -13,6 +16,7 @@ from PySide6.QtWidgets import (
 
 from core.config import AppConfig, load_config, save_config
 from core.database import Database
+from core.updater import APP_VERSION, check_for_update
 from core.usage_tracker import UsageTracker
 from ui.editor_view import EditorView
 from ui.hub_view import HubView
@@ -49,6 +53,11 @@ class MainWindow(QMainWindow):
         self.quota_label = QLabel("")
         self.quota_label.setStyleSheet("color: #94A3B8; font-size: 12px; padding: 3px 10px; border-radius: 6px;")
         tb_lay.addWidget(self.quota_label)
+
+        update_btn = QPushButton(f"Kiểm tra cập nhật (v{APP_VERSION})")
+        update_btn.setStyleSheet("background-color: #1E293B; color: #93C5FD; padding: 5px 10px; border-radius: 6px;")
+        update_btn.clicked.connect(self._check_update)
+        tb_lay.addWidget(update_btn)
 
         settings_btn = QPushButton("Cài đặt API")
         settings_btn.setStyleSheet("background-color: #1E293B; color: #E2E8F0; padding: 5px 12px; border-radius: 6px;")
@@ -130,3 +139,22 @@ class MainWindow(QMainWindow):
             self.cfg = dlg.to_config()
             save_config(self.cfg)
             self._update_quota_badge()
+
+    def _check_update(self) -> None:
+        info = check_for_update()
+        if info["has_update"]:
+            reply = QMessageBox.information(
+                self,
+                "Có bản cập nhật mới!",
+                f"Đã có phiên bản mới: v{info['latest']} (bạn đang dùng v{info['current']}).\n\n"
+                "Bấm OK để mở trang tải trực tiếp trên GitHub Releases.",
+                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
+            )
+            if reply == QMessageBox.StandardButton.Ok:
+                QDesktopServices.openUrl(QUrl(info["url"]))
+        else:
+            QMessageBox.information(
+                self,
+                "Đã là bản mới nhất",
+                f"Bạn đang dùng phiên bản mới nhất (v{info['current']}).",
+            )
