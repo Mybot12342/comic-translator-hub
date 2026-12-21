@@ -157,7 +157,8 @@ Ngữ cảnh:${shortCtx || "đầu"}. Tên:${glossaryLines || "nhất quán"}.
 Dịch bong bóng thoại, suy nghĩ, chiêu thức, thuyết minh, chữ dẫn nền tối. Bỏ SFX (clank,keng,boom,climb,ドン,んっ,두근...), watermark, credit/Ko-fi.
 r=[ymin,xmin,ymax,xmax] (0..1000, y là chiều dọc, x là chiều ngang) đặt ĐÚNG TRONG bong bóng trắng chứa chữ, không lệch ra nhân vật.
 Nếu bong bóng nối liền 2 nhánh (hình chữ Z/L/2 bầu dính nhau) -> BẮT BUỘC tách thành 2 phần tử riêng trong "b" (đọc R→L: nhánh phải trước, nhánh trái sau), mỗi phần tử chứa phần câu tương ứng. KHÔNG gộp 2 nhánh vào 1 r duy nhất.
-s: d(thoại)|a(hét/hành động)|k(chiêu thức)|n(thuyết minh). g: s(bong bóng)|o(nền tranh/tối)|n(khung vuông).
+s: d(thoại)|a(hét/hành động)|k(chiêu thức)|n(thuyết minh). g: s(bong bóng trắng viền kín)|o(chữ suy nghĩ/dẫn nổi trên nền tối/xám KHÔNG có bong bóng viền kín)|n(khung vuông).
+Lưu ý: chữ suy nghĩ nổi trên nền tối/xám (chữ trắng viền đen) BẮT BUỘC dùng "g":"o" để giữ đúng vị trí gốc.
 JSON duy nhất (dùng ' trong thoại):
 {"b":[{"r":[y1,x1,y2,x2],"s":"d","g":"s","t":"..."}],"c":"tóm tắt ngắn"}`;
 }
@@ -428,41 +429,37 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
         continue;
       }
       if (err?.isOverloaded) {
-        if (err?.isTimeout) {
-          // On timeout, don't retry the same slow model immediately — cool it briefly and rotate fast!
-          _modelCooldownUntil.set(model, Date.now() + 20000);
-          continue;
-        }
-        await sleep(1400);
-        try {
-          recordModelRequest(model);
-          return await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage);
-        } catch (retryErr) {
-          lastError = retryErr;
-          _modelCooldownUntil.set(model, Date.now() + 25000);
-          continue;
-        }
+        // Rotate immediately on 503 / timeout / network blip instead of hammering the same overloaded model
+        _modelCooldownUntil.set(model, Date.now() + (err?.isTimeout ? 22000 : 25000));
+        continue;
       }
       throw err;
     }
   }
 
-  // Pass 2: if a model is briefly cooling down (<=22s, safely under MV3 Service Worker idle cutoff), wait and retry once
-  let soonestModel = null;
-  let soonestTime = Infinity;
-  for (const model of chain) {
-    const until = _modelCooldownUntil.get(model) || 0;
-    if (until < soonestTime) {
-      soonestTime = until;
-      soonestModel = model;
+  // Pass 2: safely try up to 2 soonest-recovering models (<=22s, under MV3 idle cutoff) with full try/catch
+  const sortedByCooldown = [...chain].sort(
+    (a, b) => (_modelCooldownUntil.get(a) || 0) - (_modelCooldownUntil.get(b) || 0)
+  );
+  for (const cand of sortedByCooldown.slice(0, 2)) {
+    const until = _modelCooldownUntil.get(cand) || 0;
+    const waitMs = until - Date.now();
+    if (waitMs > 22000) break;
+    if (waitMs > 0) await sleep(Math.max(1000, waitMs));
+    try {
+      recordModelRequest(cand);
+      return await callGeminiSingle(apiKey, cand, prompt, mimeType, base64Data, singleBubble, onRawUsage);
+    } catch (retryErr) {
+      lastError = retryErr;
+      if (retryErr instanceof QuotaExceededError) {
+        _modelCooldownUntil.set(cand, Date.now() + (retryErr.retrySeconds || 65) * 1000);
+        if (retryErr.isDailyQuota) {
+          dailyExhausted.push({ model: cand, reason: retryErr.dailyReason || "Chạm RPD Google AI Studio" });
+        }
+      } else {
+        _modelCooldownUntil.set(cand, Date.now() + 25000);
+      }
     }
-  }
-
-  if (soonestModel && soonestTime - Date.now() <= 22000) {
-    const waitMs = Math.max(1200, soonestTime - Date.now());
-    await sleep(waitMs);
-    recordModelRequest(soonestModel);
-    return await callGeminiSingle(apiKey, soonestModel, prompt, mimeType, base64Data, singleBubble, onRawUsage);
   }
 
   const listStr = (triedModels.length ? triedModels : chain).join(", ");
@@ -506,7 +503,7 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
     generationConfig.mediaResolution = singleBubble ? "MEDIA_RESOLUTION_LOW" : "MEDIA_RESOLUTION_MEDIUM";
   }
 
-  const timeoutMs = isGemma ? (singleBubble ? 14000 : 22000) : singleBubble ? 15000 : 25000;
+  const timeoutMs = isGemma ? (singleBubble ? 16000 : 28000) : singleBubble ? 15000 : 25000;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -535,7 +532,9 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
       tErr.isTimeout = true;
       throw tErr;
     }
-    throw fetchErr;
+    const netErr = new TranslationError(`Lỗi mạng tạm thời (${model}): ${fetchErr?.message || "Failed to fetch"}`);
+    netErr.isOverloaded = true;
+    throw netErr;
   } finally {
     clearTimeout(timer);
   }

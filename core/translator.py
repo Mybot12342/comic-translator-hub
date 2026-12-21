@@ -379,7 +379,8 @@ def auto_detect_and_translate_page(
         f"Ngữ cảnh:{prev_context[:90] or 'đầu'}.\n"
         "Bỏ SFX (clank,keng,boom,climb,ドン,んっ,두근...), watermark, credit/Ko-fi.\n"
         "r=[y1,x1,y2,x2] (0..1000) ôm sát chữ trong bong bóng; nếu bong bóng nối liền 2 nhánh (chữ L/Z/2 bầu dính nhau) thì BẮT BUỘC tách thành 2 phần tử riêng trong \"b\".\n"
-        'JSON duy nhất: {"b":[{"r":[y1,x1,y2,x2],"g":"s","t":"..."}],"c":"tóm tắt ngắn"}'
+        'JSON duy nhất: {"b":[{"r":[y1,x1,y2,x2],"g":"s","t":"..."}],"c":"tóm tắt ngắn"}\n'
+        'Chữ suy nghĩ nổi trên nền tối/xám (không có bong bóng viền kín) BẮT BUỘC dùng "g":"o".'
     )
     raw, tokens, model = _call_gemini_pool(
         cfg, prompt, mime, img_b64, single_bubble=False, model_usage_today=model_usage_today

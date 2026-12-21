@@ -358,16 +358,23 @@
    */
   function snapBoxToWhiteBubble(srcData, imgW, imgH, rawX, rawY, rawW, rawH) {
     const baseRatio = whiteRatioInRect(srcData, imgW, imgH, rawX, rawY, rawW, rawH);
+
+    // If the box sits mostly on dark/grey artwork (<18% white), it's likely floating thought/narration text
+    // with NO closed white bubble — NEVER drag it across the panel to a bright sky! Keep it in place as overlay.
+    if (baseRatio < 0.18) {
+      return { x: rawX, y: rawY, w: rawW, h: rawH, forceOverlay: true };
+    }
+
     let bestX = rawX;
     let bestY = rawY;
     let bestScore = baseRatio;
 
-    // Only relocate if the current box is clearly off-bubble (too much dark background)
+    // Only apply a tight nudge (<= 0.45x width) when slightly off a white speech bubble
     if (baseRatio < 0.45) {
-      const maxDx = Math.min(imgW * 0.3, Math.max(rawW * 1.5, 110));
-      const maxDy = Math.min(imgH * 0.14, Math.max(rawH * 0.65, 50));
-      const stepX = Math.max(10, Math.round(rawW * 0.32));
-      const stepY = Math.max(10, Math.round(rawH * 0.25));
+      const maxDx = Math.min(imgW * 0.14, Math.max(rawW * 0.45, 36));
+      const maxDy = Math.min(imgH * 0.08, Math.max(rawH * 0.3, 24));
+      const stepX = Math.max(8, Math.round(rawW * 0.18));
+      const stepY = Math.max(8, Math.round(rawH * 0.15));
 
       for (let dy = -maxDy; dy <= maxDy; dy += stepY) {
         for (let dx = -maxDx; dx <= maxDx; dx += stepX) {
@@ -398,7 +405,7 @@
         return expanded;
       }
     }
-    return { x: bestX, y: bestY, w: rawW, h: rawH };
+    return { x: bestX, y: bestY, w: rawW, h: rawH, forceOverlay: false };
   }
 
   function expandBoxByPercent(box, pct, imgW, imgH) {
@@ -569,13 +576,17 @@
       const rawW = Math.max(20, ((xmax - xmin) / 1000) * imgW);
       const rawH = Math.max(18, ((ymax - ymin) / 1000) * imgH);
 
-      const bgType = b.bg_type || "solid_bubble";
+      let bgType = b.bg_type || "solid_bubble";
 
-      // Auto-snap solid manga bubbles if AI's box_2d drifted clearly off-bubble
+      // Auto-snap solid manga bubbles only slightly if drifted; keep dark-background thought text in place!
       let box =
         bgType === "solid_bubble"
           ? snapBoxToWhiteBubble(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH)
           : { x: rawX, y: rawY, w: rawW, h: rawH };
+
+      if (box.forceOverlay) {
+        bgType = "action_overlay";
+      }
 
       // Expand manga solid bubbles by ~12% (+6% each side) so original English letters never peek out at edges
       if (isManga && bgType === "solid_bubble") {
