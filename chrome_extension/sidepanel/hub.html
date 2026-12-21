@@ -12,7 +12,7 @@
       <img src="../assets/icons/icon48.png" alt="Logo" />
       <div>
         <h1>COMIC TRANSLATOR HUB</h1>
-        <span class="subtitle">v2.8.3 • 7 model AI miễn phí xoay vòng</span>
+        <span class="subtitle">v2.8.4 • 7 model AI miễn phí xoay vòng</span>
       </div>
     </div>
     <div id="quota-box" class="quota-box">
@@ -164,8 +164,9 @@
       </select>
 
       <div id="gemini-fields">
-        <label>Gemini API Key (miễn phí tại Google AI Studio)</label>
-        <input id="set-gemini-key" type="password" placeholder="AIza..." />
+        <div class="hint" style="margin-top:4px;margin-bottom:8px;padding:7px 9px;background:#0f172a;border:1px solid #334155;border-radius:7px;">
+          Quản lý API Key Google AI Studio trong tab <b>AI &amp; Hạn mức → Tài khoản Google</b>.
+        </div>
         <label>Gemini Model chính</label>
         <input id="set-gemini-model" type="text" list="gemini-model-presets" placeholder="gemini-3.5-flash-lite" />
         <label>Chuỗi model dự phòng miễn phí (cách nhau bằng dấu phẩy — tự xoay khi hết token/429/503)</label>

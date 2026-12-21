@@ -432,8 +432,6 @@ class MainWindow(QMainWindow):
             return
         self.cfg.active_google_account_id = acc_id
         self.cfg.gemini_api_key = acc.get("api_key", "")
-        if hasattr(self, "key_edit"):
-            self.key_edit.setText(self.cfg.gemini_api_key)
         save_config(self.cfg)
         self._rebuild_ai_rows()
         self._update_quota_badge()
@@ -484,8 +482,6 @@ class MainWindow(QMainWindow):
         self.cfg.google_accounts = accounts
         self.cfg.active_google_account_id = acc_id
         self.cfg.gemini_api_key = api_key
-        if hasattr(self, "key_edit"):
-            self.key_edit.setText(api_key)
         save_config(self.cfg)
         self._refresh_account_combo()
         self._rebuild_ai_rows()
@@ -515,8 +511,6 @@ class MainWindow(QMainWindow):
         else:
             self.cfg.active_google_account_id = ""
             self.cfg.gemini_api_key = ""
-        if hasattr(self, "key_edit"):
-            self.key_edit.setText(self.cfg.gemini_api_key)
         save_config(self.cfg)
         self._refresh_account_combo()
         self._rebuild_ai_rows()
@@ -559,9 +553,9 @@ class MainWindow(QMainWindow):
         form.setContentsMargins(20, 20, 20, 20)
         form.setSpacing(10)
 
-        self.key_edit = QLineEdit(self.cfg.gemini_api_key)
-        self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.key_edit.setPlaceholderText("Dán Gemini API Key miễn phí từ Google AI Studio")
+        key_hint = QLabel("Quản lý API Key Google AI Studio theo từng tài khoản ở tab 'AI & Hạn mức → Tài khoản Google'.")
+        key_hint.setWordWrap(True)
+        key_hint.setStyleSheet("color: #93C5FD; font-size: 11px; padding: 6px 8px; background: #0F172A; border: 1px solid #334155; border-radius: 6px;")
 
         self.comic_type_combo = QComboBox()
         for code, lbl in [("manga", "Manga (Nhật)"), ("manhwa", "Manhwa (Hàn)"), ("manhua", "Manhua (Trung)"), ("comic", "Comic (Âu Mỹ)")]:
@@ -594,7 +588,7 @@ class MainWindow(QMainWindow):
         self.font_size_spin.setRange(10, 48)
         self.font_size_spin.setValue(self.cfg.default_font_size)
 
-        form.addRow("Gemini API Key (miễn phí):", self.key_edit)
+        form.addRow("Gemini API Key:", key_hint)
         form.addRow("Loại truyện mặc định:", self.comic_type_combo)
         form.addRow("Thể loại mặc định:", self.genre_combo)
         form.addRow("Thứ tự đọc:", self.order_combo)
@@ -607,7 +601,6 @@ class MainWindow(QMainWindow):
         return w
 
     def _save_settings_tab(self) -> None:
-        self.cfg.gemini_api_key = self.key_edit.text().strip()
         self.cfg.comic_type = self.comic_type_combo.currentData()
         self.cfg.default_genre = self.genre_combo.currentText()
         self.cfg.default_reading_order = self.order_combo.currentData()
@@ -617,8 +610,8 @@ class MainWindow(QMainWindow):
 
     def _launch_overlay(self) -> None:
         if not self.cfg.gemini_api_key.strip():
-            QMessageBox.warning(self, "Thiếu API Key", "Hãy vào tab 'Cài đặt & Font' dán Gemini API Key miễn phí trước nhé!")
-            self.tabs.setCurrentWidget(self.settings_tab)
+            QMessageBox.warning(self, "Thiếu tài khoản Google", "Hãy vào tab 'AI & Hạn mức' bấm '+ Thêm' để thêm tài khoản Google & API Key AI Studio trước nhé!")
+            self.tabs.setCurrentWidget(self.ai_tab)
             return
         self.floating_bar.show()
         self.floating_bar.raise_()

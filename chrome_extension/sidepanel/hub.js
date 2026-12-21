@@ -193,7 +193,6 @@ function renderErrorLogs(errorLogs) {
 function populateSettings(s) {
   currentSettings = { ...s };
   document.getElementById("set-provider").value = s.provider || "gemini";
-  document.getElementById("set-gemini-key").value = s.geminiApiKey || "";
   document.getElementById("set-gemini-model").value = s.geminiModel || "gemini-3.5-flash-lite";
   document.getElementById("set-gemini-fallback").value =
     s.geminiFallbackModel || "gemini-helium, gemini-4-hydrogen, gemini-3.1-flash-lite";
@@ -664,7 +663,7 @@ document.getElementById("quick-genre")?.addEventListener("change", onQuickComicO
 document.getElementById("btn-save-settings").addEventListener("click", async () => {
   const next = {
     provider: document.getElementById("set-provider").value,
-    geminiApiKey: document.getElementById("set-gemini-key").value.trim(),
+    geminiApiKey: currentSettings.geminiApiKey || "",
     geminiModel: document.getElementById("set-gemini-model").value.trim() || "gemini-3.5-flash-lite",
     geminiFallbackModel:
       document.getElementById("set-gemini-fallback").value.trim() ||
