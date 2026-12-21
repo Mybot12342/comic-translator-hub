@@ -360,10 +360,27 @@
   }
 
   /**
-   * Compress & resize image sent to AI (maxWidth 1024px, JPEG 0.78) to cut Vision tokens
-   * dramatically while keeping the FULL-RESOLUTION image for on-screen display & crisp text overlay.
+   * Detect blank / solid-color Webtoon spacer slices (no edges/text) to skip at 0 tokens!
    */
-  function compressForAI(im, maxWidth = 1024, quality = 0.78) {
+  function isBlankSlice(ctx, w, h) {
+    const data = ctx.getImageData(0, 0, w, h).data;
+    let minL = 255;
+    let maxL = 0;
+    const step = Math.max(4, Math.floor((w * h) / 400)) * 4;
+    for (let i = 0; i < data.length; i += step) {
+      const l = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      if (l < minL) minL = l;
+      if (l > maxL) maxL = l;
+      if (maxL - minL > 35) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Compress & resize image sent to AI (maxWidth 768px, JPEG 0.70) to drastically cut Vision tokens
+   * while keeping the FULL-RESOLUTION image for on-screen display & crisp text overlay.
+   */
+  function compressForAI(im, maxWidth = 768, quality = 0.7) {
     const srcW = im.naturalWidth || im.width;
     const srcH = im.naturalHeight || im.height;
     const scale = srcW > maxWidth ? maxWidth / srcW : 1;
@@ -378,8 +395,8 @@
   }
 
   /**
-   * For Long Strip webtoons with ultra-tall single images (>2200px & aspect >2.4),
-   * slice into vertical segments so Vision AI reads small bubbles accurately, then remap coords.
+   * For Long Strip webtoons with ultra-tall single images (>3000px & aspect >3.0),
+   * slice into larger 2400px segments (fewer API calls!) and skip blank spacer slices.
    */
   async function translateTallLongStripImage({ p, rec, pageIndex, totalPages, prevContext, bypassCache, preferredModel = "", preloadedDataUrl = "" }) {
     // Check cache first via background (skip blob: URLs which change per session)
@@ -415,8 +432,8 @@
       };
     }
 
-    if (h <= 2200 || h / Math.max(1, w) <= 2.4) {
-      const aiDataUrl = compressForAI(im, 1024, 0.78);
+    if (h <= 3000 || h / Math.max(1, w) <= 3.0) {
+      const aiDataUrl = compressForAI(im, 768, 0.7);
       const resp = await sendBg({
         type: "TRANSLATE_PAGE",
         imageUrl: p.url.startsWith("blob:") ? "" : p.url,
@@ -432,26 +449,31 @@
       return { ...resp, imageDataUrl: dataUrl };
     }
 
-    // Slice into ~1600px tall compressed segments
-    const sliceH = 1600;
+    // Slice into ~2400px tall compressed segments (fewer calls, lower tokens!)
+    const sliceH = 2400;
     const numSlices = Math.ceil(h / sliceH);
     const mergedBubbles = [];
     let runningCtx = prevContext;
     let latestQuota = state.quota;
 
     const tmpCanvas = document.createElement("canvas");
-    const tmpCtx = tmpCanvas.getContext("2d");
+    const tmpCtx = tmpCanvas.getContext("2d", { willReadFrequently: true });
 
     for (let s = 0; s < numSlices; s++) {
       if (state.cancelRequested) break;
       const sy = s * sliceH;
       const sh = Math.min(sliceH, h - sy);
-      const dstScale = w > 1024 ? 1024 / w : 1;
+      const dstScale = w > 768 ? 768 / w : 1;
       tmpCanvas.width = Math.max(1, Math.round(w * dstScale));
       tmpCanvas.height = Math.max(1, Math.round(sh * dstScale));
       tmpCtx.clearRect(0, 0, tmpCanvas.width, tmpCanvas.height);
       tmpCtx.drawImage(im, 0, sy, w, sh, 0, 0, tmpCanvas.width, tmpCanvas.height);
-      const sliceDataUrl = tmpCanvas.toDataURL("image/jpeg", 0.78);
+
+      // Skip pure white/black Webtoon spacer strips at 0 tokens!
+      if (isBlankSlice(tmpCtx, tmpCanvas.width, tmpCanvas.height)) {
+        continue;
+      }
+      const sliceDataUrl = tmpCanvas.toDataURL("image/jpeg", 0.7);
 
       setPageBadge(rec, `Đang dịch lát ${s + 1}/${numSlices} (Trang ${pageIndex}/${totalPages})...`);
       setStatus(`Long Strip: đang dịch lát ${s + 1}/${numSlices} của trang ${pageIndex}/${totalPages}...`);
@@ -743,7 +765,7 @@
                 preloadedDataUrl: it.dataUrl
               });
             } else {
-              const aiDataUrl = compressForAI(it.im, 1024, 0.78);
+              const aiDataUrl = compressForAI(it.im, 768, 0.7);
               const r = await sendBg({
                 type: "TRANSLATE_PAGE",
                 imageUrl: p.url.startsWith("blob:") ? "" : p.url,
@@ -887,11 +909,90 @@
     return state.settings.layoutMode || "auto";
   }
 
+  function computeEstimate(pages, mode, quota, cacheHits = {}) {
+    let cachedCount = 0;
+    let totalEstTokens = 0;
+    let slicesTotal = 0;
+    for (const p of pages) {
+      if (cacheHits[p.url] && Array.isArray(cacheHits[p.url].bubbles)) {
+        cachedCount++;
+        continue;
+      }
+      const img = p.img;
+      const w = img.naturalWidth || img.getBoundingClientRect().width || 800;
+      const h = img.naturalHeight || img.getBoundingClientRect().height || 1200;
+      const estSlices = mode === "long_strip" && h > 3000 && h / Math.max(1, w) > 3.0 ? Math.ceil(h / 2400) : 1;
+      slicesTotal += estSlices;
+      // With thinkingBudget=0 + 768px JPEG 0.70 + compact JSON: ~780 tokens per slice
+      totalEstTokens += estSlices * 780;
+    }
+    const uncachedPages = Math.max(0, pages.length - cachedCount);
+    const avgPerPage = uncachedPages > 0 ? Math.round(totalEstTokens / uncachedPages) : 780;
+    const remainingQuota = Math.max(0, (quota?.dailyTokenLimit || 0) - (quota?.usedTokens || 0));
+    const enough = remainingQuota >= totalEstTokens;
+    const maxPagesFit = avgPerPage > 0 ? Math.floor(remainingQuota / avgPerPage) : uncachedPages;
+    return {
+      totalPages: pages.length,
+      cachedCount,
+      uncachedPages,
+      slicesTotal,
+      avgPerPage,
+      totalEstTokens,
+      remainingQuota,
+      enough,
+      maxPagesFit
+    };
+  }
+
+  function showPreTranslateModal(est) {
+    return new Promise((resolve) => {
+      const old = document.getElementById("cth-confirm-backdrop");
+      if (old) old.remove();
+
+      const fmt = (n) => Number(n || 0).toLocaleString("vi-VN");
+      const backdrop = document.createElement("div");
+      backdrop.id = "cth-confirm-backdrop";
+      const statusHtml = est.enough
+        ? `<span style="color:#86efac;font-weight:700;">✓ Đủ hạn mức hôm nay</span>`
+        : `<span style="color:#fde68a;font-weight:700;">⚠ Vượt hạn mức (đủ khoảng ${est.maxPagesFit}/${est.uncachedPages} trang)</span>`;
+
+      backdrop.innerHTML = `
+        <div id="cth-confirm-modal">
+          <h3>📊 Dự đoán token trước khi dịch</h3>
+          <div class="cth-est-card">
+            <div>• <b>Dịch toàn truyện (${est.totalPages} trang, ${est.cachedCount} cache = 0):</b> ~<b>${fmt(est.totalEstTokens)}</b> token</div>
+            <div>• <b>Trung bình 1 trang:</b> ~${fmt(est.avgPerPage)} token</div>
+            <div>• <b>Dịch từng khung riêng:</b> ~350 token / khung</div>
+            <div style="margin-top:4px;">• <b>Còn lại hôm nay:</b> ${fmt(est.remainingQuota)} token — ${statusHtml}</div>
+          </div>
+          <div class="cth-est-actions">
+            <button class="cth-btn cth-btn-primary" id="cth-cfm-all">⚡ Dịch toàn truyện (~${fmt(est.totalEstTokens)} token)</button>
+            <button class="cth-btn" id="cth-cfm-single">⌖ Chuyển sang Dịch từng khung (~350/khung)</button>
+            <button class="cth-btn" id="cth-cfm-cancel" style="background:#334155;">Hủy</button>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(backdrop);
+
+      const close = (choice) => {
+        backdrop.remove();
+        resolve(choice);
+      };
+      backdrop.querySelector("#cth-cfm-all").addEventListener("click", () => close("all"));
+      backdrop.querySelector("#cth-cfm-single").addEventListener("click", () => close("bubble"));
+      backdrop.querySelector("#cth-cfm-cancel").addEventListener("click", () => close("cancel"));
+      backdrop.addEventListener("click", (e) => {
+        if (e.target === backdrop) close("cancel");
+      });
+    });
+  }
+
   async function scanFullChapter() {
     mountFab();
     try {
       const boot = await sendBg({ type: "GET_BOOTSTRAP" });
       state.settings = boot.settings;
+      state.quota = boot.quota;
       const layoutMode = getSelectedLayoutMode();
       const readingOrder = state.settings.readingOrder || "RTL";
 
@@ -899,6 +1000,30 @@
       const { mode, pages } = await window.CTHScanner.triggerLazyLoadAll(layoutMode, readingOrder, (pct) => {
         setStatus(`Đang quét danh sách ảnh (${MODE_LABELS[layoutMode] || layoutMode})... ${pct}%`);
       });
+
+      // If chapter already cached, restore immediately without asking
+      const chapCacheResp = await sendBg({ type: "GET_CHAPTER_CACHE", pageUrl: window.location.href }).catch(() => null);
+      const hasChapCache = Boolean(
+        chapCacheResp?.entry?.pagesByIndex && Object.keys(chapCacheResp.entry.pagesByIndex).length > 0
+      );
+
+      if (!hasChapCache && pages.length > 0) {
+        const urls = pages.map((p) => p.url).filter((u) => u && !u.startsWith("blob:"));
+        const cacheResp = urls.length
+          ? await sendBg({ type: "GET_CACHED_PAGES", imageUrls: urls }).catch(() => ({ hits: {} }))
+          : { hits: {} };
+        const est = computeEstimate(pages, mode, state.quota, cacheResp?.hits || {});
+        const choice = await showPreTranslateModal(est);
+        if (choice === "cancel") {
+          setStatus("Đã hủy dịch.");
+          return;
+        }
+        if (choice === "bubble") {
+          toggleScrollMode();
+          return;
+        }
+      }
+
       setStatus(`[${MODE_LABELS[mode] || mode}] Tìm thấy ${pages.length} trang. Bắt đầu dịch...`);
       await translatePagesList(pages, { mode });
     } catch (err) {
@@ -1316,43 +1441,8 @@
           : { hits: {} };
         const cacheHits = cacheResp?.hits || {};
 
-        let cachedCount = 0;
-        let totalEstTokens = 0;
-        let slicesTotal = 0;
-
-        for (const p of pages) {
-          if (cacheHits[p.url] && Array.isArray(cacheHits[p.url].bubbles)) {
-            cachedCount++;
-            continue;
-          }
-          const img = p.img;
-          const w = img.naturalWidth || img.getBoundingClientRect().width || 800;
-          const h = img.naturalHeight || img.getBoundingClientRect().height || 1200;
-          const estSlices = mode === "long_strip" && h > 2200 && h / Math.max(1, w) > 2.4 ? Math.ceil(h / 1600) : 1;
-          slicesTotal += estSlices;
-          // ~1,850 tokens per compressed 1024px JPEG comic slice (prompt + image + compact JSON output)
-          totalEstTokens += estSlices * 1850;
-        }
-
-        const uncachedPages = Math.max(0, pages.length - cachedCount);
-        const avgPerPage = uncachedPages > 0 ? Math.round(totalEstTokens / uncachedPages) : 1850;
-        const remainingQuota = Math.max(0, (quota.dailyTokenLimit || 0) - (quota.usedTokens || 0));
-        const enough = remainingQuota >= totalEstTokens;
-        const maxPagesFit = avgPerPage > 0 ? Math.floor(remainingQuota / avgPerPage) : uncachedPages;
-
-        sendResponse({
-          ok: true,
-          mode,
-          totalPages: pages.length,
-          cachedCount,
-          uncachedPages,
-          slicesTotal,
-          avgPerPage,
-          totalEstTokens,
-          remainingQuota,
-          enough,
-          maxPagesFit
-        });
+        const est = computeEstimate(pages, mode, quota, cacheHits);
+        sendResponse({ ok: true, mode, ...est });
       })();
       return true;
     }

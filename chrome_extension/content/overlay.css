@@ -125,6 +125,51 @@
   border-radius: 4px;
 }
 
+/* Pre-translation Token Estimate Modal */
+#cth-confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483646;
+  background: rgba(2, 6, 23, 0.65);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: "Segoe UI", system-ui, sans-serif;
+}
+
+#cth-confirm-modal {
+  width: 360px;
+  max-width: 92vw;
+  background: #0f172a;
+  color: #f8fafc;
+  border: 1px solid #3b82f6;
+  border-radius: 14px;
+  padding: 16px;
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.65);
+}
+
+#cth-confirm-modal h3 {
+  margin: 0 0 8px;
+  font-size: 15px;
+  color: #60a5fa;
+}
+
+#cth-confirm-modal .cth-est-card {
+  background: #1e293b;
+  border: 1px solid #334155;
+  border-radius: 9px;
+  padding: 10px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  margin-bottom: 12px;
+}
+
+#cth-confirm-modal .cth-est-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
 .cth-status-bar {
   margin-top: 6px;
   background: rgba(15, 23, 42, 0.95);
