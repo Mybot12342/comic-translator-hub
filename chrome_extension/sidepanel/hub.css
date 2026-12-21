@@ -420,8 +420,44 @@ input[type="range"] {
 .ai-breakdown {
   font-size: 10.5px;
   color: #94a3b8;
-  margin-top: 5px;
+  margin-top: 6px;
   line-height: 1.45;
+}
+
+.ai-studio-grid {
+  display: grid;
+  grid-template-columns: 1fr 1.15fr 1.15fr;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 7px 8px;
+  background: #0f172a;
+  border: 1px solid #1e293b;
+  border-radius: 8px;
+}
+
+.ai-metric-col {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ai-metric-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 10.5px;
+  color: #cbd5e1;
+}
+
+.ai-metric-lbl {
+  color: #94a3b8;
+  font-weight: 600;
+  font-size: 10px;
+}
+
+.ai-metric-val {
+  font-weight: 700;
+  color: #f8fafc;
 }
 
 .ai-sync-toggle {

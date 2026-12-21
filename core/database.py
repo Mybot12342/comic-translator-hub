@@ -363,9 +363,25 @@ class Database:
             ).fetchall()
             return {str(r["model"]): int(r["total"]) for r in rows}
 
+    def get_rpd_today_by_model(self, account_id: str = "default") -> dict[str, int]:
+        day = ai_studio_day_key()
+        acc = account_id or "default"
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT model, COALESCE(SUM(CASE WHEN is_manual = 1 THEN manual_requests ELSE 1 END), 0) AS reqs
+                FROM usage_logs
+                WHERE day = ? AND COALESCE(account_id, 'default') = ?
+                GROUP BY model
+                """,
+                (day, acc),
+            ).fetchall()
+            return {str(r["model"]): int(r["reqs"]) for r in rows}
+
     def get_usage_today_by_model(self, account_id: str = "default") -> dict[str, dict[str, Any]]:
         day = ai_studio_day_key()
         acc = account_id or "default"
+        cutoff_60s = (datetime.now() - timedelta(seconds=60)).strftime("%Y-%m-%d %H:%M:%S")
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -376,12 +392,14 @@ class Database:
                     COALESCE(SUM(candidates_tokens), 0) AS candidates,
                     COALESCE(SUM(thoughts_tokens), 0) AS thoughts,
                     COALESCE(SUM(CASE WHEN is_manual = 1 THEN manual_requests ELSE 1 END), 0) AS requests,
+                    COALESCE(SUM(CASE WHEN is_manual = 0 AND created_at >= ? THEN 1 ELSE 0 END), 0) AS rpm_60s,
+                    COALESCE(SUM(CASE WHEN is_manual = 0 AND created_at >= ? THEN tokens ELSE 0 END), 0) AS tpm_60s,
                     MAX(is_manual) AS has_manual
                 FROM usage_logs
                 WHERE day = ? AND COALESCE(account_id, 'default') = ?
                 GROUP BY model
                 """,
-                (day, acc),
+                (cutoff_60s, cutoff_60s, day, acc),
             ).fetchall()
             return {
                 str(r["model"]): {
@@ -390,6 +408,8 @@ class Database:
                     "candidates": int(r["candidates"]),
                     "thoughts": int(r["thoughts"]),
                     "requests": int(r["requests"]),
+                    "rpm": int(r["rpm_60s"]),
+                    "tpm": int(r["tpm_60s"]),
                     "is_manual": bool(r["has_manual"]),
                 }
                 for r in rows

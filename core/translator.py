@@ -11,7 +11,7 @@ from typing import Any
 import requests
 from PIL import Image
 
-from core.config import AppConfig, FREE_GEMINI_MODELS
+from core.config import AppConfig, DEFAULT_MODEL_RPD_LIMITS, FREE_GEMINI_MODELS
 
 
 class QuotaExceededError(RuntimeError):
@@ -253,12 +253,21 @@ def _call_gemini_pool(cfg: AppConfig, prompt: str, mime: str, img_b64: str, sing
         if m and m not in ordered_enabled:
             ordered_enabled.append(m)
     base_chain = list(dict.fromkeys([*ordered_enabled, cfg.gemini_model, *FREE_GEMINI_MODELS]))
-    limits = cfg.model_token_limits or {}
+    rpd_limits = {**DEFAULT_MODEL_RPD_LIMITS, **(cfg.model_rpd_limits or {})}
     usage = model_usage_today or {}
 
-    # Prioritize models strictly below 90% of their daily token limit to avoid 429
-    under_90 = [m for m in base_chain if m and (usage.get(m, 0) / max(1000, limits.get(m, 250000))) < 0.90]
-    between_90_100 = [m for m in base_chain if m and m not in under_90 and (usage.get(m, 0) / max(1000, limits.get(m, 250000))) < 1.0]
+    def _default_rpd(m: str) -> int:
+        return 14400 if m.startswith("gemma-4-") else (500 if "flash-lite" in m else 20)
+
+    # Prioritize models strictly below 90% of their daily RPD limit (matches Google AI Studio!)
+    under_90 = [
+        m for m in base_chain if m and (usage.get(m, 0) / max(1, rpd_limits.get(m, _default_rpd(m)))) < 0.90
+    ]
+    between_90_100 = [
+        m
+        for m in base_chain
+        if m and m not in under_90 and (usage.get(m, 0) / max(1, rpd_limits.get(m, _default_rpd(m)))) < 1.0
+    ]
     chain = under_90 + between_90_100 if (under_90 or between_90_100) else base_chain
 
     last_err: Exception | None = None
@@ -419,13 +428,13 @@ def translate_page_bubbles(
     glossary: list[dict[str, str]] | None = None,
     prev_context: str = "",
     model_usage_today: dict[str, int] | None = None,
-) -> tuple[list[dict[str, Any]], str]:
+) -> tuple[list[dict[str, Any]], str, int, str]:
     """Translate manually drawn bubbles or auto-detect if none drawn."""
     if not bubbles:
-        detected, summary, _, _ = auto_detect_and_translate_page(
+        detected, summary, tokens, used_model = auto_detect_and_translate_page(
             cfg, image_path, genre, reading_order, prev_context, model_usage_today=model_usage_today
         )
-        return detected, summary
+        return detected, summary, tokens, used_model
 
     ordered = sort_bubbles_reading_order([dict(b) for b in bubbles], reading_order)
     mime, img_b64, _, _ = _compress_image_to_base64(image_path=image_path, max_width=768, quality=72)
@@ -436,7 +445,7 @@ def translate_page_bubbles(
         'Trả DUY NHẤT JSON: {"items":[{"id":"...","text_vi":"..."}],"context_summary":"1 câu ngắn"}\n'
         f"Khung: {json.dumps(bubble_desc, ensure_ascii=False)}"
     )
-    raw, _, _ = _call_gemini_pool(
+    raw, tokens, used_model = _call_gemini_pool(
         cfg, prompt, mime, img_b64, single_bubble=False, model_usage_today=model_usage_today
     )
     parsed = _extract_json_object(raw)
@@ -445,4 +454,4 @@ def translate_page_bubbles(
         it = items_by_id.get(str(b["id"]))
         if it and it.get("text_vi"):
             b["text_vi"] = str(it["text_vi"]).strip()
-    return ordered, str(parsed.get("context_summary") or prev_context).strip()
+    return ordered, str(parsed.get("context_summary") or prev_context).strip(), tokens, used_model

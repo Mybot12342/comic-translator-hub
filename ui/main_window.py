@@ -49,14 +49,14 @@ class MainWindow(QMainWindow):
         self.overlay = ScreenOverlaySelector(
             lambda: self.cfg,
             self._on_overlay_tokens,
-            usage_getter=lambda: self.db.get_tokens_today_by_model(self._active_account_id()),
+            usage_getter=lambda: self.db.get_rpd_today_by_model(self._active_account_id()),
         )
         self.floating_bar = FloatingDesktopBar(
             self.overlay,
             lambda: self.cfg,
             self._bring_hub_to_front,
             self._on_overlay_tokens,
-            usage_getter=lambda: self.db.get_tokens_today_by_model(self._active_account_id()),
+            usage_getter=lambda: self.db.get_rpd_today_by_model(self._active_account_id()),
         )
 
         central = QWidget()
@@ -275,20 +275,19 @@ class MainWindow(QMainWindow):
             cand_t = int(u.get("candidates", 0))
             thought_t = int(u.get("thoughts", 0))
             reqs = int(u.get("requests", 0))
-            is_manual = bool(u.get("is_manual", False))
+            rpm_60s = int(u.get("rpm", 0))
+            tpm_60s = int(u.get("tpm", 0))
 
+            default_rpm = 30 if mid.startswith("gemma-4-") else (15 if "flash-lite" in mid else 5)
             default_limit = DEFAULT_MODEL_LIMITS.get(mid, 16000 if mid.startswith("gemma-4-") else 250000)
             limit = max(1000, int((self.cfg.model_token_limits or {}).get(mid, default_limit)))
             default_rpd = DEFAULT_MODEL_RPD_LIMITS.get(
                 mid, 14400 if mid.startswith("gemma-4-") else (500 if "flash-lite" in mid else 20)
             )
             rpd_limit = max(1, int((self.cfg.model_rpd_limits or {}).get(mid, default_rpd)))
-            pct = min(100, int(round((used / limit) * 100)))
-            is_reached = used >= limit or reqs >= rpd_limit
-            is_warn = (not is_reached) and (
-                pct >= int(self.cfg.warn_threshold_percent or 80)
-                or reqs >= int(rpd_limit * int(self.cfg.warn_threshold_percent or 80) / 100)
-            )
+            pct = min(100, int(round((reqs / rpd_limit) * 100)))
+            is_reached = reqs >= rpd_limit
+            is_warn = (not is_reached) and pct >= int(self.cfg.warn_threshold_percent or 80)
 
             card = QFrame()
             card.setStyleSheet("background: #1E293B; border: 1px solid #334155; border-radius: 10px; padding: 10px;")
@@ -327,17 +326,17 @@ class MainWindow(QMainWindow):
             card_lay.addLayout(head)
 
             lim_row = QHBoxLayout()
-            lim_lbl = QLabel("Token/ngày:")
+            lim_lbl = QLabel("TPM (phút):")
             lim_lbl.setStyleSheet("color: #94A3B8; font-size: 11px; border: none;")
             lim_row.addWidget(lim_lbl)
             sp = QSpinBox()
             sp.setRange(1000, 50_000_000)
-            sp.setSingleStep(50000)
+            sp.setSingleStep(1000)
             sp.setValue(limit)
             sp.setFixedWidth(115)
             lim_row.addWidget(sp)
 
-            rpd_lbl = QLabel("RPD:")
+            rpd_lbl = QLabel("RPD (ngày):")
             rpd_lbl.setStyleSheet("color: #94A3B8; font-size: 11px; border: none;")
             lim_row.addWidget(rpd_lbl)
             rpd_sp = QSpinBox()
@@ -354,17 +353,17 @@ class MainWindow(QMainWindow):
             lim_row.addWidget(sync_btn)
             card_lay.addLayout(lim_row)
 
-            if is_manual:
-                detail_txt = f"RPD: {reqs}/{rpd_limit} • đã đồng bộ tay từ AI Studio"
-            else:
-                detail_txt = f"In: {prompt_t:,} • Out: {cand_t:,} • Thought: {thought_t:,}  |  RPD: {reqs}/{rpd_limit}"
+            detail_txt = (
+                f"RPM: {rpm_60s}/{default_rpm}  |  TPM(60s): {tpm_60s:,}/{limit:,}  |  "
+                f"Token hôm nay: {used:,} (In: {prompt_t:,} • Out: {cand_t:,} • Thought: {thought_t:,})"
+            )
             detail_lbl = QLabel(detail_txt)
             detail_lbl.setStyleSheet("color: #94A3B8; font-size: 11px; border: none;")
             card_lay.addWidget(detail_lbl)
 
-            status_txt = " ⛔ Đã hết" if is_reached else (" ⚠ Sắp hết" if is_warn else "")
+            status_txt = " ⛔ Đã hết RPD" if is_reached else (" ⚠ Sắp hết RPD" if is_warn else "")
             meta_row = QHBoxLayout()
-            used_lbl = QLabel(f"Total: {used:,} / {limit:,}{status_txt}")
+            used_lbl = QLabel(f"RPD hôm nay (PT): {reqs:,} / {rpd_limit:,}{status_txt}")
             used_lbl.setStyleSheet("color: #CBD5E1; font-size: 11px; border: none;")
             pct_lbl = QLabel(f"{pct}%")
             pct_lbl.setStyleSheet("color: #CBD5E1; font-size: 11px; border: none;")

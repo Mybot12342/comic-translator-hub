@@ -440,16 +440,18 @@ async function handleMessage(msg, sender) {
         ? await fetchImageAsBase64(inlineDataUrl)
         : await fetchImageAsBase64(imageUrl, refUrl);
 
-      // 4. Proactively skip models that already used >= 90% of their daily token quota to avoid 429
+      // 4. Proactively skip models whose daily RPD >= 90% or whose 60-second RPM/TPM window is currently full
       const modelQuotasList = Object.values(quotaBefore.modelQuotas || {});
       const exhaustedModels = new Set(
         modelQuotasList
-          .filter((mq) => mq.isReached || mq.percent >= 90)
+          .filter((mq) => mq.isReached || mq.rpdPercent >= 90 || mq.isMinuteBusy)
           .map((mq) => mq.model)
       );
-      // If EVERY model is >= 90% (but not yet 100%), still allow using the remaining <100% ones
-      const hasAnyBelow90 = modelQuotasList.some((mq) => !mq.isReached && mq.percent < 90);
-      if (!hasAnyBelow90) {
+      // If EVERY model is >= 90% RPD / minute-busy (but not yet 100% daily RPD), still allow trying non-reached ones
+      const hasAnyAvailable = modelQuotasList.some(
+        (mq) => !mq.isReached && mq.rpdPercent < 90 && !mq.isMinuteBusy
+      );
+      if (!hasAnyAvailable) {
         for (const mq of modelQuotasList) {
           if (!mq.isReached) exhaustedModels.delete(mq.model);
         }

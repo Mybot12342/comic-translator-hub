@@ -399,7 +399,8 @@ class EditorView(QWidget):
         self.translate_btn.setEnabled(False)
         self.translate_btn.setText("Đang quét & dịch...")
         try:
-            translated_bubbles, new_summary = translate_page_bubbles(
+            account_id = cfg.active_google_account_id or "default"
+            translated_bubbles, new_summary, tokens, used_model = translate_page_bubbles(
                 cfg=cfg,
                 image_path=self.current_image_path,
                 bubbles=self.bubbles,
@@ -408,11 +409,11 @@ class EditorView(QWidget):
                 source_lang=self.current_series.get("source_lang", "Tự động"),
                 glossary=glossary,
                 prev_context=self._get_prev_page_context(),
-                model_usage_today=self.db.get_tokens_today_by_model(cfg.active_google_account_id or "default"),
+                model_usage_today=self.db.get_rpd_today_by_model(account_id),
             )
             self.bubbles[:] = translated_bubbles
             self.context_edit.setPlainText(new_summary)
-            self.tracker.record(cfg)
+            self.db.record_usage(cfg.provider, used_model, tokens, account_id=account_id)
             self._save_current_page(context_summary=new_summary, translated=True)
             self.db.log_history(int(self.current_series["id"]), self.current_chapter_id, "Dịch 1 trang")
             self.canvas.refresh_bubbles()
@@ -450,7 +451,7 @@ class EditorView(QWidget):
         errors = 0
 
         account_id = cfg.active_google_account_id or "default"
-        model_usage_today = self.db.get_tokens_today_by_model(account_id)
+        model_usage_today = self.db.get_rpd_today_by_model(account_id)
 
         try:
             workers = min(3, max(1, len(cfg.enabled_models or [])), len(pending))

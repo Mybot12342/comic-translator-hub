@@ -30,18 +30,19 @@ function renderQuota(quota) {
   const pct = document.getElementById("quota-pct");
   const fill = document.getElementById("quota-fill");
 
-  const used = Number(quota.usedTokens || 0).toLocaleString("vi-VN");
-  const limit = Number(quota.dailyTokenLimit || 250000).toLocaleString("vi-VN");
+  const usedReqs = Number(quota.usedRequests || 0).toLocaleString("vi-VN");
+  const rpdLimit = Number(quota.dailyRpdLimit || 14400).toLocaleString("vi-VN");
+  const usedTok = Number(quota.usedTokens || 0).toLocaleString("vi-VN");
 
   box.className = "quota-box";
   if (quota.isReached) {
     box.classList.add("reached");
-    label.textContent = `⛔ Đã hết hạn mức token (đã khóa): ${used} / ${limit}`;
+    label.textContent = `⛔ Đã hết RPD hôm nay: ${usedReqs} / ${rpdLimit} lượt (${usedTok} tok)`;
   } else if (quota.isWarning) {
     box.classList.add("warn");
-    label.textContent = `⚠ Sắp hết token: ${used} / ${limit}`;
+    label.textContent = `⚠ Sắp hết RPD: ${usedReqs} / ${rpdLimit} lượt (${usedTok} tok)`;
   } else {
-    label.textContent = `Token hôm nay: ${used} / ${limit}`;
+    label.textContent = `Hôm nay (PT): ${usedReqs} / ${rpdLimit} RPD • ${usedTok} tok`;
   }
   pct.textContent = `${quota.percent}%`;
   fill.style.width = `${quota.percent}%`;
@@ -297,14 +298,68 @@ function buildModelDisplayList(settings = currentSettings) {
   return ordered;
 }
 
-function renderAiModelsTab(settings, quota) {
+function formatAiStudioShort(n) {
+  const v = Number(n || 0);
+  if (v >= 1000000) return `${+(v / 1000000).toFixed(2)}M`;
+  if (v >= 1000) return `${+(v / 1000).toFixed(v >= 10000 ? 1 : 2)}K`;
+  return String(Math.round(v));
+}
+
+function updateAiModelsLiveInPlace(quota) {
   const list = document.getElementById("ai-model-list");
-  if (!list) return;
+  if (!list || !quota?.modelQuotas) return false;
+  const cards = list.querySelectorAll(".ai-card[data-model-card]");
+  if (!cards.length) return false;
+  const fmt = (n) => Number(n || 0).toLocaleString("vi-VN");
+
   const resetBanner = document.getElementById("ai-reset-banner");
   if (resetBanner && quota?.day) {
     resetBanner.innerHTML =
-      `Chu kỳ ngày AI Studio: <b>${quota.day} (PT)</b> • tự reset lúc <b>${quota.resetHourLocal || "15:00"} giờ VN</b> • Tổng: <b>${Number(quota.usedRequests || 0)}</b> lượt gọi.<br/>` +
-      `<span style="color:#94a3b8;">Đếm thật từ <b>usageMetadata</b> (Input/Output/Thought/Total) + <b>RPD</b> + <b>TPM 60s</b>. Nếu dùng chung key bên ngoài, bấm <b>Đồng bộ tay</b>.</span>`;
+      `Chu kỳ ngày AI Studio: <b>${quota.day} (PT)</b> • reset lúc <b>${quota.resetHourLocal || "15:00"} giờ VN</b> • Tổng: <b>${fmt(quota.usedRequests)}</b> RPD.<br/>` +
+      `<span style="color:#94a3b8;">Hiển thị đúng 3 cột của Google AI Studio: <b>RPM (60s)</b> • <b>TPM (60s)</b> • <b>RPD (ngày)</b>.</span>`;
+  }
+
+  cards.forEach((card) => {
+    const mid = card.dataset.modelCard;
+    const mq = quota.modelQuotas[mid];
+    if (!mq) return;
+    const rpmVal = card.querySelector(".live-rpm-val");
+    const rpmBar = card.querySelector(".live-rpm-bar");
+    const tpmVal = card.querySelector(".live-tpm-val");
+    const tpmBar = card.querySelector(".live-tpm-bar");
+    const rpdVal = card.querySelector(".live-rpd-val");
+    const rpdBar = card.querySelector(".live-rpd-bar");
+    const tokLine = card.querySelector(".live-tok-line");
+    if (rpmVal) rpmVal.textContent = `${mq.rpmUsed || 0} / ${mq.rpmLimit || 30}`;
+    if (rpmBar) rpmBar.style.width = `${mq.rpmPercent || 0}%`;
+    if (tpmVal) tpmVal.textContent = `${formatAiStudioShort(mq.tpmWindowTokens)} / ${formatAiStudioShort(mq.tpmLimit)}`;
+    if (tpmBar) tpmBar.style.width = `${mq.tpmPercent || 0}%`;
+    if (rpdVal) rpdVal.textContent = `${mq.usedRequests || 0} / ${formatAiStudioShort(mq.rpdLimit)}`;
+    if (rpdBar) rpdBar.style.width = `${mq.rpdPercent || 0}%`;
+    if (tokLine) {
+      const statusText = mq.isDailyLocked
+        ? ` • ⛔ ${mq.exhaustedReason || "Chạm RPD Google"}`
+        : mq.isReached
+          ? " • ⛔ Đã hết RPD"
+          : mq.isWarning
+            ? " • ⚠ Sắp hết RPD"
+            : "";
+      tokLine.innerHTML =
+        `Token hôm nay: <b>${fmt(mq.usedTokens)}</b> (In: ${fmt(mq.promptTokens)} • Out: ${fmt(mq.candidatesTokens)} • Thought: ${fmt(mq.thoughtsTokens)})${statusText}`;
+    }
+  });
+  return true;
+}
+
+function renderAiModelsTab(settings, quota) {
+  const list = document.getElementById("ai-model-list");
+  if (!list) return;
+  const fmt = (n) => Number(n || 0).toLocaleString("vi-VN");
+  const resetBanner = document.getElementById("ai-reset-banner");
+  if (resetBanner && quota?.day) {
+    resetBanner.innerHTML =
+      `Chu kỳ ngày AI Studio: <b>${quota.day} (PT)</b> • reset lúc <b>${quota.resetHourLocal || "15:00"} giờ VN</b> • Tổng: <b>${fmt(quota.usedRequests)}</b> RPD.<br/>` +
+      `<span style="color:#94a3b8;">Hiển thị đúng 3 cột của Google AI Studio: <b>RPM (60s)</b> • <b>TPM (60s)</b> • <b>RPD (ngày)</b>.</span>`;
   }
   list.innerHTML = "";
   const enabled = new Set(
@@ -315,7 +370,6 @@ function renderAiModelsTab(settings, quota) {
   const limits = settings.modelTokenLimits || {};
   const rpdLimits = settings.modelRpdLimits || {};
   const modelQuotas = quota?.modelQuotas || {};
-  const fmt = (n) => Number(n || 0).toLocaleString("vi-VN");
 
   const displayModels = buildModelDisplayList(settings);
   let lastQuotaCache = quota;
@@ -324,13 +378,19 @@ function renderAiModelsTab(settings, quota) {
     const isOn = enabled.has(m.id);
     const defaultLimit = m.defaultLimit || 250000;
     const defaultRpd = m.defaultRpd || (m.id.includes("flash-lite") ? 500 : 20);
+    const defaultRpm = m.id.startsWith("gemma-4-") ? 30 : m.id.includes("flash-lite") ? 15 : 5;
     const mq = modelQuotas[m.id] || {
       usedTokens: 0,
       promptTokens: 0,
       candidatesTokens: 0,
       thoughtsTokens: 0,
       usedRequests: 0,
+      rpmUsed: 0,
+      rpmLimit: defaultRpm,
+      rpmPercent: 0,
       tpmWindowTokens: 0,
+      tpmLimit: limits[m.id] || defaultLimit,
+      tpmPercent: 0,
       limit: limits[m.id] || defaultLimit,
       rpdLimit: rpdLimits[m.id] || defaultRpd,
       percent: 0,
@@ -342,18 +402,17 @@ function renderAiModelsTab(settings, quota) {
     };
     const card = document.createElement("div");
     card.className = `ai-card${isOn ? "" : " disabled"}`;
-    const barColor = mq.isReached ? "#ef4444" : mq.isWarning ? "#f59e0b" : "#3b82f6";
+    card.dataset.modelCard = m.id;
+    const rpdColor = mq.isReached ? "#ef4444" : mq.isWarning ? "#f59e0b" : "#22c55e";
+    const tpmColor = (mq.tpmPercent || 0) >= 85 ? "#f59e0b" : "#3b82f6";
+    const rpmColor = (mq.rpmPercent || 0) >= 85 ? "#f59e0b" : "#60a5fa";
     const statusText = mq.isDailyLocked
-      ? `⛔ ${mq.exhaustedReason || "Chạm RPD Google"}`
+      ? ` • ⛔ ${mq.exhaustedReason || "Chạm RPD Google"}`
       : mq.isReached
-        ? "⛔ Đã hết"
+        ? " • ⛔ Đã hết RPD"
         : mq.isWarning
-          ? "⚠ Sắp hết"
+          ? " • ⚠ Sắp hết RPD"
           : "";
-    const syncTag = mq.isManualSync ? " • đã đồng bộ tay" : "";
-    const detailLine = mq.isManualSync
-      ? `RPD: <b>${fmt(mq.usedRequests)}/${fmt(mq.rpdLimit)}</b> • TPM (60s): <b>${fmt(mq.tpmWindowTokens)}</b>${syncTag}`
-      : `In: <b>${fmt(mq.promptTokens)}</b> • Out: <b>${fmt(mq.candidatesTokens)}</b> • Thought: <b>${fmt(mq.thoughtsTokens)}</b> | RPD: <b>${fmt(mq.usedRequests)}/${fmt(mq.rpdLimit)}</b> • TPM(60s): <b>${fmt(mq.tpmWindowTokens)}</b>`;
     const rankLabel = idx < 3 ? `#${idx + 1} Chính` : `#${idx + 1} Phụ`;
 
     card.innerHTML = `
@@ -368,32 +427,40 @@ function renderAiModelsTab(settings, quota) {
           <button type="button" class="btn ai-order-btn ai-move-down" title="Đưa xuống dự phòng" ${idx === displayModels.length - 1 ? "disabled" : ""}>▼</button>
         </div>
       </div>
-      <div class="ai-rpm" style="display:inline-block;margin-top:4px;">${m.rpm}</div>
-      <div class="ai-limit-row" style="justify-content:space-between;flex-wrap:wrap;gap:6px;">
-        <div style="display:flex;align-items:center;gap:6px;">
-          <span>Token/ngày:</span>
-          <input type="number" class="ai-limit-input" data-model="${m.id}" min="1000" step="1000" value="${limits[m.id] || mq.limit || defaultLimit}" style="width:92px;" />
+      <div class="ai-studio-grid">
+        <div class="ai-metric-col">
+          <div class="ai-metric-top"><span class="ai-metric-lbl">RPM</span><span class="ai-metric-val live-rpm-val">${mq.rpmUsed || 0} / ${mq.rpmLimit || defaultRpm}</span></div>
+          <div class="quota-bar"><div class="quota-fill live-rpm-bar" style="width:${mq.rpmPercent || 0}%;background:${rpmColor};"></div></div>
         </div>
-        <div style="display:flex;align-items:center;gap:6px;">
+        <div class="ai-metric-col">
+          <div class="ai-metric-top"><span class="ai-metric-lbl">TPM</span><span class="ai-metric-val live-tpm-val">${formatAiStudioShort(mq.tpmWindowTokens)} / ${formatAiStudioShort(mq.tpmLimit || defaultLimit)}</span></div>
+          <div class="quota-bar"><div class="quota-fill live-tpm-bar" style="width:${mq.tpmPercent || 0}%;background:${tpmColor};"></div></div>
+        </div>
+        <div class="ai-metric-col">
+          <div class="ai-metric-top"><span class="ai-metric-lbl">RPD</span><span class="ai-metric-val live-rpd-val">${mq.usedRequests || 0} / ${formatAiStudioShort(mq.rpdLimit || defaultRpd)}</span></div>
+          <div class="quota-bar"><div class="quota-fill live-rpd-bar" style="width:${mq.rpdPercent || 0}%;background:${rpdColor};"></div></div>
+        </div>
+      </div>
+      <div class="ai-limit-row" style="justify-content:space-between;flex-wrap:wrap;gap:6px;">
+        <div style="display:flex;align-items:center;gap:5px;">
+          <span>TPM:</span>
+          <input type="number" class="ai-limit-input" data-model="${m.id}" min="1000" step="1000" value="${limits[m.id] || mq.tpmLimit || defaultLimit}" style="width:84px;" />
+        </div>
+        <div style="display:flex;align-items:center;gap:5px;">
           <span>RPD:</span>
           <input type="number" class="ai-rpd-input" data-model="${m.id}" min="1" step="5" value="${rpdLimits[m.id] || mq.rpdLimit || defaultRpd}" style="width:68px;" />
         </div>
         <button type="button" class="btn btn-small ai-sync-toggle">Đồng bộ tay</button>
       </div>
-      <div class="ai-breakdown">${detailLine}</div>
-      <div class="ai-quota-meta">
-        <span>Total: <b>${fmt(mq.usedTokens)}</b> / ${fmt(mq.limit || defaultLimit)} ${statusText}</span>
-        <span>${mq.percent || 0}%</span>
-      </div>
-      <div class="quota-bar"><div class="quota-fill" style="width:${mq.percent || 0}%;background:${barColor};"></div></div>
+      <div class="ai-breakdown live-tok-line">Token hôm nay: <b>${fmt(mq.usedTokens)}</b> (In: ${fmt(mq.promptTokens)} • Out: ${fmt(mq.candidatesTokens)} • Thought: ${fmt(mq.thoughtsTokens)})${statusText}</div>
       <div class="ai-sync-box">
-        <div style="font-size:10.5px;color:#93c5fd;margin-bottom:5px;">Nhập số đã dùng xem trên <b>aistudio.google.com/rate-limit</b>:</div>
+        <div style="font-size:10.5px;color:#93c5fd;margin-bottom:5px;">Nhập số <b>RPD</b> (và tổng token nếu muốn) xem trên <b>aistudio.google.com/rate-limit</b>:</div>
         <div class="ai-sync-grid">
-          <input type="number" class="sync-tokens" min="0" value="${mq.usedTokens || 0}" placeholder="Token đã dùng" />
-          <input type="number" class="sync-reqs" min="0" value="${mq.usedRequests || 0}" placeholder="RPD đã dùng" />
+          <input type="number" class="sync-reqs" min="0" value="${mq.usedRequests || 0}" placeholder="RPD đã dùng (vd: 16)" />
+          <input type="number" class="sync-tokens" min="0" value="${mq.usedTokens || 0}" placeholder="Tổng token (tùy chọn)" />
         </div>
         <div style="display:flex;gap:6px;">
-          <button type="button" class="btn btn-primary btn-small sync-apply" style="flex:1;">Cập nhật số liệu</button>
+          <button type="button" class="btn btn-primary btn-small sync-apply" style="flex:1;">Cập nhật RPD</button>
           <button type="button" class="btn btn-small sync-reset">Về 0</button>
         </div>
       </div>
@@ -815,7 +882,30 @@ chrome.storage.onChanged.addListener((changes) => {
     renderPipeline(changes.pipelineStatus.newValue);
     if (Object.keys(changes).length === 1) return;
   }
+  const hasOpenEditor =
+    Boolean(document.querySelector("#ai-model-list .ai-sync-box.open")) ||
+    Boolean(document.activeElement && document.activeElement.closest("#tab-ai") && document.activeElement.tagName === "INPUT");
+  if (hasOpenEditor) {
+    sendBg({ type: "GET_BOOTSTRAP" })
+      .then((data) => {
+        renderQuota(data.quota);
+        updateAiModelsLiveInPlace(data.quota);
+      })
+      .catch(() => {});
+    return;
+  }
   refreshAll().catch(() => {});
 });
+
+// Live 4s tick so 60-second RPM & TPM windows decay back to 0 just like Google AI Studio
+setInterval(() => {
+  if (!document.getElementById("tab-ai")?.classList.contains("active")) return;
+  sendBg({ type: "GET_BOOTSTRAP" })
+    .then((data) => {
+      renderQuota(data.quota);
+      updateAiModelsLiveInPlace(data.quota);
+    })
+    .catch(() => {});
+}, 4000);
 
 refreshAll();
