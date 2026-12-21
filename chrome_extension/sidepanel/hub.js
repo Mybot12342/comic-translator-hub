@@ -109,7 +109,7 @@ function renderSeries(seriesLibrary) {
       renderHistory(resp.history);
     });
     list.appendChild(card);
-  });
+  }
 }
 
 function renderHistory(history) {
@@ -164,7 +164,7 @@ function renderHistory(history) {
       }
     );
     list.appendChild(card);
-  });
+  }
 }
 
 function renderErrorLogs(errorLogs) {
@@ -187,7 +187,7 @@ function renderErrorLogs(errorLogs) {
     card.querySelector(".card-title").textContent = `${l.seriesTitle}${pagePart}`;
     card.querySelector(".card-meta").textContent = `${l.reason} (${l.time})`;
     list.appendChild(card);
-  });
+  }
 }
 
 function populateSettings(s) {
@@ -534,7 +534,7 @@ function renderGoogleAccounts(settings) {
       renderAiModelsTab(resp.settings, resp.quota);
     });
     list.appendChild(card);
-  });
+  }
 }
 
 async function refreshAll() {
