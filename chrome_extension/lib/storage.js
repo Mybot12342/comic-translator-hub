@@ -89,18 +89,42 @@ export async function addTokenUsage(tokensUsed) {
 }
 
 export function normalizeSeriesKey(pageTitle, pageUrl) {
-  let cleanTitle = (pageTitle || "").trim();
-  // Strip common chapter suffixes like "Chapter 12", "Chap 5", "Ch. 10", "- MangaDex"
+  let host = "";
+  try {
+    host = new URL(pageUrl).hostname.replace(/^www\./i, "");
+  } catch {
+    host = "";
+  }
+
+  let raw = String(pageTitle || "").trim();
+  // Strip leading page counters like "1 |", "10 | ", "Page 3 -"
+  raw = raw.replace(/^\s*(?:page\s*)?\d+\s*[|\-–—:]\s*/i, "").trim();
+
+  // Split into segments separated by " - " / " | " / " – " and drop chapter/site noise
+  const parts = raw
+    .split(/\s*[|\-–—]\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const NOISE_RE = /^(mangadex|webtoon|webtoons|nettruyen|mangakakalot|mangareader|read|online|raw|comic|manga|manhwa)$/i;
+  const CHAP_RE = /^(chapter|chap|ch\.?|tập|chương|episode|ep\.?|vol\.?|volume)\b/i;
+
+  const useful = parts.filter((p) => {
+    if (/^\d+$/.test(p)) return false;
+    if (NOISE_RE.test(p)) return false;
+    if (CHAP_RE.test(p)) return false;
+    return true;
+  });
+
+  let cleanTitle = useful[useful.length - 1] || useful[0] || "";
   cleanTitle = cleanTitle
-    .replace(/\s*[-|–—]\s*(MangaDex|NetTruyen|Mangakakalot|Read.*|Online.*|Raw.*)$/i, "")
     .replace(/\b(chapter|chap|ch\.?|tập|chương|episode|ep\.?)\s*\d+([.,]\d+)?.*$/i, "")
+    .replace(/[|\-–—:\s]+$/g, "")
     .trim();
-  if (!cleanTitle) {
-    try {
-      cleanTitle = new URL(pageUrl).hostname;
-    } catch {
-      cleanTitle = "Bộ truyện chưa đặt tên";
-    }
+
+  // If result is empty, too short, or just numbers/symbols, use the website hostname
+  if (!cleanTitle || cleanTitle.length < 2 || /^[\d\s|.\-_:]+$/.test(cleanTitle)) {
+    return host || "Bộ truyện chưa đặt tên";
   }
   return cleanTitle.slice(0, 80);
 }
@@ -198,6 +222,10 @@ export async function deleteSeries(seriesTitle) {
   delete seriesLibrary[seriesTitle];
   const nextHistory = history.filter((h) => h.seriesTitle !== seriesTitle);
   await chrome.storage.local.set({ seriesLibrary, history: nextHistory });
+}
+
+export async function clearAllSeries() {
+  await chrome.storage.local.set({ seriesLibrary: {}, history: [] });
 }
 
 export async function getCachedPage(imageUrl) {

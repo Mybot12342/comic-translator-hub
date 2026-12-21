@@ -47,13 +47,40 @@ function renderQuota(quota) {
   fill.style.width = `${quota.percent}%`;
 }
 
+function attachInlineConfirm(btn, defaultLabel, confirmLabel, onConfirm) {
+  let armed = false;
+  let timer = null;
+  btn.textContent = defaultLabel;
+  btn.addEventListener("click", async () => {
+    if (!armed) {
+      armed = true;
+      btn.textContent = confirmLabel;
+      btn.style.background = "#dc2626";
+      btn.style.color = "#fff";
+      timer = setTimeout(() => {
+        armed = false;
+        btn.textContent = defaultLabel;
+        btn.style.background = "";
+        btn.style.color = "";
+      }, 3000);
+      return;
+    }
+    clearTimeout(timer);
+    armed = false;
+    btn.textContent = defaultLabel;
+    btn.style.background = "";
+    btn.style.color = "";
+    await onConfirm();
+  });
+}
+
 function renderSeries(seriesLibrary) {
   const list = document.getElementById("series-list");
   const entries = Object.values(seriesLibrary || {});
   list.innerHTML = "";
 
   if (!entries.length) {
-    list.innerHTML = `<div class="hint">Chưa có bộ truyện nào. Mở một trang web truyện và bấm <b>Quét &amp; Dịch Toàn Chap</b> để bắt đầu!</div>`;
+    list.innerHTML = `<div class="hint">Chưa có bộ truyện nào. Mở một trang web truyện và bấm <b>1. Dịch toàn truyện</b> để bắt đầu!</div>`;
     return;
   }
 
@@ -76,8 +103,7 @@ function renderSeries(seriesLibrary) {
     card.querySelector(".open-btn").addEventListener("click", () => {
       if (latestChap?.url) chrome.tabs.create({ url: latestChap.url });
     });
-    card.querySelector(".del-btn").addEventListener("click", async () => {
-      if (!confirm(`Xóa "${s.title}" khỏi thư viện?`)) return;
+    attachInlineConfirm(card.querySelector(".del-btn"), "Xóa", "Xác nhận xóa?", async () => {
       const resp = await sendBg({ type: "DELETE_SERIES", seriesTitle: s.title });
       renderSeries(resp.seriesLibrary);
       renderHistory(resp.history);
@@ -112,27 +138,31 @@ function renderHistory(history) {
     card.querySelector(".open-btn").addEventListener("click", () => {
       if (h.url) chrome.tabs.create({ url: h.url });
     });
-    card.querySelector(".del-cache-btn").addEventListener("click", async () => {
-      if (!confirm(`Xóa bản dịch đã lưu của chap:\n"${h.chapterTitle || h.seriesTitle}"?\n(Lịch sử vẫn giữ lại để bạn mở lại và dịch mới.)`)) return;
-      const resp = await sendBg({ type: "DELETE_CHAPTER_CACHE", pageUrl: h.url });
-      renderSeries(resp.seriesLibrary);
-      alert(`Đã xóa bản dịch của chap này (${resp.removedCacheCount || 0} trang cache).`);
-    });
-    card.querySelector(".del-hist-btn").addEventListener("click", async () => {
-      const alsoDeleteCache = confirm(
-        `Xóa "${h.chapterTitle || h.seriesTitle}" khỏi lịch sử?\n\n` +
-        `• Bấm OK = Xóa lịch sử VÀ xóa luôn bản dịch đã lưu của chap này.\n` +
-        `• Bấm Cancel = Hủy không xóa.`
-      );
-      if (!alsoDeleteCache) return;
-      const resp = await sendBg({
-        type: "DELETE_HISTORY_ITEM",
-        pageUrl: h.url,
-        deleteChapterCache: true
-      });
-      renderHistory(resp.history);
-      renderSeries(resp.seriesLibrary);
-    });
+    attachInlineConfirm(
+      card.querySelector(".del-cache-btn"),
+      "Xóa bản dịch chap",
+      "Xóa cache chap?",
+      async () => {
+        const resp = await sendBg({ type: "DELETE_CHAPTER_CACHE", pageUrl: h.url });
+        renderSeries(resp.seriesLibrary);
+        const btn = card.querySelector(".del-cache-btn");
+        if (btn) btn.textContent = `Đã xóa (${resp.removedCacheCount || 0})`;
+      }
+    );
+    attachInlineConfirm(
+      card.querySelector(".del-hist-btn"),
+      "Xóa lịch sử",
+      "Xóa cả bản dịch?",
+      async () => {
+        const resp = await sendBg({
+          type: "DELETE_HISTORY_ITEM",
+          pageUrl: h.url,
+          deleteChapterCache: true
+        });
+        renderHistory(resp.history);
+        renderSeries(resp.seriesLibrary);
+      }
+    );
     list.appendChild(card);
   }
 }
@@ -278,19 +308,36 @@ document.getElementById("btn-toggle").addEventListener("click", async () => {
   }
 });
 
-document.getElementById("btn-clear-history").addEventListener("click", async () => {
-  if (!confirm("Xóa toàn bộ danh sách lịch sử? (Bấm Cancel nếu muốn giữ lại)")) return;
-  const alsoCache = confirm("Bạn có muốn xóa luôn toàn bộ bản dịch (cache) đã lưu không?\n• OK = Xóa cả lịch sử + bản dịch\n• Cancel = Chỉ xóa danh sách lịch sử");
-  const resp = await sendBg({ type: "CLEAR_ALL_HISTORY", deleteAllCache: alsoCache });
-  renderHistory(resp.history);
-  renderSeries(resp.seriesLibrary);
-});
+attachInlineConfirm(
+  document.getElementById("btn-clear-series"),
+  "Xóa tất cả",
+  "Xác nhận xóa hết?",
+  async () => {
+    const resp = await sendBg({ type: "CLEAR_ALL_SERIES" });
+    renderSeries(resp.seriesLibrary);
+    renderHistory(resp.history);
+  }
+);
 
-document.getElementById("btn-clear-cache").addEventListener("click", async () => {
-  if (!confirm("Xóa toàn bộ bộ nhớ đệm bản dịch các trang cũ?")) return;
-  await sendBg({ type: "CLEAR_CACHE" });
-  alert("Đã xóa tất cả cache bản dịch.");
-});
+attachInlineConfirm(
+  document.getElementById("btn-clear-history"),
+  "Xóa lịch sử",
+  "Xác nhận xóa hết?",
+  async () => {
+    const resp = await sendBg({ type: "CLEAR_ALL_HISTORY", deleteAllCache: true });
+    renderHistory(resp.history);
+    renderSeries(resp.seriesLibrary);
+  }
+);
+
+attachInlineConfirm(
+  document.getElementById("btn-clear-cache"),
+  "Xóa tất cả cache",
+  "Xác nhận xóa cache?",
+  async () => {
+    await sendBg({ type: "CLEAR_CACHE" });
+  }
+);
 
 // Auto-refresh quota/history when storage changes
 chrome.storage.onChanged.addListener(() => {

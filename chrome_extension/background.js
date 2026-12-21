@@ -1,6 +1,7 @@
 import {
   addTokenUsage,
   clearAllHistory,
+  clearAllSeries,
   clearTranslationCache,
   deleteChapterTranslationCache,
   deleteHistoryItem,
@@ -140,6 +141,14 @@ async function handleMessage(msg, sender) {
       return {
         seriesLibrary: await getSeriesLibrary(),
         history: await getHistory()
+      };
+    }
+
+    case "CLEAR_ALL_SERIES": {
+      await clearAllSeries();
+      return {
+        seriesLibrary: {},
+        history: []
       };
     }
 
