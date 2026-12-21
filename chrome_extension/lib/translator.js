@@ -132,7 +132,7 @@ function buildAutoScanPrompt({ comicType, genre, readingOrder, sourceLang, gloss
   return `Dịch lời thoại ${comicType || "manga"} (${genre}, ${sourceLang}, đọc ${orderLabel}, p${pageIndex}/${totalPages}) sang TIẾNG VIỆT tự nhiên (không giữ tiếng gốc).
 Ngữ cảnh:${shortCtx || "đầu"}. Tên:${glossaryLines || "nhất quán"}.
 Dịch bong bóng thoại, suy nghĩ, chiêu thức, thuyết minh, chữ dẫn nền tối. Bỏ SFX (clank,keng,boom,climb,ドン,んっ,두근...), watermark, credit/Ko-fi.
-r=[y1,x1,y2,x2] (0..1000) ôm sát chữ trong khung, tách riêng khung nối/chữ L.
+r=[ymin,xmin,ymax,xmax] (0..1000, y là chiều dọc, x là chiều ngang) đặt ĐÚNG TRONG bong bóng trắng chứa chữ, không lệch ra nhân vật, tách riêng khung nối/chữ L.
 s: d(thoại)|a(hét/hành động)|k(chiêu thức)|n(thuyết minh). g: s(bong bóng)|o(nền tranh/tối)|n(khung vuông).
 JSON duy nhất (dùng ' trong thoại):
 {"b":[{"r":[y1,x1,y2,x2],"s":"d","g":"s","t":"..."}],"c":"tóm tắt ngắn"}`;

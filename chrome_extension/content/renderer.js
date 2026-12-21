@@ -320,21 +320,95 @@
     return rawLines;
   }
 
-  function fitTextToBox(ctx, text, spec, maxW, maxH, globalScale = 1.0, bubbleScale = 1.0, imgW = 900, isEmphasis = false) {
-    // Allow larger crisp lettering for skill/action titles, compact for normal bubbles
-    const capRatio = isEmphasis ? 0.044 : 0.03;
-    const capMax = isEmphasis ? 44 : 34;
-    const pageCap = Math.max(16, Math.min(capMax, Math.round(imgW * capRatio)));
-    const areaFactor = isEmphasis ? 0.96 : 0.84;
-    const areaEstimate = Math.round(Math.sqrt((maxW * maxH) / Math.max(8, text.length * 0.88)) * areaFactor);
-    const startSize = Math.max(
-      11,
-      Math.min(pageCap, areaEstimate) * globalScale * bubbleScale
-    );
-    const roundedStart = Math.max(11, Math.round(startSize));
-    const minSize = isEmphasis ? 11 : 8;
+  /**
+   * Measure ratio of bright white pixels inside a rectangle (used to detect if AI's box missed a manga bubble).
+   */
+  function whiteRatioInRect(srcData, imgW, imgH, x, y, w, h) {
+    const x1 = Math.max(0, Math.floor(x));
+    const y1 = Math.max(0, Math.floor(y));
+    const x2 = Math.min(imgW - 1, Math.ceil(x + w));
+    const y2 = Math.min(imgH - 1, Math.ceil(y + h));
+    const stepX = Math.max(1, Math.floor((x2 - x1) / 14));
+    const stepY = Math.max(1, Math.floor((y2 - y1) / 14));
+    let white = 0;
+    let total = 0;
+    for (let py = y1; py <= y2; py += stepY) {
+      for (let px = x1; px <= x2; px += stepX) {
+        const i = (py * imgW + px) * 4;
+        const luma = 0.299 * srcData[i] + 0.587 * srcData[i + 1] + 0.114 * srcData[i + 2];
+        total++;
+        if (luma >= 218) white++;
+      }
+    }
+    return total > 0 ? white / total : 0;
+  }
 
-    let best = { size: minSize, lines: [text], lineH: Math.round(minSize * spec.lineHeightRatio) };
+  /**
+   * If AI's box_2d drifted slightly off a white speech bubble (e.g. landed on hair/eye next to the bubble),
+   * search nearby offsets for the closest bright white region of matching size, then snap inside its dark outline.
+   */
+  function snapBoxToWhiteBubble(srcData, imgW, imgH, rawX, rawY, rawW, rawH) {
+    const baseRatio = whiteRatioInRect(srcData, imgW, imgH, rawX, rawY, rawW, rawH);
+    let bestX = rawX;
+    let bestY = rawY;
+    let bestScore = baseRatio;
+
+    // Only relocate if the current box looks noticeably off-bubble (too much dark background)
+    if (baseRatio < 0.58) {
+      const maxDx = Math.min(imgW * 0.35, Math.max(rawW * 1.8, 120));
+      const maxDy = Math.min(imgH * 0.18, Math.max(rawH * 0.8, 60));
+      const stepX = Math.max(10, Math.round(rawW * 0.32));
+      const stepY = Math.max(10, Math.round(rawH * 0.25));
+
+      for (let dy = -maxDy; dy <= maxDy; dy += stepY) {
+        for (let dx = -maxDx; dx <= maxDx; dx += stepX) {
+          if (dx === 0 && dy === 0) continue;
+          const cx = Math.max(0, Math.min(imgW - rawW, rawX + dx));
+          const cy = Math.max(0, Math.min(imgH - rawH, rawY + dy));
+          const ratio = whiteRatioInRect(srcData, imgW, imgH, cx, cy, rawW, rawH);
+          // Slight preference for closer candidates when brightness is similar
+          const distPenalty = (Math.hypot(dx, dy) / Math.max(1, maxDx + maxDy)) * 0.14;
+          const score = ratio - distPenalty;
+          if (ratio >= 0.68 && score > bestScore) {
+            bestScore = score;
+            bestX = cx;
+            bestY = cy;
+          }
+        }
+      }
+    }
+
+    // Refine edges inside the white bubble stopping just before a solid black outline
+    if (bestScore >= 0.52) {
+      const bg = { r: 255, g: 255, b: 255, luma: 255 };
+      const expanded = expandBubbleBounds(srcData, imgW, imgH, bestX, bestY, rawW, rawH, bg);
+      // Only keep expansion if it stays mostly white and doesn't balloon wildly
+      if (
+        expanded.w <= rawW * 1.65 &&
+        expanded.h <= rawH * 1.45 &&
+        whiteRatioInRect(srcData, imgW, imgH, expanded.x, expanded.y, expanded.w, expanded.h) >= 0.55
+      ) {
+        return expanded;
+      }
+    }
+    return { x: bestX, y: bestY, w: rawW, h: rawH };
+  }
+
+  function fitTextToBox(ctx, text, spec, maxW, maxH, globalScale = 1.0, bubbleScale = 1.0, imgW = 900, isEmphasis = false) {
+    // Generous readable comic lettering: always pick the largest crisp font that fits cleanly in the bubble
+    const capRatio = isEmphasis ? 0.052 : 0.038;
+    const capMax = isEmphasis ? 48 : 38;
+    const pageCap = Math.max(18, Math.min(capMax, Math.round(imgW * capRatio)));
+    const areaFactor = isEmphasis ? 1.04 : 0.94;
+    const areaEstimate = Math.round(Math.sqrt((maxW * maxH) / Math.max(6, text.length * 0.78)) * areaFactor);
+    const startSize = Math.max(
+      14,
+      Math.max(Math.min(pageCap, areaEstimate * 1.15), Math.min(pageCap, areaEstimate)) * globalScale * bubbleScale
+    );
+    const roundedStart = Math.min(capMax, Math.max(14, Math.round(startSize)));
+    const minSize = isEmphasis ? 13 : 11;
+
+    let best = { size: minSize, lines: wrapLinesBalanced(ctx, text, maxW), lineH: Math.round(minSize * spec.lineHeightRatio) };
     for (let size = roundedStart; size >= minSize; size--) {
       ctx.font = makeFontString(spec, size);
       const lines = wrapLinesBalanced(ctx, text, maxW);
@@ -389,11 +463,15 @@
       const rawW = Math.max(20, ((xmax - xmin) / 1000) * imgW);
       const rawH = Math.max(18, ((ymax - ymin) / 1000) * imgH);
 
-      const bg = sampleBorderColor(srcCtx, rawX, rawY, rawW, rawH, imgW, imgH);
       const bgType = b.bg_type || "solid_bubble";
 
-      // Strictly respect AI's tight text box (do NOT bloat over thin oval borders or adjacent L-shaped boxes)
-      const box = { x: rawX, y: rawY, w: rawW, h: rawH };
+      // Auto-snap solid manga bubbles if AI's box_2d drifted slightly onto dark artwork next to the bubble
+      const box =
+        bgType === "solid_bubble"
+          ? snapBoxToWhiteBubble(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH)
+          : { x: rawX, y: rawY, w: rawW, h: rawH };
+
+      const bg = sampleBorderColor(srcCtx, box.x, box.y, box.w, box.h, imgW, imgH);
 
       // 1. Clean original text strictly inside the text box
       if (bgType === "action_overlay") {
@@ -413,10 +491,10 @@
       const displayText = spec.uppercase || b.uppercase ? rawText.toLocaleUpperCase("vi-VN") : rawText;
 
       const isEmphasis = b.style === "skill" || b.style === "action" || bgType === "action_overlay";
-      const padX = bgType === "solid_bubble" ? Math.max(3, box.w * 0.06) : Math.max(2, box.w * 0.03);
-      const padY = bgType === "solid_bubble" ? Math.max(3, box.h * 0.06) : Math.max(2, box.h * 0.03);
-      const maxW = Math.max(18, box.w - padX * 2);
-      const maxH = Math.max(16, box.h - padY * 2);
+      const padX = bgType === "solid_bubble" ? Math.max(2, box.w * 0.04) : Math.max(2, box.w * 0.025);
+      const padY = bgType === "solid_bubble" ? Math.max(2, box.h * 0.04) : Math.max(2, box.h * 0.025);
+      const maxW = Math.max(20, box.w - padX * 2);
+      const maxH = Math.max(18, box.h - padY * 2);
 
       const fitted = fitTextToBox(ctx, displayText, spec, maxW, maxH, globalScale, Number(b.font_scale || 1.0), imgW, isEmphasis);
 
