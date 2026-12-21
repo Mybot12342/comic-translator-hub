@@ -180,7 +180,7 @@ def _call_gemini_single(api_key: str, model: str, prompt: str, mime: str, img_b6
     gen_cfg: dict[str, Any] = {
         "temperature": 0.2,
         "responseMimeType": "application/json",
-        "maxOutputTokens": 220 if single_bubble else 850,
+        "maxOutputTokens": (1024 if single_bubble else 2400) if is_gemma else (320 if single_bubble else 1200),
     }
     if think_mode == "level_minimal":
         gen_cfg["thinkingConfig"] = {"thinkingLevel": "minimal"}

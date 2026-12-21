@@ -53,11 +53,11 @@ function repairLooseJson(str) {
 }
 
 function extractBubblesFallback(rawText) {
-  // Last-resort recovery when AI put an unescaped quote inside one bubble string
+  // Last-resort recovery for both compact ("r"/"t") and full ("box_2d"/"text_vi") keys
   const bubbles = [];
-  const itemRe = /\{[^{}]*"box_2d"\s*:\s*\[([^\]]+)\][^{}]*"text_vi"\s*:\s*"([^"]*)"[^{}]*\}/g;
+  const fullRe = /\{[^{}]*"box_2d"\s*:\s*\[([^\]]+)\][^{}]*"text_vi"\s*:\s*"([^"]*)"[^{}]*\}/g;
   let m;
-  while ((m = itemRe.exec(rawText)) !== null) {
+  while ((m = fullRe.exec(rawText)) !== null) {
     const coords = m[1].split(",").map((n) => Number(n.trim()));
     if (coords.length === 4 && coords.every((n) => Number.isFinite(n))) {
       const styleMatch = m[0].match(/"style"\s*:\s*"([^"]+)"/);
@@ -71,11 +71,26 @@ function extractBubblesFallback(rawText) {
       });
     }
   }
+  const shortRe = /\{[^{}]*"r"\s*:\s*\[([^\]]+)\][^{}]*"t"\s*:\s*"([^"]*)"[^{}]*\}/g;
+  while ((m = shortRe.exec(rawText)) !== null) {
+    const coords = m[1].split(",").map((n) => Number(n.trim()));
+    if (coords.length === 4 && coords.every((n) => Number.isFinite(n))) {
+      const sMatch = m[0].match(/"s"\s*:\s*"([^"]+)"/);
+      const gMatch = m[0].match(/"g"\s*:\s*"([^"]+)"/);
+      bubbles.push({
+        id: `rec_${bubbles.length + 1}`,
+        r: coords,
+        s: sMatch ? sMatch[1] : "d",
+        g: gMatch ? gMatch[1] : "s",
+        t: m[2]
+      });
+    }
+  }
   return bubbles;
 }
 
 function extractJson(rawText) {
-  let text = String(rawText || "").trim();
+  let text = String(rawText || "").replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
   if (text.startsWith("```")) {
     text = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
   }
@@ -102,13 +117,21 @@ function extractJson(rawText) {
     }
   }
 
-  // 3. Regex salvage individual bubbles (fixes unescaped quote inside one bubble)
+  // 3. Regex salvage individual bubbles (fixes unescaped quote or truncated closing braces)
   const salvaged = extractBubblesFallback(text);
   if (salvaged.length > 0) {
     return { bubbles: salvaged, context_summary: "", glossary_updates: [] };
   }
 
-  throw new TranslationError("Không đọc được JSON hợp lệ từ phản hồi AI.");
+  // 4. Single-bubble partial JSON recovery
+  const singleMatch = text.match(/"(?:text_vi|t)"\s*:\s*"([^"]+)"/);
+  if (singleMatch && singleMatch[1].trim()) {
+    return { text_vi: singleMatch[1].trim(), style: "dialogue", bg_type: "solid_bubble" };
+  }
+
+  const err = new TranslationError("Không đọc được JSON hợp lệ từ phản hồi AI.");
+  err.isEmptyOrBadJson = true;
+  throw err;
 }
 
 const COMIC_TYPE_HINTS = {
@@ -399,6 +422,10 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
         _modelCooldownUntil.set(model, Date.now() + 3600 * 1000);
         continue;
       }
+      if (err?.isEmptyOrBadJson) {
+        // Model returned empty content (e.g. MAX_TOKENS eaten by thinking) or invalid JSON -> try next model in chain!
+        continue;
+      }
       if (err?.isOverloaded) {
         await sleep(1800);
         try {
@@ -454,7 +481,8 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
   const generationConfig = {
     temperature: 0.2,
     responseMimeType: "application/json",
-    maxOutputTokens: singleBubble ? 220 : 850
+    // Gemma 4 reasoning tokens share maxOutputTokens, so give it generous headroom
+    maxOutputTokens: isGemma ? (singleBubble ? 1024 : 2400) : singleBubble ? 320 : 1200
   };
   if (thinkMode === "level_minimal") {
     generationConfig.thinkingConfig = { thinkingLevel: "minimal" };
@@ -578,8 +606,13 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
   }
 
   if (!out) {
-    throw new TranslationError("Gemini không trả về nội dung (có thể bị bộ lọc an toàn chặn trang này).");
+    const emptyErr = new TranslationError("Gemini không trả về nội dung (có thể bị bộ lọc an toàn chặn trang này).");
+    emptyErr.isEmptyOrBadJson = true;
+    throw emptyErr;
   }
+
+  // Verify JSON early so if a model returns broken JSON we automatically rotate to the next model
+  extractJson(out);
 
   return {
     rawText: out,

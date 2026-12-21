@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Comic Translator Hub v2 — Dịch Truyện Toàn Chap",
-  "version": "2.9.1",
+  "version": "2.9.2",
   "description": "Tự động quét và dịch toàn bộ chapter truyện tranh sang tiếng Việt đúng ngữ cảnh, đồng bộ font truyện tranh (Hành động, Chiêu thức, Thoại) hòa quyện vào khung tranh.",
   "icons": {
     "16": "assets/icons/icon16.png",
