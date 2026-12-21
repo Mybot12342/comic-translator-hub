@@ -427,13 +427,18 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
         continue;
       }
       if (err?.isOverloaded) {
-        await sleep(1800);
+        if (err?.isTimeout) {
+          // On timeout, don't retry the same slow model immediately — cool it briefly and rotate fast!
+          _modelCooldownUntil.set(model, Date.now() + 20000);
+          continue;
+        }
+        await sleep(1400);
         try {
           recordModelRequest(model);
           return await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage);
         } catch (retryErr) {
           lastError = retryErr;
-          _modelCooldownUntil.set(model, Date.now() + 30000);
+          _modelCooldownUntil.set(model, Date.now() + 25000);
           continue;
         }
       }
@@ -475,14 +480,21 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
   const isGemma = /^gemma-/i.test(model);
-  const thinkMode = isGemma ? "none" : _modelThinkingMode.get(model) || "level_minimal";
+  // Try level_minimal -> budget_zero -> none for ALL models (including Gemma 4) to slash thinking latency!
+  const thinkMode = _modelThinkingMode.get(model) || "level_minimal";
   const useMediaRes = !isGemma && !_noMediaResModels.has(model);
 
   const generationConfig = {
     temperature: 0.2,
     responseMimeType: "application/json",
-    // Gemma 4 reasoning tokens share maxOutputTokens, so give it generous headroom
-    maxOutputTokens: isGemma ? (singleBubble ? 1024 : 2400) : singleBubble ? 320 : 1200
+    // Tighter output cap keeps Gemma 4 snappy while leaving enough room for full JSON
+    maxOutputTokens: isGemma
+      ? thinkMode === "none"
+        ? (singleBubble ? 768 : 1600)
+        : (singleBubble ? 512 : 1400)
+      : singleBubble
+        ? 320
+        : 1200
   };
   if (thinkMode === "level_minimal") {
     generationConfig.thinkingConfig = { thinkingLevel: "minimal" };
@@ -493,21 +505,39 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
     generationConfig.mediaResolution = singleBubble ? "MEDIA_RESOLUTION_LOW" : "MEDIA_RESOLUTION_MEDIUM";
   }
 
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      contents: [
-        {
-          parts: [
-            { text: prompt },
-            { inline_data: { mime_type: mimeType, data: base64Data } }
-          ]
-        }
-      ],
-      generationConfig
-    })
-  });
+  const timeoutMs = isGemma ? (singleBubble ? 14000 : 22000) : singleBubble ? 15000 : 25000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  let res;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              { text: prompt },
+              { inline_data: { mime_type: mimeType, data: base64Data } }
+            ]
+          }
+        ],
+        generationConfig
+      })
+    });
+  } catch (fetchErr) {
+    if (fetchErr?.name === "AbortError") {
+      const tErr = new TranslationError(`Model ${model} phản hồi quá chậm (>${Math.round(timeoutMs / 1000)}s), tự chuyển model khác...`);
+      tErr.isOverloaded = true;
+      tErr.isTimeout = true;
+      throw tErr;
+    }
+    throw fetchErr;
+  } finally {
+    clearTimeout(timer);
+  }
 
   const text = await res.text();
   if (res.status === 400) {

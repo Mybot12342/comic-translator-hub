@@ -398,7 +398,7 @@
    * For Long Strip webtoons with ultra-tall single images (>3000px & aspect >3.0),
    * slice into larger 2400px segments (fewer API calls!) and skip blank spacer slices.
    */
-  async function translateTallLongStripImage({ p, rec, pageIndex, totalPages, prevContext, bypassCache, preferredModel = "", preloadedDataUrl = "" }) {
+  async function translateTallLongStripImage({ p, rec, pageIndex, totalPages, prevContext, bypassCache, preferredModel = "", preloadedDataUrl = "", workerModels = [] }) {
     // Check cache first via background (skip blob: URLs which change per session)
     if (!bypassCache && p.url && !p.url.startsWith("blob:")) {
       const cacheCheck = await sendBg({ type: "GET_CACHED_PAGES", imageUrls: [p.url] });
@@ -432,8 +432,8 @@
       };
     }
 
-    if (h <= 3200 || h / Math.max(1, w) <= 3.2) {
-      const aiDataUrl = compressForAI(im, 640, 0.66);
+    if (h <= 3400 || h / Math.max(1, w) <= 3.3) {
+      const aiDataUrl = compressForAI(im, 640, 0.60);
       const resp = await sendBg({
         type: "TRANSLATE_PAGE",
         imageUrl: p.url.startsWith("blob:") ? "" : p.url,
@@ -449,16 +449,19 @@
       return { ...resp, imageDataUrl: dataUrl };
     }
 
-    // Slice into ~2600px tall compressed segments (even fewer API calls & tokens!)
-    const sliceH = 2600;
+    // Slice into ~3000px tall compressed segments (fewer API calls) and translate in parallel across top-3 primary models!
+    const sliceH = 3000;
     const numSlices = Math.ceil(h / sliceH);
     const mergedBubbles = [];
     let runningCtx = prevContext;
     let latestQuota = state.quota;
+    let limitHitLocal = false;
 
     const tmpCanvas = document.createElement("canvas");
     const tmpCtx = tmpCanvas.getContext("2d", { willReadFrequently: true });
 
+    // Pre-build non-blank slices (skipping pure white/black spacers at 0 tokens)
+    const sliceQueue = [];
     for (let s = 0; s < numSlices; s++) {
       if (state.cancelRequested) break;
       const sy = s * sliceH;
@@ -469,45 +472,112 @@
       tmpCtx.clearRect(0, 0, tmpCanvas.width, tmpCanvas.height);
       tmpCtx.drawImage(im, 0, sy, w, sh, 0, 0, tmpCanvas.width, tmpCanvas.height);
 
-      // Skip pure white/black Webtoon spacer strips at 0 tokens!
       if (isBlankSlice(tmpCtx, tmpCanvas.width, tmpCanvas.height)) {
         continue;
       }
-      const sliceDataUrl = tmpCanvas.toDataURL("image/jpeg", 0.66);
-
-      setPageBadge(rec, `Đang dịch lát ${s + 1}/${numSlices} (Trang ${pageIndex}/${totalPages})...`);
-      setStatus(`Long Strip: đang dịch lát ${s + 1}/${numSlices} của trang ${pageIndex}/${totalPages}...`);
-
-      const resp = await sendBg({
-        type: "TRANSLATE_PAGE",
-        imageUrl: "", // don't overwrite full-page cache per slice
-        inlineDataUrl: sliceDataUrl,
-        pageTitle: document.title,
-        pageUrl: window.location.href,
-        pageIndex,
-        totalPages,
-        prevContext: runningCtx,
-        bypassCache: true
+      sliceQueue.push({
+        s,
+        sy,
+        sh,
+        dataUrl: tmpCanvas.toDataURL("image/jpeg", 0.58)
       });
+    }
 
-      if (resp.limitReached) {
-        return { limitReached: true, quota: resp.quota };
+    const totalActive = sliceQueue.length;
+    if (totalActive === 0) {
+      return {
+        fromCache: false,
+        bubbles: [],
+        context_summary: runningCtx,
+        imageDataUrl: dataUrl,
+        quota: latestQuota
+      };
+    }
+
+    const slicePool =
+      Array.isArray(workerModels) && workerModels.length > 0
+        ? workerModels.slice(0, 3)
+        : [preferredModel || state.settings.geminiModel || "gemma-4-31b-it"];
+    const sliceConcurrency = Math.min(3, slicePool.length, totalActive);
+    let doneSlices = 0;
+    let renderChain = Promise.resolve();
+
+    const sliceWorkers = Array.from({ length: sliceConcurrency }, async (_, wi) => {
+      if (wi > 0) {
+        await new Promise((r) => setTimeout(r, wi * 250));
       }
+      const modelForWorker = slicePool[wi % slicePool.length];
+      while (sliceQueue.length > 0 && !state.cancelRequested && !limitHitLocal) {
+        const sl = sliceQueue.shift();
+        setPageBadge(
+          rec,
+          `Long Strip: lát ${doneSlices + 1}/${totalActive} (${modelForWorker.replace("gemini-", "")})...`
+        );
+        setStatus(`Long Strip song song ${sliceConcurrency} luồng: ${doneSlices}/${totalActive} lát (Trang ${pageIndex}/${totalPages})...`);
 
-      latestQuota = resp.quota;
-      runningCtx = resp.context_summary || runningCtx;
+        try {
+          const resp = await sendBg({
+            type: "TRANSLATE_PAGE",
+            imageUrl: "", // don't overwrite full-page cache per slice
+            inlineDataUrl: sl.dataUrl,
+            pageTitle: document.title,
+            pageUrl: window.location.href,
+            pageIndex,
+            totalPages,
+            prevContext: runningCtx,
+            bypassCache: true,
+            preferredModel: modelForWorker
+          });
 
-      for (const b of resp.bubbles || []) {
-        const [ymin, xmin, ymax, xmax] = b.box_2d;
-        const fullYmin = Math.round(((sy + (ymin / 1000) * sh) / h) * 1000);
-        const fullYmax = Math.round(((sy + (ymax / 1000) * sh) / h) * 1000);
-        mergedBubbles.push({
-          ...b,
-          id: `s${s}_${b.id}`,
-          order: mergedBubbles.length + 1,
-          box_2d: [fullYmin, xmin, fullYmax, xmax]
-        });
+          if (resp.limitReached) {
+            limitHitLocal = true;
+            latestQuota = resp.quota;
+            break;
+          }
+
+          latestQuota = resp.quota;
+          if (resp.context_summary) runningCtx = resp.context_summary;
+
+          for (const b of resp.bubbles || []) {
+            const [ymin, xmin, ymax, xmax] = b.box_2d;
+            const fullYmin = Math.round(((sl.sy + (ymin / 1000) * sl.sh) / h) * 1000);
+            const fullYmax = Math.round(((sl.sy + (ymax / 1000) * sl.sh) / h) * 1000);
+            mergedBubbles.push({
+              ...b,
+              id: `s${sl.s}_${b.id}`,
+              order: mergedBubbles.length + 1,
+              box_2d: [fullYmin, xmin, fullYmax, xmax]
+            });
+          }
+          doneSlices++;
+
+          // Progressive live render so user sees translated bubbles as each slice finishes!
+          if (mergedBubbles.length > 0) {
+            const snapshot = [...mergedBubbles];
+            renderChain = renderChain
+              .then(async () => {
+                await window.CTHRenderer.renderOverlayForPage({
+                  canvas: rec.canvas,
+                  sourceDataUrl: dataUrl,
+                  bubbles: snapshot,
+                  settings: state.settings
+                });
+                syncCanvasPosition(rec);
+              })
+              .catch(() => {});
+          }
+        } catch (sliceErr) {
+          doneSlices++;
+          logPageError(pageIndex, `Lát ${sl.s + 1}: ${sliceErr?.message || sliceErr}`, modelForWorker);
+        }
       }
+    });
+
+    await Promise.all(sliceWorkers);
+    await renderChain;
+
+    if (limitHitLocal) {
+      return { limitReached: true, quota: latestQuota };
     }
 
     // Save merged full-strip result to cache
@@ -780,10 +850,11 @@
                 prevContext,
                 bypassCache,
                 preferredModel,
-                preloadedDataUrl: it.dataUrl
+                preloadedDataUrl: it.dataUrl,
+                workerModels
               });
             } else {
-              const aiDataUrl = compressForAI(it.im, 768, 0.7);
+              const aiDataUrl = compressForAI(it.im, 640, 0.60);
               const r = await sendBg({
                 type: "TRANSLATE_PAGE",
                 imageUrl: p.url.startsWith("blob:") ? "" : p.url,

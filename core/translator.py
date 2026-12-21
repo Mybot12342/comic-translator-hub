@@ -175,12 +175,14 @@ _NO_MEDIA_RES_MODELS: set[str] = set()
 def _call_gemini_single(api_key: str, model: str, prompt: str, mime: str, img_b64: str, single_bubble: bool = False) -> tuple[str, int]:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     is_gemma = model.lower().startswith("gemma-")
-    think_mode = "none" if is_gemma else _MODEL_THINKING_MODE.get(model, "level_minimal")
+    think_mode = _MODEL_THINKING_MODE.get(model, "level_minimal")
     use_media_res = (not is_gemma) and (model not in _NO_MEDIA_RES_MODELS)
     gen_cfg: dict[str, Any] = {
         "temperature": 0.2,
         "responseMimeType": "application/json",
-        "maxOutputTokens": (1024 if single_bubble else 2400) if is_gemma else (320 if single_bubble else 1200),
+        "maxOutputTokens": ((768 if think_mode == "none" else 512) if single_bubble else (1600 if think_mode == "none" else 1400))
+        if is_gemma
+        else (320 if single_bubble else 1200),
     }
     if think_mode == "level_minimal":
         gen_cfg["thinkingConfig"] = {"thinkingLevel": "minimal"}
@@ -200,8 +202,11 @@ def _call_gemini_single(api_key: str, model: str, prompt: str, mime: str, img_b6
         ],
         "generationConfig": gen_cfg,
     }
+    timeout_sec = (18 if single_bubble else 28) if is_gemma else (20 if single_bubble else 45)
     try:
-        resp = requests.post(url, params={"key": api_key}, json=payload, timeout=90)
+        resp = requests.post(url, params={"key": api_key}, json=payload, timeout=timeout_sec)
+    except requests.Timeout as exc:
+        raise TranslationError(f"Model {model} phản hồi quá chậm (503 timeout).") from exc
     except requests.RequestException as exc:
         raise TranslationError(f"Lỗi kết nối Gemini API: {exc}") from exc
 
@@ -366,7 +371,7 @@ def auto_detect_and_translate_page(
     model_usage_today: dict[str, int] | None = None,
 ) -> tuple[list[dict[str, Any]], str, int, str]:
     """Auto-detect all speech bubbles + translate into Vietnamese (compact JSON for ~50% fewer tokens)."""
-    mime, img_b64, orig_w, orig_h = _compress_image_to_base64(image_path=image_path, max_width=640, quality=66)
+    mime, img_b64, orig_w, orig_h = _compress_image_to_base64(image_path=image_path, max_width=640, quality=60)
     order = reading_order or cfg.default_reading_order or "RTL"
     order_label = "R→L" if order.upper() == "RTL" else "L→R"
     prompt = (
