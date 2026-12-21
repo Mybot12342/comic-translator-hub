@@ -71,7 +71,7 @@ def sort_bubbles_reading_order(bubbles: list[dict[str, Any]], reading_order: str
 
 
 EXCLUDED_MODEL_RE = re.compile(
-    r"(embedding|imagen|veo|lyria|tts|transcribe|live|aqa|nano[- ]?banana|image|genie|decision|robotics|computer[- ]?use|audio|gemma|antigravity|deep[- ]?research|latest|gemini[- ]?2\.5|gemini[- ]?2\.0|gemini[- ]?1\.5|\bpro\b|argon|carbon|neon|omni|gemini[- ]?3\.7|gemini[- ]?4[- ]?helium)",
+    r"(embedding|imagen|veo|lyria|tts|transcribe|live|aqa|nano[- ]?banana|image|genie|decision|robotics|computer[- ]?use|audio|gemma[- ]?[123]|antigravity|deep[- ]?research|latest|gemini[- ]?2\.5|gemini[- ]?2\.0|gemini[- ]?1\.5|\bpro\b|argon|carbon|neon|omni|gemini[- ]?3\.7|gemini[- ]?3\.5[- ]?flash(?!-lite)|gemini[- ]?4[- ]?helium)",
     re.I,
 )
 

@@ -7,6 +7,8 @@ from pathlib import Path
 
 
 FREE_GEMINI_MODELS = [
+    "gemma-4-31b-it",
+    "gemma-4-26b-a4b-it",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-helium",
@@ -16,9 +18,12 @@ FREE_GEMINI_MODELS = [
     "gemini-3-flash",
 ]
 
-DEFAULT_MODEL_LIMITS = {m: 250000 for m in FREE_GEMINI_MODELS}
+DEFAULT_MODEL_LIMITS = {
+    m: (16000 if m.startswith("gemma-4-") else 250000) for m in FREE_GEMINI_MODELS
+}
 DEFAULT_MODEL_RPD_LIMITS = {
-    m: (500 if "flash-lite" in m else 20) for m in FREE_GEMINI_MODELS
+    m: (14400 if m.startswith("gemma-4-") else (500 if "flash-lite" in m else 20))
+    for m in FREE_GEMINI_MODELS
 }
 
 
@@ -34,8 +39,9 @@ class AppConfig:
     gemini_api_key: str = ""
     google_accounts: list[dict[str, str]] = field(default_factory=list)
     active_google_account_id: str = ""
-    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_model: str = "gemma-4-31b-it"
     enabled_models: list[str] = field(default_factory=lambda: list(FREE_GEMINI_MODELS))
+    model_order: list[str] = field(default_factory=lambda: list(FREE_GEMINI_MODELS))
     model_token_limits: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_MODEL_LIMITS))
     model_rpd_limits: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_MODEL_RPD_LIMITS))
     discovered_models: list[dict[str, str]] = field(default_factory=list)

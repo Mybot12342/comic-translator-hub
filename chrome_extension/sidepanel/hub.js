@@ -109,7 +109,7 @@ function renderSeries(seriesLibrary) {
       renderHistory(resp.history);
     });
     list.appendChild(card);
-  }
+  });
 }
 
 function renderHistory(history) {
@@ -164,7 +164,7 @@ function renderHistory(history) {
       }
     );
     list.appendChild(card);
-  }
+  });
 }
 
 function renderErrorLogs(errorLogs) {
@@ -187,24 +187,17 @@ function renderErrorLogs(errorLogs) {
     card.querySelector(".card-title").textContent = `${l.seriesTitle}${pagePart}`;
     card.querySelector(".card-meta").textContent = `${l.reason} (${l.time})`;
     list.appendChild(card);
-  }
+  });
 }
 
 function populateSettings(s) {
   currentSettings = { ...s };
   document.getElementById("set-provider").value = s.provider || "gemini";
-  document.getElementById("set-gemini-model").value = s.geminiModel || "gemini-3.5-flash-lite";
-  document.getElementById("set-gemini-fallback").value =
-    s.geminiFallbackModel || "gemini-helium, gemini-4-hydrogen, gemini-3.1-flash-lite";
   document.getElementById("set-openai-key").value = s.openaiApiKey || "";
   document.getElementById("set-openai-base").value = s.openaiBaseUrl || "https://api.openai.com/v1";
   document.getElementById("set-openai-model").value = s.openaiModel || "gpt-4o-mini";
   document.getElementById("set-limit").value = s.dailyTokenLimit || 250000;
   document.getElementById("set-warn").value = s.warnThresholdPercent || 80;
-  document.getElementById("set-order").value = s.readingOrder || "RTL";
-  document.getElementById("set-layout").value = s.layoutMode || "auto";
-  document.getElementById("set-comic-type").value = s.comicType || "manga";
-  document.getElementById("set-genre").value = s.defaultGenre || "Hành động / Fantasy";
   const qType = document.getElementById("quick-comic-type");
   const qGenre = document.getElementById("quick-genre");
   if (qType) qType.value = s.comicType || "manga";
@@ -254,37 +247,54 @@ function renderPipeline(pipe) {
 }
 
 const AI_MODEL_CATALOG = [
-  { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite", rpm: "15 RPM • 250K TPM • Nhanh nhất" },
-  { id: "gemini-3.1-flash-lite", label: "Gemini 3.1 Flash Lite", rpm: "15 RPM • 250K TPM • Nhanh" },
-  { id: "gemini-helium", label: "Gemini Helium", rpm: "5 RPM • 250K TPM • 20 RPD" },
-  { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", rpm: "5 RPM • 250K TPM • 20 RPD" },
-  { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", rpm: "5 RPM • 250K TPM • 20 RPD" },
-  { id: "gemini-3.6-flash", label: "Gemini 3.6 Flash", rpm: "5 RPM • 250K TPM • 20 RPD" },
-  { id: "gemini-3-flash", label: "Gemini 3 Flash", rpm: "5 RPM • 250K TPM • 20 RPD" }
+  { id: "gemma-4-31b-it", label: "Gemma 4 31B IT", rpm: "16K tok • 14.4K RPD", defaultLimit: 16000, defaultRpd: 14400 },
+  { id: "gemma-4-26b-a4b-it", label: "Gemma 4 26B A4B IT", rpm: "16K tok • 14.4K RPD", defaultLimit: 16000, defaultRpd: 14400 },
+  { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite", rpm: "15 RPM • 250K TPM • Nhanh nhất", defaultLimit: 250000, defaultRpd: 500 },
+  { id: "gemini-3.1-flash-lite", label: "Gemini 3.1 Flash Lite", rpm: "15 RPM • 250K TPM • Nhanh", defaultLimit: 250000, defaultRpd: 500 },
+  { id: "gemini-helium", label: "Gemini Helium", rpm: "5 RPM • 250K TPM • 20 RPD", defaultLimit: 250000, defaultRpd: 20 },
+  { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", rpm: "5 RPM • 250K TPM • 20 RPD", defaultLimit: 250000, defaultRpd: 20 },
+  { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", rpm: "5 RPM • 250K TPM • 20 RPD", defaultLimit: 250000, defaultRpd: 20 },
+  { id: "gemini-3.6-flash", label: "Gemini 3.6 Flash", rpm: "5 RPM • 250K TPM • 20 RPD", defaultLimit: 250000, defaultRpd: 20 },
+  { id: "gemini-3-flash", label: "Gemini 3 Flash", rpm: "5 RPM • 250K TPM • 20 RPD", defaultLimit: 250000, defaultRpd: 20 }
 ];
 
 let discoveredModelsCache = [];
+let workingModelOrder = [];
 
-const EXCLUDED_MODEL_RE = /(embedding|imagen|veo|lyria|tts|transcribe|live|aqa|nano[- ]?banana|image|genie|decision|robotics|computer[- ]?use|audio|gemma|antigravity|deep[- ]?research|latest|gemini[- ]?2\.5|gemini[- ]?2\.0|gemini[- ]?1\.5|\bpro\b|argon|carbon|neon|omni|gemini[- ]?3\.7|gemini[- ]?4[- ]?helium)/i;
+const EXCLUDED_MODEL_RE = /(embedding|imagen|veo|lyria|tts|transcribe|live|aqa|nano[- ]?banana|image|genie|decision|robotics|computer[- ]?use|audio|gemma[- ]?[123]|antigravity|deep[- ]?research|latest|gemini[- ]?2\.5|gemini[- ]?2\.0|gemini[- ]?1\.5|\bpro\b|argon|carbon|neon|omni|gemini[- ]?3\.7|gemini[- ]?3\.5[- ]?flash(?!-lite)|gemini[- ]?4[- ]?helium)/i;
 
-function buildModelDisplayList() {
-  const seen = new Set();
-  const out = [];
+function buildModelDisplayList(settings = currentSettings) {
+  const map = new Map();
   for (const m of AI_MODEL_CATALOG) {
-    seen.add(m.id);
-    out.push(m);
+    map.set(m.id, m);
   }
   for (const d of discoveredModelsCache || []) {
-    if (!d?.id || seen.has(d.id)) continue;
+    if (!d?.id || map.has(d.id)) continue;
     if (EXCLUDED_MODEL_RE.test(`${d.id} ${d.label || ""}`)) continue;
-    seen.add(d.id);
-    out.push({
+    map.set(d.id, {
       id: d.id,
       label: d.label || d.id,
-      rpm: d.id.includes("flash-lite") ? "Flash Lite • Free" : "AI Studio"
+      rpm: d.id.includes("flash-lite") ? "Flash Lite • Free" : "AI Studio",
+      defaultLimit: d.id.startsWith("gemma-4-") ? 16000 : 250000,
+      defaultRpd: d.id.startsWith("gemma-4-") ? 14400 : d.id.includes("flash-lite") ? 500 : 20
     });
   }
-  return out;
+  const preferred = workingModelOrder.length
+    ? workingModelOrder
+    : Array.isArray(settings?.modelOrder) && settings.modelOrder.length
+      ? settings.modelOrder
+      : Array.isArray(settings?.enabledModels) && settings.enabledModels.length
+        ? settings.enabledModels
+        : [];
+  const ordered = [];
+  const seen = new Set();
+  for (const id of [...preferred, ...map.keys()]) {
+    if (!map.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    ordered.push(map.get(id));
+  }
+  workingModelOrder = ordered.map((m) => m.id);
+  return ordered;
 }
 
 function renderAiModelsTab(settings, quota) {
@@ -307,9 +317,13 @@ function renderAiModelsTab(settings, quota) {
   const modelQuotas = quota?.modelQuotas || {};
   const fmt = (n) => Number(n || 0).toLocaleString("vi-VN");
 
-  for (const m of buildModelDisplayList()) {
+  const displayModels = buildModelDisplayList(settings);
+  let lastQuotaCache = quota;
+
+  displayModels.forEach((m, idx) => {
     const isOn = enabled.has(m.id);
-    const defaultRpd = m.id.includes("flash-lite") ? 500 : 20;
+    const defaultLimit = m.defaultLimit || 250000;
+    const defaultRpd = m.defaultRpd || (m.id.includes("flash-lite") ? 500 : 20);
     const mq = modelQuotas[m.id] || {
       usedTokens: 0,
       promptTokens: 0,
@@ -317,7 +331,7 @@ function renderAiModelsTab(settings, quota) {
       thoughtsTokens: 0,
       usedRequests: 0,
       tpmWindowTokens: 0,
-      limit: limits[m.id] || 250000,
+      limit: limits[m.id] || defaultLimit,
       rpdLimit: rpdLimits[m.id] || defaultRpd,
       percent: 0,
       rpdPercent: 0,
@@ -340,29 +354,35 @@ function renderAiModelsTab(settings, quota) {
     const detailLine = mq.isManualSync
       ? `RPD: <b>${fmt(mq.usedRequests)}/${fmt(mq.rpdLimit)}</b> • TPM (60s): <b>${fmt(mq.tpmWindowTokens)}</b>${syncTag}`
       : `In: <b>${fmt(mq.promptTokens)}</b> • Out: <b>${fmt(mq.candidatesTokens)}</b> • Thought: <b>${fmt(mq.thoughtsTokens)}</b> | RPD: <b>${fmt(mq.usedRequests)}/${fmt(mq.rpdLimit)}</b> • TPM(60s): <b>${fmt(mq.tpmWindowTokens)}</b>`;
+    const rankLabel = idx === 0 ? "#1 Chính" : `#${idx + 1} Phụ`;
 
     card.innerHTML = `
       <div class="ai-head">
         <label class="ai-toggle">
           <input type="checkbox" class="ai-enable" data-model="${m.id}" ${isOn ? "checked" : ""} />
           <span>${m.label}</span>
+          <span class="ai-rank-badge${idx === 0 ? " primary" : ""}">${rankLabel}</span>
         </label>
-        <span class="ai-rpm">${m.rpm}</span>
+        <div class="ai-order-btns">
+          <button type="button" class="btn ai-order-btn ai-move-up" title="Đưa lên ưu tiên hơn" ${idx === 0 ? "disabled" : ""}>▲</button>
+          <button type="button" class="btn ai-order-btn ai-move-down" title="Đưa xuống dự phòng" ${idx === displayModels.length - 1 ? "disabled" : ""}>▼</button>
+        </div>
       </div>
+      <div class="ai-rpm" style="display:inline-block;margin-top:4px;">${m.rpm}</div>
       <div class="ai-limit-row" style="justify-content:space-between;flex-wrap:wrap;gap:6px;">
         <div style="display:flex;align-items:center;gap:6px;">
           <span>Token/ngày:</span>
-          <input type="number" class="ai-limit-input" data-model="${m.id}" min="1000" step="10000" value="${limits[m.id] || mq.limit || 250000}" style="width:92px;" />
+          <input type="number" class="ai-limit-input" data-model="${m.id}" min="1000" step="1000" value="${limits[m.id] || mq.limit || defaultLimit}" style="width:92px;" />
         </div>
         <div style="display:flex;align-items:center;gap:6px;">
           <span>RPD:</span>
-          <input type="number" class="ai-rpd-input" data-model="${m.id}" min="1" step="5" value="${rpdLimits[m.id] || mq.rpdLimit || defaultRpd}" style="width:58px;" />
+          <input type="number" class="ai-rpd-input" data-model="${m.id}" min="1" step="5" value="${rpdLimits[m.id] || mq.rpdLimit || defaultRpd}" style="width:68px;" />
         </div>
         <button type="button" class="btn btn-small ai-sync-toggle">Đồng bộ tay</button>
       </div>
       <div class="ai-breakdown">${detailLine}</div>
       <div class="ai-quota-meta">
-        <span>Total: <b>${fmt(mq.usedTokens)}</b> / ${fmt(mq.limit || 250000)} ${statusText}</span>
+        <span>Total: <b>${fmt(mq.usedTokens)}</b> / ${fmt(mq.limit || defaultLimit)} ${statusText}</span>
         <span>${mq.percent || 0}%</span>
       </div>
       <div class="quota-bar"><div class="quota-fill" style="width:${mq.percent || 0}%;background:${barColor};"></div></div>
@@ -378,6 +398,20 @@ function renderAiModelsTab(settings, quota) {
         </div>
       </div>
     `;
+    card.querySelector(".ai-move-up")?.addEventListener("click", () => {
+      if (idx <= 0) return;
+      const arr = [...workingModelOrder];
+      [arr[idx - 1], arr[idx]] = [arr[idx], arr[idx - 1]];
+      workingModelOrder = arr;
+      renderAiModelsTab(settings, lastQuotaCache);
+    });
+    card.querySelector(".ai-move-down")?.addEventListener("click", () => {
+      if (idx >= workingModelOrder.length - 1) return;
+      const arr = [...workingModelOrder];
+      [arr[idx], arr[idx + 1]] = [arr[idx + 1], arr[idx]];
+      workingModelOrder = arr;
+      renderAiModelsTab(settings, lastQuotaCache);
+    });
     card.querySelector(".ai-enable").addEventListener("change", (e) => {
       card.classList.toggle("disabled", !e.target.checked);
     });
@@ -410,7 +444,7 @@ function renderAiModelsTab(settings, quota) {
       renderAiModelsTab(currentSettings, resp.quota);
     });
     list.appendChild(card);
-  }
+  });
 }
 
 function maskApiKey(key) {
@@ -500,7 +534,7 @@ function renderGoogleAccounts(settings) {
       renderAiModelsTab(resp.settings, resp.quota);
     });
     list.appendChild(card);
-  }
+  });
 }
 
 async function refreshAll() {
@@ -626,6 +660,7 @@ document.getElementById("btn-save-ai").addEventListener("click", async () => {
     type: "SAVE_SETTINGS",
     settings: {
       enabledModels,
+      modelOrder: [...workingModelOrder],
       modelTokenLimits,
       modelRpdLimits,
       geminiModel: enabledModels[0],
@@ -664,19 +699,18 @@ document.getElementById("btn-save-settings").addEventListener("click", async () 
   const next = {
     provider: document.getElementById("set-provider").value,
     geminiApiKey: currentSettings.geminiApiKey || "",
-    geminiModel: document.getElementById("set-gemini-model").value.trim() || "gemini-3.5-flash-lite",
+    geminiModel: currentSettings.geminiModel || "gemma-4-31b-it",
     geminiFallbackModel:
-      document.getElementById("set-gemini-fallback").value.trim() ||
-      "gemini-helium, gemini-4-hydrogen, gemini-3.1-flash-lite",
+      currentSettings.geminiFallbackModel || "gemma-4-26b-a4b-it, gemini-3.5-flash-lite",
     openaiApiKey: document.getElementById("set-openai-key").value.trim(),
     openaiBaseUrl: document.getElementById("set-openai-base").value.trim() || "https://api.openai.com/v1",
     openaiModel: document.getElementById("set-openai-model").value.trim() || "gpt-4o-mini",
     dailyTokenLimit: Math.max(1000, Number(document.getElementById("set-limit").value) || 250000),
     warnThresholdPercent: Number(document.getElementById("set-warn").value) || 80,
-    comicType: document.getElementById("set-comic-type").value || "manga",
-    readingOrder: document.getElementById("set-order").value,
-    layoutMode: document.getElementById("set-layout").value,
-    defaultGenre: document.getElementById("set-genre").value,
+    comicType: currentSettings.comicType || "manga",
+    readingOrder: currentSettings.readingOrder || "RTL",
+    layoutMode: currentSettings.layoutMode || "auto",
+    defaultGenre: currentSettings.defaultGenre || "Hành động / Fantasy",
     fontScale: parseFloat(document.getElementById("set-font-scale").value) || 1.0,
     showFab: document.getElementById("set-show-fab").checked,
     skipColorCreditInManga: document.getElementById("set-skip-color").checked,

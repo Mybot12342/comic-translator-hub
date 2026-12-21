@@ -1,4 +1,6 @@
 export const FREE_GEMINI_MODELS = [
+  "gemma-4-31b-it",
+  "gemma-4-26b-a4b-it",
   "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
   "gemini-helium",
@@ -9,6 +11,8 @@ export const FREE_GEMINI_MODELS = [
 ];
 
 export const DEFAULT_MODEL_TOKEN_LIMITS = {
+  "gemma-4-31b-it": 16000,
+  "gemma-4-26b-a4b-it": 16000,
   "gemini-3.5-flash-lite": 250000,
   "gemini-3.1-flash-lite": 250000,
   "gemini-helium": 250000,
@@ -20,6 +24,8 @@ export const DEFAULT_MODEL_TOKEN_LIMITS = {
 };
 
 export const DEFAULT_MODEL_RPD_LIMITS = {
+  "gemma-4-31b-it": 14400,
+  "gemma-4-26b-a4b-it": 14400,
   "gemini-3.5-flash-lite": 500,
   "gemini-3.1-flash-lite": 500,
   "gemini-helium": 20,
@@ -35,9 +41,10 @@ export const DEFAULT_SETTINGS = {
   geminiApiKey: "",
   googleAccounts: [], // [{ id, label, email, apiKey }]
   activeGoogleAccountId: "",
-  geminiModel: "gemini-3.5-flash-lite",
-  geminiFallbackModel: "gemini-3.1-flash-lite, gemini-helium, gemini-4-hydrogen, gemini-3.8-flash, gemini-3.6-flash, gemini-3-flash",
+  geminiModel: "gemma-4-31b-it",
+  geminiFallbackModel: "gemma-4-26b-a4b-it, gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemini-helium, gemini-4-hydrogen, gemini-3.8-flash, gemini-3.6-flash, gemini-3-flash",
   enabledModels: [...FREE_GEMINI_MODELS],
+  modelOrder: [...FREE_GEMINI_MODELS],
   modelTokenLimits: { ...DEFAULT_MODEL_TOKEN_LIMITS },
   modelRpdLimits: { ...DEFAULT_MODEL_RPD_LIMITS },
   openaiApiKey: "",
@@ -60,7 +67,7 @@ export const DEFAULT_SETTINGS = {
 
 const DEPRECATED_MODELS = new Set(["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-1.5-flash"]);
 
-export const EXCLUDED_MODEL_RE = /(embedding|imagen|veo|lyria|tts|transcribe|live|aqa|nano[- ]?banana|image|genie|decision|robotics|computer[- ]?use|audio|gemma|antigravity|deep[- ]?research|latest|gemini[- ]?2\.5|gemini[- ]?2\.0|gemini[- ]?1\.5|\bpro\b|argon|carbon|neon|omni|gemini[- ]?3\.7|gemini[- ]?4[- ]?helium)/i;
+export const EXCLUDED_MODEL_RE = /(embedding|imagen|veo|lyria|tts|transcribe|live|aqa|nano[- ]?banana|image|genie|decision|robotics|computer[- ]?use|audio|gemma[- ]?[123]|antigravity|deep[- ]?research|latest|gemini[- ]?2\.5|gemini[- ]?2\.0|gemini[- ]?1\.5|\bpro\b|argon|carbon|neon|omni|gemini[- ]?3\.7|gemini[- ]?3\.5[- ]?flash(?!-lite)|gemini[- ]?4[- ]?helium)/i;
 
 export function isUsableTranslationModel(id, label = "") {
   const s = `${id || ""} ${label || ""}`.trim();

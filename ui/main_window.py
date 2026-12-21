@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.config import AppConfig, DEFAULT_MODEL_RPD_LIMITS, FREE_GEMINI_MODELS, load_config, save_config
+from core.config import AppConfig, DEFAULT_MODEL_LIMITS, DEFAULT_MODEL_RPD_LIMITS, FREE_GEMINI_MODELS, load_config, save_config
 from core.database import Database, get_pt_reset_info
 from core.translator import TranslationError, discover_gemini_models, is_usable_translation_model
 from core.updater import APP_VERSION, check_for_update
@@ -246,19 +246,25 @@ class MainWindow(QMainWindow):
                 "Đếm từ <b>usageMetadata</b> & RPD. Nếu dùng chung API key ngoài app, bấm <b>Đồng bộ tay</b> trên từng model."
             )
 
-        models: list[tuple[str, str]] = []
-        seen: set[str] = set()
+        models_map: dict[str, str] = {}
         for mid in FREE_GEMINI_MODELS:
-            seen.add(mid)
-            models.append((mid, mid))
+            models_map[mid] = mid
         for d in self.cfg.discovered_models or []:
             mid = d.get("id", "")
             label = d.get("label") or mid
-            if mid and mid not in seen and is_usable_translation_model(mid, label):
-                seen.add(mid)
-                models.append((mid, label))
+            if mid and mid not in models_map and is_usable_translation_model(mid, label):
+                models_map[mid] = label
+
+        preferred_order = list(self.cfg.model_order or self.cfg.enabled_models or FREE_GEMINI_MODELS)
+        ordered_ids: list[str] = []
+        for mid in [*preferred_order, *models_map.keys()]:
+            if mid in models_map and mid not in ordered_ids:
+                ordered_ids.append(mid)
+        self.cfg.model_order = ordered_ids
 
         rpm_badges = {
+            "gemma-4-31b-it": "16K tok • 14.4K RPD",
+            "gemma-4-26b-a4b-it": "16K tok • 14.4K RPD",
             "gemini-3.5-flash-lite": "15 RPM • 250K TPM • Nhanh nhất",
             "gemini-3.1-flash-lite": "15 RPM • 250K TPM • Nhanh",
             "gemini-helium": "5 RPM • 250K TPM • 20 RPD",
@@ -270,7 +276,8 @@ class MainWindow(QMainWindow):
         usage_by_model = self.db.get_usage_today_by_model(self._active_account_id())
         enabled = set(self.cfg.enabled_models or FREE_GEMINI_MODELS[:3])
 
-        for mid, label in models:
+        for idx, mid in enumerate(ordered_ids):
+            label = models_map[mid]
             u = usage_by_model.get(mid, {})
             used = int(u.get("total", 0))
             prompt_t = int(u.get("prompt", 0))
@@ -279,8 +286,11 @@ class MainWindow(QMainWindow):
             reqs = int(u.get("requests", 0))
             is_manual = bool(u.get("is_manual", False))
 
-            limit = max(1000, int((self.cfg.model_token_limits or {}).get(mid, 250000)))
-            default_rpd = DEFAULT_MODEL_RPD_LIMITS.get(mid, 500 if "flash-lite" in mid else 20)
+            default_limit = DEFAULT_MODEL_LIMITS.get(mid, 16000 if mid.startswith("gemma-4-") else 250000)
+            limit = max(1000, int((self.cfg.model_token_limits or {}).get(mid, default_limit)))
+            default_rpd = DEFAULT_MODEL_RPD_LIMITS.get(
+                mid, 14400 if mid.startswith("gemma-4-") else (500 if "flash-lite" in mid else 20)
+            )
             rpd_limit = max(1, int((self.cfg.model_rpd_limits or {}).get(mid, default_rpd)))
             pct = min(100, int(round((used / limit) * 100)))
             is_reached = used >= limit or reqs >= rpd_limit
@@ -298,7 +308,27 @@ class MainWindow(QMainWindow):
             cb = QCheckBox(label)
             cb.setChecked(mid in enabled)
             cb.setStyleSheet("font-weight: bold; font-size: 13px; color: #F8FAFC; border: none;")
-            head.addWidget(cb, 1)
+            head.addWidget(cb)
+
+            rank_txt = "#1 Chính" if idx == 0 else f"#{idx + 1} Phụ"
+            rank_bg = "#14532D" if idx == 0 else "#1E3A8A"
+            rank_fg = "#86EFAC" if idx == 0 else "#93C5FD"
+            rank_lbl = QLabel(rank_txt)
+            rank_lbl.setStyleSheet(f"background: {rank_bg}; color: {rank_fg}; font-size: 10px; font-weight: bold; padding: 2px 7px; border-radius: 9px; border: none;")
+            head.addWidget(rank_lbl)
+            head.addStretch()
+
+            up_btn = QPushButton("▲")
+            up_btn.setFixedWidth(28)
+            up_btn.setEnabled(idx > 0)
+            up_btn.clicked.connect(lambda _=False, i=idx: self._move_model_order(i, -1))
+            head.addWidget(up_btn)
+
+            dn_btn = QPushButton("▼")
+            dn_btn.setFixedWidth(28)
+            dn_btn.setEnabled(idx < len(ordered_ids) - 1)
+            dn_btn.clicked.connect(lambda _=False, i=idx: self._move_model_order(i, 1))
+            head.addWidget(dn_btn)
 
             rpm_lbl = QLabel(rpm_badges.get(mid, "AI Studio"))
             rpm_lbl.setStyleSheet("background: #0F172A; color: #93C5FD; font-size: 11px; padding: 2px 8px; border-radius: 9px; border: none;")
@@ -516,6 +546,14 @@ class MainWindow(QMainWindow):
         self._rebuild_ai_rows()
         self._update_quota_badge()
 
+    def _move_model_order(self, idx: int, delta: int) -> None:
+        order = list(self.cfg.model_order or [])
+        target = idx + delta
+        if 0 <= idx < len(order) and 0 <= target < len(order):
+            order[idx], order[target] = order[target], order[idx]
+            self.cfg.model_order = order
+            self._rebuild_ai_rows()
+
     def _enable_all_models(self) -> None:
         for cb in self._ai_checks.values():
             cb.setChecked(True)
@@ -531,12 +569,17 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Lỗi quét model", str(exc))
 
     def _save_ai_tab(self) -> None:
-        enabled = [mid for mid, cb in self._ai_checks.items() if cb.isChecked()]
+        ordered = [mid for mid in (self.cfg.model_order or []) if mid in self._ai_checks]
+        for mid in self._ai_checks:
+            if mid not in ordered:
+                ordered.append(mid)
+        enabled = [mid for mid in ordered if self._ai_checks[mid].isChecked()]
         if not enabled:
             QMessageBox.warning(self, "Cảnh báo", "Hãy bật ít nhất 1 model AI!")
             return
         limits = {mid: sp.value() for mid, sp in self._ai_limits.items()}
         rpd_limits = {mid: sp.value() for mid, sp in self._ai_rpd_limits.items()}
+        self.cfg.model_order = ordered
         self.cfg.enabled_models = enabled
         self.cfg.gemini_model = enabled[0]
         self.cfg.model_token_limits = limits
@@ -545,7 +588,7 @@ class MainWindow(QMainWindow):
         save_config(self.cfg)
         self._rebuild_ai_rows()
         self._update_quota_badge()
-        QMessageBox.information(self, "Đã lưu", f"Đã lưu {len(enabled)} model AI (tổng hạn mức: {self.cfg.daily_free_limit:,} token/ngày).")
+        QMessageBox.information(self, "Đã lưu", f"Đã lưu {len(enabled)} model AI (chính: {enabled[0]}, tổng hạn mức: {self.cfg.daily_free_limit:,} token/ngày).")
 
     def _build_settings_tab(self) -> QWidget:
         w = QWidget()
@@ -553,45 +596,15 @@ class MainWindow(QMainWindow):
         form.setContentsMargins(20, 20, 20, 20)
         form.setSpacing(10)
 
-        key_hint = QLabel("Quản lý API Key Google AI Studio theo từng tài khoản ở tab 'AI & Hạn mức → Tài khoản Google'.")
+        key_hint = QLabel("Tài khoản Google (API Key), model chính / phụ và hạn mức được quản lý ở tab 'AI & Hạn mức'.")
         key_hint.setWordWrap(True)
         key_hint.setStyleSheet("color: #93C5FD; font-size: 11px; padding: 6px 8px; background: #0F172A; border: 1px solid #334155; border-radius: 6px;")
-
-        self.comic_type_combo = QComboBox()
-        for code, lbl in [("manga", "Manga (Nhật)"), ("manhwa", "Manhwa (Hàn)"), ("manhua", "Manhua (Trung)"), ("comic", "Comic (Âu Mỹ)")]:
-            self.comic_type_combo.addItem(lbl, code)
-        idx = self.comic_type_combo.findData(self.cfg.comic_type)
-        if idx >= 0:
-            self.comic_type_combo.setCurrentIndex(idx)
-
-        self.genre_combo = QComboBox()
-        self.genre_combo.addItems([
-            "Hành động / Fantasy",
-            "Học đường / Đời thường",
-            "Tiên hiệp / Tu tiên",
-            "Đô thị / Hệ thống / Thợ săn",
-            "Hài hước",
-            "Lãng mạn / Ngôn tình",
-            "Kinh dị / Trinh thám",
-            "Isekai / Chuyển sinh",
-        ])
-        self.genre_combo.setCurrentText(self.cfg.default_genre)
-
-        self.order_combo = QComboBox()
-        self.order_combo.addItem("Phải → Trái (Manga)", "RTL")
-        self.order_combo.addItem("Trái → Phải (Manhwa/Manhua/Comic)", "LTR")
-        oidx = self.order_combo.findData(self.cfg.default_reading_order)
-        if oidx >= 0:
-            self.order_combo.setCurrentIndex(oidx)
 
         self.font_size_spin = QSpinBox()
         self.font_size_spin.setRange(10, 48)
         self.font_size_spin.setValue(self.cfg.default_font_size)
 
-        form.addRow("Gemini API Key:", key_hint)
-        form.addRow("Loại truyện mặc định:", self.comic_type_combo)
-        form.addRow("Thể loại mặc định:", self.genre_combo)
-        form.addRow("Thứ tự đọc:", self.order_combo)
+        form.addRow("Cấu hình AI:", key_hint)
         form.addRow("Cỡ chữ tiếng Việt:", self.font_size_spin)
 
         save_btn = QPushButton("Lưu cài đặt")
@@ -601,9 +614,6 @@ class MainWindow(QMainWindow):
         return w
 
     def _save_settings_tab(self) -> None:
-        self.cfg.comic_type = self.comic_type_combo.currentData()
-        self.cfg.default_genre = self.genre_combo.currentText()
-        self.cfg.default_reading_order = self.order_combo.currentData()
         self.cfg.default_font_size = self.font_size_spin.value()
         save_config(self.cfg)
         QMessageBox.information(self, "Đã lưu", "Đã lưu cài đặt thành công!")

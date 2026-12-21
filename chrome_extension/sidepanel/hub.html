@@ -12,7 +12,7 @@
       <img src="../assets/icons/icon48.png" alt="Logo" />
       <div>
         <h1>COMIC TRANSLATOR HUB</h1>
-        <span class="subtitle">v2.8.5 • 7 model AI miễn phí xoay vòng</span>
+        <span class="subtitle">v2.8.6 • Gemma 4 &amp; Gemini miễn phí xoay vòng</span>
       </div>
     </div>
     <div id="quota-box" class="quota-box">
@@ -165,22 +165,8 @@
 
       <div id="gemini-fields">
         <div class="hint" style="margin-top:4px;margin-bottom:8px;padding:7px 9px;background:#0f172a;border:1px solid #334155;border-radius:7px;">
-          Quản lý API Key Google AI Studio trong tab <b>AI &amp; Hạn mức → Tài khoản Google</b>.
+          Tài khoản Google (API Key), model chính / phụ và hạn mức được quản lý trong tab <b>AI &amp; Hạn mức</b>. Loại truyện &amp; thể loại chọn nhanh ở tab <b>Bộ truyện</b>.
         </div>
-        <label>Gemini Model chính</label>
-        <input id="set-gemini-model" type="text" list="gemini-model-presets" placeholder="gemini-3.5-flash-lite" />
-        <label>Chuỗi model dự phòng miễn phí (cách nhau bằng dấu phẩy — tự xoay khi hết token/429/503)</label>
-        <input id="set-gemini-fallback" type="text" placeholder="gemini-3.1-flash-lite, gemini-helium, gemini-4-hydrogen, gemini-3.8-flash, gemini-3.6-flash, gemini-3-flash" />
-        <datalist id="gemini-model-presets">
-          <option value="gemini-3.5-flash-lite"></option>
-          <option value="gemini-3.1-flash-lite"></option>
-          <option value="gemini-helium"></option>
-          <option value="gemini-4-hydrogen"></option>
-          <option value="gemini-3.8-flash"></option>
-          <option value="gemini-3.6-flash"></option>
-          <option value="gemini-3-flash"></option>
-        </datalist>
-        <div class="hint" style="margin-top:4px;">Tự động xoay vòng qua 7 model Text-out miễn phí: <b>3.5 Flash Lite</b>, <b>3.1 Flash Lite</b>, <b>Helium</b>, <b>4 Hydrogen</b>, <b>3.8 Flash</b>, <b>3.6 Flash</b>, <b>3 Flash</b>.</div>
       </div>
 
       <div id="openai-fields" style="display:none;">
@@ -200,51 +186,6 @@
         <div>
           <label>Nhắc sớm khi đạt (%)</label>
           <input id="set-warn" type="number" min="10" max="99" />
-        </div>
-      </div>
-
-      <div class="grid-2">
-        <div>
-          <label>Thứ tự đọc</label>
-          <select id="set-order">
-            <option value="RTL">Phải → Trái (Manga)</option>
-            <option value="LTR">Trái → Phải (Manhwa/Comic)</option>
-          </select>
-        </div>
-        <div>
-          <label>Kiểu hiển thị trang</label>
-          <select id="set-layout">
-            <option value="auto">Tự động nhận diện</option>
-            <option value="single">Single Page (1 trang)</option>
-            <option value="double">Double Page (2 trang đôi)</option>
-            <option value="wide_strip">Wide Strip (Dải ngang)</option>
-            <option value="long_strip">Long Strip (Dải dọc / Webtoon)</option>
-          </select>
-        </div>
-      </div>
-
-      <div class="grid-2">
-        <div>
-          <label>Loại truyện mặc định</label>
-          <select id="set-comic-type">
-            <option value="manga">Manga (Nhật)</option>
-            <option value="manhwa">Manhwa (Hàn)</option>
-            <option value="manhua">Manhua (Trung)</option>
-            <option value="comic">Comic (Âu Mỹ)</option>
-          </select>
-        </div>
-        <div>
-          <label>Thể loại mặc định</label>
-          <select id="set-genre">
-            <option>Hành động / Fantasy</option>
-            <option>Học đường / Đời thường</option>
-            <option>Tiên hiệp / Tu tiên</option>
-            <option>Đô thị / Hệ thống / Thợ săn</option>
-            <option>Hài hước</option>
-            <option>Lãng mạn / Ngôn tình</option>
-            <option>Kinh dị / Trinh thám</option>
-            <option>Isekai / Chuyển sinh</option>
-          </select>
         </div>
       </div>
 
