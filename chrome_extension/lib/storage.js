@@ -5,15 +5,25 @@ export const FREE_GEMINI_MODELS = [
   "gemini-3.1-flash-lite"
 ];
 
+export const DEFAULT_MODEL_TOKEN_LIMITS = {
+  "gemini-3.5-flash-lite": 250000,
+  "gemini-helium": 250000,
+  "gemini-4-hydrogen": 250000,
+  "gemini-3.1-flash-lite": 250000,
+  "gpt-4o-mini": 200000
+};
+
 export const DEFAULT_SETTINGS = {
   provider: "gemini", // "gemini" | "openai"
   geminiApiKey: "",
   geminiModel: "gemini-3.5-flash-lite",
   geminiFallbackModel: "gemini-helium, gemini-4-hydrogen, gemini-3.1-flash-lite",
+  enabledModels: ["gemini-3.5-flash-lite", "gemini-helium", "gemini-4-hydrogen"],
+  modelTokenLimits: { ...DEFAULT_MODEL_TOKEN_LIMITS },
   openaiApiKey: "",
   openaiBaseUrl: "https://api.openai.com/v1",
   openaiModel: "gpt-4o-mini",
-  dailyTokenLimit: 250000,
+  dailyTokenLimit: 750000,
   warnThresholdPercent: 80,
   readingOrder: "RTL", // "RTL" | "LTR"
   layoutMode: "auto", // "auto" | "single" | "double" | "wide_strip" | "long_strip"
@@ -62,30 +72,84 @@ export async function saveSettings(partial) {
   return merged;
 }
 
+export async function getModelQuotas(settingsOverride = null) {
+  const settings = settingsOverride || (await getSettings());
+  const { tokensByDayByModel = {} } = await chrome.storage.local.get("tokensByDayByModel");
+  const key = todayKey();
+  const dayMap = tokensByDayByModel[key] || {};
+  const limits = { ...DEFAULT_MODEL_TOKEN_LIMITS, ...(settings.modelTokenLimits || {}) };
+  const warnPercent = Math.max(10, Math.min(99, Number(settings.warnThresholdPercent || 80)));
+
+  const list = [...FREE_GEMINI_MODELS];
+  if (settings.provider === "openai" && settings.openaiModel && !list.includes(settings.openaiModel)) {
+    list.push(settings.openaiModel);
+  }
+
+  const quotas = {};
+  for (const m of list) {
+    const usedTokens = Number(dayMap[m] || 0);
+    const limit = Math.max(1000, Number(limits[m] || 250000));
+    const percent = Math.min(100, Math.round((usedTokens / limit) * 100));
+    const isReached = usedTokens >= limit;
+    const isWarning = !isReached && usedTokens >= Math.floor((limit * warnPercent) / 100);
+    quotas[m] = { model: m, usedTokens, limit, percent, isWarning, isReached };
+  }
+  return quotas;
+}
+
 export async function getQuotaStatus(settingsOverride = null) {
   const settings = settingsOverride || (await getSettings());
   const { tokensByDay = {} } = await chrome.storage.local.get("tokensByDay");
+  const modelQuotas = await getModelQuotas(settings);
   const key = todayKey();
+  const enabled =
+    Array.isArray(settings.enabledModels) && settings.enabledModels.length
+      ? settings.enabledModels
+      : FREE_GEMINI_MODELS;
+
   const usedTokens = Number(tokensByDay[key] || 0);
-  const dailyTokenLimit = Math.max(1000, Number(settings.dailyTokenLimit || 250000));
+  const combinedEnabledLimit = enabled.reduce(
+    (sum, m) => sum + (modelQuotas[m]?.limit || 0),
+    0
+  );
+  const dailyTokenLimit = Math.max(
+    1000,
+    settings.provider === "openai"
+      ? Number(settings.dailyTokenLimit || 200000)
+      : combinedEnabledLimit || Number(settings.dailyTokenLimit || 250000)
+  );
   const warnPercent = Math.max(10, Math.min(99, Number(settings.warnThresholdPercent || 80)));
   const percent = Math.min(100, Math.round((usedTokens / dailyTokenLimit) * 100));
-  const isReached = usedTokens >= dailyTokenLimit;
+  const allEnabledReached =
+    settings.provider === "gemini" &&
+    enabled.every((m) => modelQuotas[m]?.isReached);
+  const isReached = allEnabledReached || usedTokens >= dailyTokenLimit;
   const isWarning = !isReached && usedTokens >= Math.floor((dailyTokenLimit * warnPercent) / 100);
-  return { usedTokens, dailyTokenLimit, warnPercent, percent, isWarning, isReached, day: key };
+  return { usedTokens, dailyTokenLimit, warnPercent, percent, isWarning, isReached, day: key, modelQuotas };
 }
 
-export async function addTokenUsage(tokensUsed) {
+export async function addTokenUsage(tokensUsed, modelName = "") {
   const delta = Math.max(0, Math.round(Number(tokensUsed) || 0));
-  const { tokensByDay = {} } = await chrome.storage.local.get("tokensByDay");
+  const { tokensByDay = {}, tokensByDayByModel = {} } = await chrome.storage.local.get([
+    "tokensByDay",
+    "tokensByDayByModel"
+  ]);
   const key = todayKey();
   tokensByDay[key] = Number(tokensByDay[key] || 0) + delta;
-  // Keep only last 14 days
-  const keys = Object.keys(tokensByDay).sort();
-  while (keys.length > 14) {
-    delete tokensByDay[keys.shift()];
+
+  if (modelName) {
+    if (!tokensByDayByModel[key]) tokensByDayByModel[key] = {};
+    tokensByDayByModel[key][modelName] = Number(tokensByDayByModel[key][modelName] || 0) + delta;
   }
-  await chrome.storage.local.set({ tokensByDay });
+
+  // Keep only last 14 days
+  for (const store of [tokensByDay, tokensByDayByModel]) {
+    const keys = Object.keys(store).sort();
+    while (keys.length > 14) {
+      delete store[keys.shift()];
+    }
+  }
+  await chrome.storage.local.set({ tokensByDay, tokensByDayByModel });
   return getQuotaStatus();
 }
 

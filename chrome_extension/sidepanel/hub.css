@@ -355,3 +355,64 @@ input[type="range"] {
 .pipe-row.done .pipe-title { color: #86efac; }
 .pipe-row.error .pipe-fill { background: #ef4444; }
 .pipe-row.error .pipe-title { color: #fca5a5; }
+
+/* Per-model AI quota card */
+.ai-card {
+  background: #1e293b;
+  border: 1px solid #334155;
+  border-radius: 10px;
+  padding: 10px;
+}
+
+.ai-card.disabled {
+  opacity: 0.6;
+}
+
+.ai-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.ai-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 700;
+  color: #f8fafc;
+  cursor: pointer;
+  margin: 0;
+}
+
+.ai-rpm {
+  font-size: 10.5px;
+  color: #93c5fd;
+  background: #0f172a;
+  padding: 2px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.ai-limit-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.ai-limit-row input {
+  width: 120px;
+  padding: 4px 6px;
+  font-size: 12px;
+}
+
+.ai-quota-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: #cbd5e1;
+  margin: 8px 0 4px;
+}

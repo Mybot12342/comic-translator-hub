@@ -293,7 +293,12 @@ async function handleMessage(msg, sender) {
         ? await fetchImageAsBase64(inlineDataUrl)
         : await fetchImageAsBase64(imageUrl, refUrl);
 
-      // 4. Call Vision AI with full-chapter rolling context + series glossary
+      // 4. Call Vision AI with full-chapter rolling context + series glossary (skip models out of token quota)
+      const exhaustedModels = new Set(
+        Object.values(quotaBefore.modelQuotas || {})
+          .filter((mq) => mq.isReached)
+          .map((mq) => mq.model)
+      );
       const glossary = await getSeriesGlossary(seriesTitle);
       const result = await translateComicImage({
         settings,
@@ -306,10 +311,11 @@ async function handleMessage(msg, sender) {
         prevContext,
         pageIndex,
         totalPages,
-        preferredModel
+        preferredModel,
+        exhaustedModels
       });
 
-      // 5. Save cache, token usage counter, and series/history Hub
+      // 5. Save cache, per-model token usage counter, and series/history Hub
       if (imageUrl) {
         await setCachedPage(imageUrl, {
           bubbles: result.bubbles,
@@ -317,7 +323,7 @@ async function handleMessage(msg, sender) {
           pageUrl: refUrl
         });
       }
-      const quotaAfter = await addTokenUsage(result.tokensUsed);
+      const quotaAfter = await addTokenUsage(result.tokensUsed, result.usedModel);
       await upsertSeriesProgress({
         seriesTitle,
         chapterTitle: pageTitle || seriesTitle,

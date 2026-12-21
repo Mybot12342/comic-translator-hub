@@ -184,7 +184,8 @@ export async function translateComicImage({
   prevContext,
   pageIndex = 1,
   totalPages = 1,
-  preferredModel = ""
+  preferredModel = "",
+  exhaustedModels = new Set()
 }) {
   const prompt = buildAutoScanPrompt({
     genre: genre || settings.defaultGenre,
@@ -200,7 +201,7 @@ export async function translateComicImage({
   if (settings.provider === "openai") {
     result = await callOpenAI(settings, prompt, mimeType, base64Data);
   } else {
-    result = await callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel);
+    result = await callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel, exhaustedModels);
   }
 
   const parsed = extractJson(result.rawText);
@@ -224,8 +225,13 @@ const FREE_MODEL_POOL = [
 const _modelRequests = new Map();
 const _modelCooldownUntil = new Map();
 
-function buildModelChain(settings, preferredModel = "") {
-  const primary = (preferredModel || settings.geminiModel || "gemini-3.5-flash-lite").trim();
+function buildModelChain(settings, preferredModel = "", exhaustedModels = new Set()) {
+  const enabledList =
+    Array.isArray(settings.enabledModels) && settings.enabledModels.length > 0
+      ? settings.enabledModels
+      : FREE_MODEL_POOL;
+
+  const primary = (preferredModel || settings.geminiModel || enabledList[0]).trim();
   const rawFallbacks = String(settings.geminiFallbackModel || "")
     .split(/[,;\n]+/)
     .map((s) => s.trim())
@@ -233,11 +239,12 @@ function buildModelChain(settings, preferredModel = "") {
 
   const seen = new Set();
   const chain = [];
-  for (const m of [primary, settings.geminiModel, ...rawFallbacks, ...FREE_MODEL_POOL]) {
-    if (m && !seen.has(m)) {
-      seen.add(m);
-      chain.push(m);
-    }
+  for (const m of [primary, ...enabledList, ...rawFallbacks]) {
+    if (!m || seen.has(m)) continue;
+    if (exhaustedModels.has(m)) continue;
+    if (enabledList.length > 0 && !enabledList.includes(m)) continue;
+    seen.add(m);
+    chain.push(m);
   }
   return chain;
 }
@@ -281,7 +288,7 @@ function parseRetrySeconds(rawText) {
   return 65;
 }
 
-async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel = "") {
+async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel = "", exhaustedModels = new Set()) {
   const apiKey = (settings.geminiApiKey || "").trim();
   if (!apiKey) {
     throw new TranslationError(
@@ -289,7 +296,12 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     );
   }
 
-  const chain = buildModelChain(settings, preferredModel);
+  const chain = buildModelChain(settings, preferredModel, exhaustedModels);
+  if (chain.length === 0) {
+    throw new QuotaExceededError(
+      "Tất cả model AI bạn bật đều đã hết hạn mức token hôm nay. Hãy bật thêm model trong tab 'AI & Hạn mức' hoặc chờ sang ngày mai."
+    );
+  }
   let lastError = null;
 
   // Pass 1: try every model that isn't cooling down or at RPM cap

@@ -12,7 +12,7 @@
       <img src="../assets/icons/icon48.png" alt="Logo" />
       <div>
         <h1>COMIC TRANSLATOR HUB</h1>
-        <span class="subtitle">v2.3 • 6 bước song song 3 model free</span>
+        <span class="subtitle">v2.3.1 • Chọn AI &amp; Hạn mức riêng từng model</span>
       </div>
     </div>
     <div id="quota-box" class="quota-box">
@@ -26,8 +26,9 @@
 
   <nav class="tabs">
     <button class="tab active" data-tab="hub">Bộ truyện</button>
+    <button class="tab" data-tab="ai">AI &amp; Hạn mức</button>
     <button class="tab" data-tab="history">Lịch sử</button>
-    <button class="tab" data-tab="settings">Cài đặt &amp; Font</button>
+    <button class="tab" data-tab="settings">Cài đặt</button>
   </nav>
 
   <!-- TAB 1: HUB -->
@@ -56,7 +57,18 @@
     </section>
   </main>
 
-  <!-- TAB 2: HISTORY -->
+  <!-- TAB 2: AI MODELS & PER-MODEL QUOTAS -->
+  <main id="tab-ai" class="panel">
+    <section class="section">
+      <h2>Chọn AI dịch &amp; Hạn mức token từng AI</h2>
+      <p class="hint">Bật/tắt từng model miễn phí bên dưới và đặt hạn mức token riêng. Khi 1 AI chạm giới hạn token của nó, app tự động chuyển sang AI còn lại!</p>
+      <div id="ai-model-list" class="card-list"></div>
+      <button id="btn-save-ai" class="btn btn-primary full" style="margin-top:12px;">Lưu lựa chọn AI &amp; Hạn mức</button>
+      <div id="ai-save-msg" class="hint"></div>
+    </section>
+  </main>
+
+  <!-- TAB 3: HISTORY -->
   <main id="tab-history" class="panel">
     <section class="section">
       <div class="sec-head">

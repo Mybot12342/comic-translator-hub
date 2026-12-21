@@ -249,6 +249,58 @@ function renderPipeline(pipe) {
   }
 }
 
+const AI_MODEL_CATALOG = [
+  { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite", rpm: "15 RPM • Nhanh nhất" },
+  { id: "gemini-helium", label: "Gemini Helium", rpm: "5 RPM • Dịch mượt" },
+  { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", rpm: "5 RPM • Ngữ cảnh tốt" },
+  { id: "gemini-3.1-flash-lite", label: "Gemini 3.1 Flash Lite", rpm: "Dự phòng" }
+];
+
+function renderAiModelsTab(settings, quota) {
+  const list = document.getElementById("ai-model-list");
+  if (!list) return;
+  list.innerHTML = "";
+  const enabled = new Set(
+    Array.isArray(settings.enabledModels) && settings.enabledModels.length
+      ? settings.enabledModels
+      : ["gemini-3.5-flash-lite", "gemini-helium", "gemini-4-hydrogen"]
+  );
+  const limits = settings.modelTokenLimits || {};
+  const modelQuotas = quota?.modelQuotas || {};
+
+  for (const m of AI_MODEL_CATALOG) {
+    const isOn = enabled.has(m.id);
+    const mq = modelQuotas[m.id] || { usedTokens: 0, limit: limits[m.id] || 250000, percent: 0, isWarning: false, isReached: false };
+    const card = document.createElement("div");
+    card.className = `ai-card${isOn ? "" : " disabled"}`;
+    const barColor = mq.isReached ? "#ef4444" : mq.isWarning ? "#f59e0b" : "#3b82f6";
+    const statusText = mq.isReached ? "⛔ Đã hết" : mq.isWarning ? "⚠ Sắp hết" : "";
+
+    card.innerHTML = `
+      <div class="ai-head">
+        <label class="ai-toggle">
+          <input type="checkbox" class="ai-enable" data-model="${m.id}" ${isOn ? "checked" : ""} />
+          <span>${m.label}</span>
+        </label>
+        <span class="ai-rpm">${m.rpm}</span>
+      </div>
+      <div class="ai-limit-row">
+        <span>Hạn mức token / ngày:</span>
+        <input type="number" class="ai-limit-input" data-model="${m.id}" min="1000" step="10000" value="${limits[m.id] || mq.limit || 250000}" />
+      </div>
+      <div class="ai-quota-meta">
+        <span>Đã dùng: <b>${Number(mq.usedTokens || 0).toLocaleString("vi-VN")}</b> / ${Number(mq.limit || 250000).toLocaleString("vi-VN")} ${statusText}</span>
+        <span>${mq.percent || 0}%</span>
+      </div>
+      <div class="quota-bar"><div class="quota-fill" style="width:${mq.percent || 0}%;background:${barColor};"></div></div>
+    `;
+    card.querySelector(".ai-enable").addEventListener("change", (e) => {
+      card.classList.toggle("disabled", !e.target.checked);
+    });
+    list.appendChild(card);
+  }
+}
+
 async function refreshAll() {
   const data = await sendBg({ type: "GET_BOOTSTRAP" });
   renderQuota(data.quota);
@@ -256,6 +308,7 @@ async function refreshAll() {
   renderHistory(data.history);
   renderErrorLogs(data.errorLogs);
   populateSettings(data.settings);
+  renderAiModelsTab(data.settings, data.quota);
   const p = await sendBg({ type: "GET_PIPELINE" }).catch(() => null);
   if (p?.pipelineStatus) renderPipeline(p.pipelineStatus);
 }
@@ -293,6 +346,36 @@ document.getElementById("btn-reset-font").addEventListener("click", () => {
   currentSettings.customFontDataUrl = "";
   document.getElementById("set-custom-font").value = "";
   document.getElementById("custom-font-status").textContent = "Đã đặt lại về 3 font mặc định (bấm Lưu cài đặt).";
+});
+
+document.getElementById("btn-save-ai").addEventListener("click", async () => {
+  const enabledModels = Array.from(document.querySelectorAll(".ai-enable:checked")).map((el) => el.dataset.model);
+  const msg = document.getElementById("ai-save-msg");
+  if (!enabledModels.length) {
+    msg.textContent = "⚠ Hãy bật ít nhất 1 model AI để dịch!";
+    return;
+  }
+  const modelTokenLimits = { ...(currentSettings.modelTokenLimits || {}) };
+  document.querySelectorAll(".ai-limit-input").forEach((el) => {
+    modelTokenLimits[el.dataset.model] = Math.max(1000, Number(el.value) || 250000);
+  });
+  const combinedLimit = enabledModels.reduce((s, m) => s + (modelTokenLimits[m] || 250000), 0);
+  const resp = await sendBg({
+    type: "SAVE_SETTINGS",
+    settings: {
+      enabledModels,
+      modelTokenLimits,
+      geminiModel: enabledModels[0],
+      geminiFallbackModel: enabledModels.slice(1).join(", "),
+      dailyTokenLimit: combinedLimit
+    }
+  });
+  currentSettings = { ...resp.settings };
+  renderQuota(resp.quota);
+  renderAiModelsTab(resp.settings, resp.quota);
+  sendToActiveTab({ type: "CMD_SETTINGS_UPDATED", settings: resp.settings }).catch(() => {});
+  msg.textContent = `✓ Đã lưu ${enabledModels.length} AI đang bật (tổng hạn mức: ${combinedLimit.toLocaleString("vi-VN")} token/ngày)!`;
+  setTimeout(() => (msg.textContent = ""), 3500);
 });
 
 document.getElementById("btn-save-settings").addEventListener("click", async () => {
