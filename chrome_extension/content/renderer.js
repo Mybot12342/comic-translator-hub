@@ -178,15 +178,24 @@
     ctx.closePath();
   }
 
-  function drawCleanSolidBubble(ctx, x, y, w, h, r, g, b, luma) {
+  function drawEllipseBubble(ctx, x, y, w, h) {
+    ctx.beginPath();
+    ctx.ellipse(x + w / 2, y + h / 2, Math.max(1, w / 2), Math.max(1, h / 2), 0, 0, Math.PI * 2);
+    ctx.closePath();
+  }
+
+  function drawCleanSolidBubble(ctx, x, y, w, h, r, g, b, luma, useEllipse = false) {
     // Keep white manga bubbles crisp white without bleeding over black bubble outlines
     const fr = luma >= 205 ? 255 : r;
     const fg = luma >= 205 ? 255 : g;
     const fb = luma >= 205 ? 255 : b;
     ctx.save();
-    // Tight inset rounded fill strictly within the text box (never destroys outer bubble border)
-    const rx = Math.min(w, h) * 0.22;
-    drawRoundedRect(ctx, x, y, w, h, rx);
+    if (useEllipse) {
+      drawEllipseBubble(ctx, x, y, w, h);
+    } else {
+      const rx = Math.min(w, h) * 0.22;
+      drawRoundedRect(ctx, x, y, w, h, rx);
+    }
     ctx.fillStyle = `rgb(${fr},${fg},${fb})`;
     ctx.fill();
     ctx.restore();
@@ -494,6 +503,7 @@
     ctx.imageSmoothingQuality = "high";
 
     const globalScale = Number(settings.fontScale || 1.0);
+    const isManga = (settings.comicType || "manga") === "manga";
     const items = [];
 
     for (const b of bubbles || []) {
@@ -532,7 +542,7 @@
         ctx.fill();
         ctx.restore();
       } else {
-        drawCleanSolidBubble(ctx, box.x, box.y, box.w, box.h, bg.r, bg.g, bg.b, bg.luma);
+        drawCleanSolidBubble(ctx, box.x, box.y, box.w, box.h, bg.r, bg.g, bg.b, bg.luma, isManga);
       }
     }
 
@@ -550,9 +560,13 @@
       const fitted = fitTextToBox(ctx, displayText, spec, maxW, maxH, globalScale, Number(b.font_scale || 1.0), imgW, isEmphasis);
 
       ctx.save();
-      // Hard clip so text can NEVER overflow outside its speech/narration box
-      ctx.beginPath();
-      ctx.rect(box.x, box.y, box.w, box.h);
+      // Hard clip matching bubble shape so text NEVER overflows outside oval manga bubbles or boxes
+      if (isManga && bgType === "solid_bubble") {
+        drawEllipseBubble(ctx, box.x, box.y, box.w, box.h);
+      } else {
+        ctx.beginPath();
+        ctx.rect(box.x, box.y, box.w, box.h);
+      }
       ctx.clip();
 
       ctx.font = makeFontString(spec, fitted.size);
