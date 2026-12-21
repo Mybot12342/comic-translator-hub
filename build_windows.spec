@@ -4,7 +4,10 @@ a = Analysis(
     ['app.py'],
     pathex=['.'],
     binaries=[],
-    datas=[('chrome_extension/assets/fonts/ComicDialogue.ttf', 'assets/fonts')],
+    datas=[
+        ('chrome_extension/assets/fonts/ComicDialogue.ttf', 'assets/fonts'),
+        ('assets/icon.png', 'assets'),
+    ],
     hiddenimports=['PySide6', 'PIL', 'cv2', 'numpy', 'requests'],
     hookspath=[],
     hooksconfig={},
@@ -29,4 +32,5 @@ exe = EXE(
     runtime_tmpdir=None,
     console=False,
     disable_windowed_traceback=False,
+    icon='assets/icon.ico',
 )

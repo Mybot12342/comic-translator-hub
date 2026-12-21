@@ -1392,7 +1392,11 @@
   }
 
   function mountFab() {
-    if (fabEl || !document.body) return;
+    if (fabEl) {
+      fabEl.style.display = "block";
+      return;
+    }
+    if (!document.body) return;
     fabEl = document.createElement("div");
     fabEl.id = "cth-fab";
     fabEl.innerHTML = `
@@ -1409,6 +1413,7 @@
         <button class="cth-btn cth-btn-active" id="cth-toggle" title="Phím tắt: Alt+T">Dịch</button>
         <button class="cth-btn" id="cth-edit" title="Bật rồi click lên chữ đã dịch để sửa">Sửa</button>
         <button class="cth-btn" id="cth-open-hub" title="Mở Hub Bộ truyện & Cài đặt">Hub</button>
+        <button class="cth-btn" id="cth-close-fab" title="Ẩn thanh nổi này (mở lại từ Hub hoặc F5)" style="padding:6px 8px;color:#fca5a5;">✕</button>
       </div>
       <div class="cth-status-bar" id="cth-status" style="display:none;"></div>
     `;
@@ -1457,6 +1462,11 @@
     });
     fabEl.querySelector("#cth-open-hub").addEventListener("click", () => {
       sendBg({ type: "OPEN_SIDEPANEL" }).catch(() => {});
+    });
+    fabEl.querySelector("#cth-close-fab").addEventListener("click", () => {
+      stopScrollMode();
+      closeInlineEditor();
+      if (fabEl) fabEl.style.display = "none";
     });
 
     updateFabButtons();
