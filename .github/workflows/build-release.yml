@@ -50,19 +50,6 @@ jobs:
             ${{ env.WIN_ZIP }}
           generate_release_notes: true
 
-      - name: Delete old releases & tags (keep latest 5)
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $releases = gh release list --limit 50 --json tagName,publishedAt | ConvertFrom-Json | Sort-Object -Property publishedAt -Descending
-          $toDelete = $releases | Select-Object -Skip 5
-          foreach ($rel in $toDelete) {
-            Write-Host "Deleting old release & tag: $($rel.tagName)"
-            gh release delete $rel.tagName --yes --cleanup-tag
-          }
-
       - name: Upload Artifacts (manual run)
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/upload-artifact@v4

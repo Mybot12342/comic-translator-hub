@@ -446,7 +446,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     }
   }
 
-  // Pass 2: if all models are briefly cooling down, wait for the soonest one (up to 65s) and retry once
+  // Pass 2: if a model is briefly cooling down (<=22s, safely under MV3 Service Worker idle cutoff), wait and retry once
   let soonestModel = null;
   let soonestTime = Infinity;
   for (const model of chain) {
@@ -457,8 +457,8 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     }
   }
 
-  if (soonestModel && soonestTime - Date.now() <= 65000) {
-    const waitMs = Math.max(1500, soonestTime - Date.now());
+  if (soonestModel && soonestTime - Date.now() <= 22000) {
+    const waitMs = Math.max(1200, soonestTime - Date.now());
     await sleep(waitMs);
     recordModelRequest(soonestModel);
     return await callGeminiSingle(apiKey, soonestModel, prompt, mimeType, base64Data, singleBubble, onRawUsage);

@@ -35,11 +35,19 @@
   let editBtn = null;
   let modeSelect = null;
 
-  function sendBg(payload) {
+  function sendBg(payload, attempt = 0) {
     return new Promise((resolve, reject) => {
       chrome.runtime.sendMessage(payload, (resp) => {
         if (chrome.runtime.lastError) {
-          reject(new Error(chrome.runtime.lastError.message));
+          const msg = chrome.runtime.lastError.message || "";
+          // MV3 Service Worker can briefly close the channel during long requests; retry once automatically
+          if (attempt < 1 && /message channel closed|receiving end does not exist/i.test(msg)) {
+            setTimeout(() => {
+              sendBg(payload, attempt + 1).then(resolve, reject);
+            }, 450);
+            return;
+          }
+          reject(new Error(msg));
           return;
         }
         if (!resp) {
