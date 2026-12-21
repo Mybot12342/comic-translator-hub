@@ -1715,6 +1715,41 @@
         }
       }
       sendResponse({ ok: true });
+    } else if (msg.type === "CMD_SCRAPE_AISTUDIO_RATELIMIT") {
+      if (location.hostname !== "aistudio.google.com") {
+        sendResponse({ ok: false, rows: [] });
+        return false;
+      }
+      const parseCompactNum = (raw) => {
+        const s = String(raw || "").trim().replace(/,/g, "");
+        const m = s.match(/^(\d+(?:\.\d+)?)\s*([KMB])?$/i);
+        if (!m) return NaN;
+        const val = parseFloat(m[1]);
+        const unit = (m[2] || "").toUpperCase();
+        if (unit === "K") return Math.round(val * 1000);
+        if (unit === "M") return Math.round(val * 1000000);
+        if (unit === "B") return Math.round(val * 1000000000);
+        return Math.round(val);
+      };
+      const rows = [];
+      const rowEls = document.querySelectorAll("tr, [role='row'], mat-row");
+      for (const tr of rowEls) {
+        const txt = (tr.innerText || "").replace(/\s+/g, " ").trim();
+        if (!txt || !/\//.test(txt)) continue;
+        // Match pairs like "23 / 15", "26.32K / 250K", "319 / 500", "71 / 14.4K"
+        const ratios = [...txt.matchAll(/(\d+(?:\.\d+)?[KMB]?)\s*\/\s*(\d+(?:\.\d+)?[KMB]?)/gi)];
+        if (ratios.length < 3) continue;
+        // First cell text is the model display name
+        const firstCell = tr.querySelector("td, [role='cell'], mat-cell");
+        const name = (firstCell?.innerText || txt.split(/\s{2,}|\t/)[0] || "").trim();
+        const rpdMatch = ratios[ratios.length - 1];
+        const rpdUsed = parseCompactNum(rpdMatch[1]);
+        const rpdLimit = parseCompactNum(rpdMatch[2]);
+        if (name && Number.isFinite(rpdUsed)) {
+          rows.push({ name, rpdUsed, rpdLimit: Number.isFinite(rpdLimit) ? rpdLimit : 0 });
+        }
+      }
+      sendResponse({ ok: true, rows });
     }
     return false;
   });

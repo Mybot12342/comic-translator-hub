@@ -172,7 +172,15 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
 _NO_MEDIA_RES_MODELS: set[str] = set()
 
 
-def _call_gemini_single(api_key: str, model: str, prompt: str, mime: str, img_b64: str, single_bubble: bool = False) -> tuple[str, int]:
+def _call_gemini_single(
+    api_key: str,
+    model: str,
+    prompt: str,
+    mime: str,
+    img_b64: str,
+    single_bubble: bool = False,
+    on_attempt=None,
+) -> tuple[str, int]:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     is_gemma = model.lower().startswith("gemma-")
     think_mode = _MODEL_THINKING_MODE.get(model, "level_minimal")
@@ -202,6 +210,11 @@ def _call_gemini_single(api_key: str, model: str, prompt: str, mime: str, img_b6
         ],
         "generationConfig": gen_cfg,
     }
+    if callable(on_attempt):
+        try:
+            on_attempt(model)
+        except Exception:
+            pass
     timeout_sec = (18 if single_bubble else 28) if is_gemma else (20 if single_bubble else 45)
     try:
         resp = requests.post(url, params={"key": api_key}, json=payload, timeout=timeout_sec)

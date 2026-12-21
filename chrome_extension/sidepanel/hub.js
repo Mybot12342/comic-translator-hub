@@ -685,6 +685,22 @@ document.getElementById("btn-open-aistudio-quota")?.addEventListener("click", ()
   chrome.tabs.create({ url: "https://aistudio.google.com/rate-limit" });
 });
 
+document.getElementById("btn-sync-aistudio-tab")?.addEventListener("click", async () => {
+  const msg = document.getElementById("ai-save-msg");
+  if (msg) msg.textContent = "Đang đọc bảng RPD từ tab aistudio.google.com/rate-limit...";
+  try {
+    const resp = await sendBg({ type: "SYNC_FROM_AISTUDIO_TAB" });
+    renderQuota(resp.quota);
+    renderAiModelsTab(currentSettings, resp.quota);
+    if (msg) msg.textContent = `✓ Đã đồng bộ chính xác RPD cho ${resp.syncedCount} model từ tab AI Studio!`;
+    setTimeout(() => {
+      if (msg) msg.textContent = "";
+    }, 4000);
+  } catch (err) {
+    if (msg) msg.textContent = `⚠ ${err.message}`;
+  }
+});
+
 document.getElementById("btn-save-ai").addEventListener("click", async () => {
   const enabledModels = Array.from(document.querySelectorAll(".ai-enable:checked")).map((el) => el.dataset.model);
   const msg = document.getElementById("ai-save-msg");

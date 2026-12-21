@@ -177,6 +177,68 @@ async function handleMessage(msg, sender) {
       return { quota: await getQuotaStatus(settings, getTpmSnapshot()) };
     }
 
+    case "SYNC_FROM_AISTUDIO_TAB": {
+      const settings = await getSettings();
+      const tabs = await chrome.tabs.query({ url: "https://aistudio.google.com/*" });
+      const targetTab =
+        tabs.find((t) => String(t.url || "").includes("rate-limit")) ||
+        tabs[0];
+      if (!targetTab?.id) {
+        throw new Error("Chưa thấy tab aistudio.google.com/rate-limit đang mở. Hãy bấm nút mở AI Studio phía trên trước rồi thử lại.");
+      }
+      const scrape = await new Promise((resolve, reject) => {
+        chrome.tabs.sendMessage(targetTab.id, { type: "CMD_SCRAPE_AISTUDIO_RATELIMIT" }, (resp) => {
+          if (chrome.runtime.lastError) {
+            reject(new Error("Hãy tải lại (F5) tab aistudio.google.com/rate-limit rồi bấm đồng bộ lại nhé!"));
+            return;
+          }
+          resolve(resp);
+        });
+      });
+      const rows = Array.isArray(scrape?.rows) ? scrape.rows : [];
+      if (!rows.length) {
+        throw new Error("Không tìm thấy bảng RPD trên tab AI Studio. Hãy mở đúng mục Rate Limits (aistudio.google.com/rate-limit) và chờ bảng tải xong.");
+      }
+
+      const nameToId = {
+        "gemma 4 31b": "gemma-4-31b-it",
+        "gemma 4 31b it": "gemma-4-31b-it",
+        "gemma 4 26b": "gemma-4-26b-a4b-it",
+        "gemma 4 26b a4b it": "gemma-4-26b-a4b-it",
+        "gemini 3.5 flash lite": "gemini-3.5-flash-lite",
+        "gemini 3.1 flash lite": "gemini-3.1-flash-lite",
+        "gemini helium": "gemini-helium",
+        "gemini 4 hydrogen": "gemini-4-hydrogen",
+        "gemini 3.8 flash": "gemini-3.8-flash",
+        "gemini 3.6 flash": "gemini-3.6-flash",
+        "gemini 3 flash": "gemini-3-flash"
+      };
+
+      const quotaBefore = await getQuotaStatus(settings, getTpmSnapshot());
+      let syncedCount = 0;
+      for (const row of rows) {
+        const key = String(row.name || "").trim().toLowerCase().replace(/\s+/g, " ");
+        const modelId = nameToId[key];
+        if (!modelId) continue;
+        const cur = quotaBefore.modelQuotas?.[modelId];
+        const rpdUsed = Math.max(0, Math.round(Number(row.rpdUsed) || 0));
+        const rpdLimit = Number(cur?.rpdLimit || 20);
+        await setModelUsageOverride(modelId, {
+          usedTokens: Number(cur?.usedTokens || 0),
+          usedRequests: rpdUsed,
+          clearLock: rpdUsed < rpdLimit
+        });
+        syncedCount++;
+      }
+      if (!syncedCount) {
+        throw new Error("Không khớp được tên model nào trong bảng Rate Limits của AI Studio.");
+      }
+      return {
+        syncedCount,
+        quota: await getQuotaStatus(settings, getTpmSnapshot())
+      };
+    }
+
     case "UPSERT_GOOGLE_ACCOUNT": {
       const settings = await upsertGoogleAccount({
         id: msg.id || "",
@@ -475,6 +537,10 @@ async function handleMessage(msg, sender) {
           preferredModel,
           exhaustedModels,
           singleBubble,
+          onRequestAttempt: async ({ model }) => {
+            recordedViaCallback = true;
+            await addTokenUsage({ totalTokens: 0, requests: 1 }, model);
+          },
           onRawUsage: async ({ model, usageMeta, tokensUsed }) => {
             recordedViaCallback = true;
             recordTpmTokens(model, tokensUsed);

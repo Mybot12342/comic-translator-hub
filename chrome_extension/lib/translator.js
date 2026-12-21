@@ -228,7 +228,8 @@ export async function translateComicImage({
   preferredModel = "",
   exhaustedModels = new Set(),
   singleBubble = false,
-  onRawUsage = null
+  onRawUsage = null,
+  onRequestAttempt = null
 }) {
   const prompt = singleBubble
     ? buildSingleBubblePrompt({
@@ -250,9 +251,9 @@ export async function translateComicImage({
 
   let result;
   if (settings.provider === "openai") {
-    result = await callOpenAI(settings, prompt, mimeType, base64Data, onRawUsage);
+    result = await callOpenAI(settings, prompt, mimeType, base64Data, onRawUsage, onRequestAttempt);
   } else {
-    result = await callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel, exhaustedModels, singleBubble, onRawUsage);
+    result = await callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel, exhaustedModels, singleBubble, onRawUsage, onRequestAttempt);
   }
 
   const parsed = extractJson(result.rawText);
@@ -344,10 +345,10 @@ function buildModelChain(settings, preferredModel = "", exhaustedModels = new Se
 }
 
 function getModelRpmCap(model) {
-  // Based on Google AI Studio Free Tier limits
+  // Stay slightly below Google AI Studio Free Tier RPM limits so we don't trigger 429 bursts (e.g. 23/15 or 6/5)
   if (/^gemma-4-/i.test(model)) return 28; // AI Studio cap: 30 RPM
-  if (model.includes("flash-lite")) return 14;
-  return 5;
+  if (model.includes("flash-lite")) return 13; // AI Studio cap: 15 RPM
+  return 4; // AI Studio cap: 5 RPM
 }
 
 function isModelCoolingDown(model) {
@@ -383,7 +384,8 @@ function parseRetrySeconds(rawText) {
   return 65;
 }
 
-async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel = "", exhaustedModels = new Set(), singleBubble = false, onRawUsage = null) {
+async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel = "", exhaustedModels = new Set(), singleBubble = false, onRawUsage = null, onRequestAttempt = null) {
+  await hydrateModelCapabilities();
   const apiKey = (settings.geminiApiKey || "").trim();
   if (!apiKey) {
     throw new TranslationError(
@@ -409,7 +411,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     triedModels.push(model);
     try {
       recordModelRequest(model);
-      return await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage);
+      return await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt);
     } catch (err) {
       lastError = err;
       if (err instanceof QuotaExceededError) {
@@ -448,7 +450,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     if (waitMs > 0) await sleep(Math.max(1000, waitMs));
     try {
       recordModelRequest(cand);
-      return await callGeminiSingle(apiKey, cand, prompt, mimeType, base64Data, singleBubble, onRawUsage);
+      return await callGeminiSingle(apiKey, cand, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt);
     } catch (retryErr) {
       lastError = retryErr;
       if (retryErr instanceof QuotaExceededError) {
@@ -473,11 +475,47 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
   throw finalErr;
 }
 
-// Per-model learned thinking mode: "level_minimal" -> "budget_zero" -> "none"
+// Per-model learned thinking mode: "level_minimal" -> "budget_zero" -> "none" (persisted across MV3 SW restarts!)
 const _modelThinkingMode = new Map();
 const _noMediaResModels = new Set();
+let _capsHydrated = false;
 
-async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble = false, onRawUsage = null) {
+async function hydrateModelCapabilities() {
+  if (_capsHydrated) return;
+  _capsHydrated = true;
+  try {
+    if (typeof chrome !== "undefined" && chrome.storage?.local) {
+      const { modelCapabilitiesCache = {} } = await chrome.storage.local.get("modelCapabilitiesCache");
+      if (modelCapabilitiesCache.thinkingMode && typeof modelCapabilitiesCache.thinkingMode === "object") {
+        for (const [k, v] of Object.entries(modelCapabilitiesCache.thinkingMode)) {
+          _modelThinkingMode.set(k, v);
+        }
+      }
+      if (Array.isArray(modelCapabilitiesCache.noMediaRes)) {
+        for (const m of modelCapabilitiesCache.noMediaRes) _noMediaResModels.add(m);
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+function persistModelCapabilities() {
+  try {
+    if (typeof chrome !== "undefined" && chrome.storage?.local) {
+      chrome.storage.local.set({
+        modelCapabilitiesCache: {
+          thinkingMode: Object.fromEntries(_modelThinkingMode.entries()),
+          noMediaRes: Array.from(_noMediaResModels)
+        }
+      }).catch(() => {});
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble = false, onRawUsage = null, onRequestAttempt = null) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
   const isGemma = /^gemma-/i.test(model);
@@ -509,6 +547,15 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
   const timeoutMs = isGemma ? (singleBubble ? 16000 : 28000) : singleBubble ? 15000 : 25000;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  // Google AI Studio counts EVERY generateContent request sent to the server (including 429/503/400/timeouts!)
+  if (typeof onRequestAttempt === "function") {
+    try {
+      await onRequestAttempt({ model });
+    } catch {
+      // non-fatal
+    }
+  }
 
   let res;
   try {
@@ -546,23 +593,28 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
   if (res.status === 400) {
     if (useMediaRes && /mediaResolution/i.test(text)) {
       _noMediaResModels.add(model);
-      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage);
+      persistModelCapabilities();
+      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt);
     }
     if (thinkMode === "level_minimal") {
       _modelThinkingMode.set(model, "budget_zero");
-      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage);
+      persistModelCapabilities();
+      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt);
     }
     if (thinkMode === "budget_zero") {
       _modelThinkingMode.set(model, "none");
-      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage);
+      persistModelCapabilities();
+      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt);
     }
     if (useMediaRes) {
       _noMediaResModels.add(model);
-      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage);
+      persistModelCapabilities();
+      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt);
     }
     if (generationConfig.responseMimeType && /json|mime/i.test(text)) {
       _noMediaResModels.add(model);
       _modelThinkingMode.set(model, "none");
+      persistModelCapabilities();
     }
   }
   if (res.status === 429 || text.includes("RESOURCE_EXHAUSTED")) {
@@ -627,7 +679,8 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
     candidatesTokens,
     thoughtsTokens,
     totalTokens: tokensUsed,
-    requests: 1,
+    // If onRequestAttempt already counted +1 RPD before fetch, don't double-count requests here!
+    requests: typeof onRequestAttempt === "function" ? 0 : 1,
     isEstimated
   };
   if (typeof onRawUsage === "function") {
@@ -655,7 +708,7 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
   };
 }
 
-async function callOpenAI(settings, prompt, mimeType, base64Data, onRawUsage = null) {
+async function callOpenAI(settings, prompt, mimeType, base64Data, onRawUsage = null, onRequestAttempt = null) {
   const apiKey = (settings.openaiApiKey || "").trim();
   if (!apiKey) {
     throw new TranslationError("Chưa nhập OpenAI API Key trong Cài đặt.");
@@ -663,6 +716,13 @@ async function callOpenAI(settings, prompt, mimeType, base64Data, onRawUsage = n
 
   const baseUrl = (settings.openaiBaseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
   const model = settings.openaiModel || "gpt-4o-mini";
+  if (typeof onRequestAttempt === "function") {
+    try {
+      await onRequestAttempt({ model });
+    } catch {
+      // non-fatal
+    }
+  }
   const res = await fetch(`${baseUrl}/chat/completions`, {
     method: "POST",
     headers: {
