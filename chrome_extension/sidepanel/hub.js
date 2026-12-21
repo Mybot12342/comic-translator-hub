@@ -126,6 +126,7 @@ function populateSettings(s) {
   document.getElementById("set-limit").value = s.dailyTokenLimit || 250000;
   document.getElementById("set-warn").value = s.warnThresholdPercent || 80;
   document.getElementById("set-order").value = s.readingOrder || "RTL";
+  document.getElementById("set-layout").value = s.layoutMode || "auto";
   document.getElementById("set-genre").value = s.defaultGenre || "Hành động / Fantasy";
   document.getElementById("set-font-scale").value = s.fontScale || 1.0;
   document.getElementById("font-scale-val").textContent = `${Math.round((s.fontScale || 1) * 100)}%`;
@@ -199,6 +200,7 @@ document.getElementById("btn-save-settings").addEventListener("click", async () 
     dailyTokenLimit: Math.max(1000, Number(document.getElementById("set-limit").value) || 250000),
     warnThresholdPercent: Number(document.getElementById("set-warn").value) || 80,
     readingOrder: document.getElementById("set-order").value,
+    layoutMode: document.getElementById("set-layout").value,
     defaultGenre: document.getElementById("set-genre").value,
     fontScale: parseFloat(document.getElementById("set-font-scale").value) || 1.0,
     showFab: document.getElementById("set-show-fab").checked,

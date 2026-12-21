@@ -9,6 +9,7 @@ export const DEFAULT_SETTINGS = {
   dailyTokenLimit: 250000,
   warnThresholdPercent: 80,
   readingOrder: "RTL", // "RTL" | "LTR"
+  layoutMode: "auto", // "auto" | "single" | "double" | "wide_strip" | "long_strip"
   defaultGenre: "Hành động / Fantasy",
   sourceLang: "Tự động",
   showFab: true,

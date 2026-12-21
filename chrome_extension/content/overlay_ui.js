@@ -1,6 +1,14 @@
 (() => {
   if (window.CTHOverlayUI) return;
 
+  const MODE_LABELS = {
+    auto: "Tự động",
+    single: "Single Page",
+    double: "Double Page",
+    wide_strip: "Wide Strip",
+    long_strip: "Long Strip"
+  };
+
   const state = {
     settings: {},
     quota: null,
@@ -18,6 +26,7 @@
   let scanAllBtn = null;
   let toggleBtn = null;
   let editBtn = null;
+  let modeSelect = null;
 
   function sendBg(payload) {
     return new Promise((resolve, reject) => {
@@ -50,8 +59,26 @@
     return overlayRoot;
   }
 
+  function removePageRecord(img) {
+    const rec = state.pageRecords.get(img);
+    if (!rec) return;
+    if (rec.canvas) rec.canvas.remove();
+    if (rec.badge) rec.badge.remove();
+    state.pageRecords.delete(img);
+  }
+
   function syncCanvasPosition(rec) {
-    if (!rec.img || !document.body.contains(rec.img)) return;
+    if (!rec.img || !document.body.contains(rec.img)) {
+      removePageRecord(rec.img);
+      return;
+    }
+    // In Single/Double Page readers, the same <img> element may have its src swapped on Next Page
+    const liveUrl = window.CTHScanner.resolveImageUrl(rec.img);
+    if (liveUrl && rec.url && liveUrl !== rec.url) {
+      removePageRecord(rec.img);
+      return;
+    }
+
     const rect = rec.img.getBoundingClientRect();
     const top = rect.top + window.scrollY;
     const left = rect.left + window.scrollX;
@@ -72,7 +99,7 @@
   }
 
   function syncAllPositions() {
-    for (const rec of state.pageRecords.values()) {
+    for (const rec of Array.from(state.pageRecords.values())) {
       syncCanvasPosition(rec);
     }
   }
@@ -110,6 +137,10 @@
 
   function ensureCanvasForPage(img, url) {
     let rec = state.pageRecords.get(img);
+    if (rec && rec.url !== url) {
+      removePageRecord(img);
+      rec = null;
+    }
     if (!rec) {
       const root = ensureOverlayRoot();
       const canvas = document.createElement("canvas");
@@ -232,7 +263,129 @@
     });
   }
 
-  async function translatePagesList(pages, { bypassCache = false } = {}) {
+  function loadImageFromDataUrl(dataUrl) {
+    return new Promise((resolve, reject) => {
+      const im = new Image();
+      im.onload = () => resolve(im);
+      im.onerror = reject;
+      im.src = dataUrl;
+    });
+  }
+
+  /**
+   * For Long Strip webtoons with ultra-tall single images (>2400px & aspect >2.6),
+   * slice into vertical segments so Vision AI reads small bubbles accurately, then remap coords.
+   */
+  async function translateTallLongStripImage({ p, rec, pageIndex, totalPages, prevContext, bypassCache }) {
+    // Check cache first via background
+    if (!bypassCache) {
+      const cacheCheck = await sendBg({ type: "GET_CACHED_PAGES", imageUrls: [p.url] });
+      const cached = cacheCheck?.hits?.[p.url];
+      if (cached && Array.isArray(cached.bubbles)) {
+        const imgResp = await sendBg({ type: "FETCH_IMAGE_BASE64", imageUrl: p.url });
+        return {
+          fromCache: true,
+          bubbles: cached.bubbles,
+          context_summary: cached.context_summary || prevContext,
+          imageDataUrl: imgResp.dataUrl,
+          quota: state.quota
+        };
+      }
+    }
+
+    const imgResp = await sendBg({ type: "FETCH_IMAGE_BASE64", imageUrl: p.url });
+    const im = await loadImageFromDataUrl(imgResp.dataUrl);
+    const w = im.naturalWidth || im.width;
+    const h = im.naturalHeight || im.height;
+
+    if (h <= 2400 || h / Math.max(1, w) <= 2.6) {
+      // Normal height image -> single API call
+      return sendBg({
+        type: "TRANSLATE_PAGE",
+        imageUrl: p.url,
+        inlineDataUrl: imgResp.dataUrl,
+        pageTitle: document.title,
+        pageUrl: window.location.href,
+        pageIndex,
+        totalPages,
+        prevContext,
+        bypassCache
+      });
+    }
+
+    // Slice into ~1800px tall segments
+    const sliceH = 1800;
+    const numSlices = Math.ceil(h / sliceH);
+    const mergedBubbles = [];
+    let runningCtx = prevContext;
+    let latestQuota = state.quota;
+
+    const tmpCanvas = document.createElement("canvas");
+    const tmpCtx = tmpCanvas.getContext("2d");
+
+    for (let s = 0; s < numSlices; s++) {
+      if (state.cancelRequested) break;
+      const sy = s * sliceH;
+      const sh = Math.min(sliceH, h - sy);
+      tmpCanvas.width = w;
+      tmpCanvas.height = sh;
+      tmpCtx.clearRect(0, 0, w, sh);
+      tmpCtx.drawImage(im, 0, sy, w, sh, 0, 0, w, sh);
+      const sliceDataUrl = tmpCanvas.toDataURL("image/jpeg", 0.92);
+
+      setPageBadge(rec, `Đang dịch lát ${s + 1}/${numSlices} (Trang ${pageIndex}/${totalPages})...`);
+      setStatus(`Long Strip: đang dịch lát ${s + 1}/${numSlices} của trang ${pageIndex}/${totalPages}...`);
+
+      const resp = await sendBg({
+        type: "TRANSLATE_PAGE",
+        imageUrl: "", // don't overwrite full-page cache per slice
+        inlineDataUrl: sliceDataUrl,
+        pageTitle: document.title,
+        pageUrl: window.location.href,
+        pageIndex,
+        totalPages,
+        prevContext: runningCtx,
+        bypassCache: true
+      });
+
+      if (resp.limitReached) {
+        return { limitReached: true, quota: resp.quota };
+      }
+
+      latestQuota = resp.quota;
+      runningCtx = resp.context_summary || runningCtx;
+
+      for (const b of resp.bubbles || []) {
+        const [ymin, xmin, ymax, xmax] = b.box_2d;
+        const fullYmin = Math.round(((sy + (ymin / 1000) * sh) / h) * 1000);
+        const fullYmax = Math.round(((sy + (ymax / 1000) * sh) / h) * 1000);
+        mergedBubbles.push({
+          ...b,
+          id: `s${s}_${b.id}`,
+          order: mergedBubbles.length + 1,
+          box_2d: [fullYmin, xmin, fullYmax, xmax]
+        });
+      }
+    }
+
+    // Save merged full-strip result to cache
+    await sendBg({
+      type: "SAVE_MANUAL_EDIT",
+      imageUrl: p.url,
+      bubbles: mergedBubbles,
+      context_summary: runningCtx
+    }).catch(() => {});
+
+    return {
+      fromCache: false,
+      bubbles: mergedBubbles,
+      context_summary: runningCtx,
+      imageDataUrl: imgResp.dataUrl,
+      quota: latestQuota
+    };
+  }
+
+  async function translatePagesList(pages, { mode = "long_strip", bypassCache = false } = {}) {
     if (state.scanning) {
       state.cancelRequested = true;
       setStatus("Đang dừng quét sau trang hiện tại...", "warn");
@@ -266,18 +419,28 @@
         const p = pages[i];
         const rec = ensureCanvasForPage(p.img, p.url);
         setPageBadge(rec, `Đang quét trang ${i + 1}/${pages.length}...`);
-        setStatus(`Đang quét & dịch trang ${i + 1}/${pages.length}...`);
+        setStatus(`[${MODE_LABELS[mode] || mode}] Đang dịch trang ${i + 1}/${pages.length}...`);
 
-        let resp = await sendBg({
-          type: "TRANSLATE_PAGE",
-          imageUrl: p.url,
-          pageTitle: document.title,
-          pageUrl: window.location.href,
-          pageIndex: i + 1,
-          totalPages: pages.length,
-          prevContext,
-          bypassCache
-        });
+        const resp =
+          mode === "long_strip"
+            ? await translateTallLongStripImage({
+                p,
+                rec,
+                pageIndex: i + 1,
+                totalPages: pages.length,
+                prevContext,
+                bypassCache
+              })
+            : await sendBg({
+                type: "TRANSLATE_PAGE",
+                imageUrl: p.url,
+                pageTitle: document.title,
+                pageUrl: window.location.href,
+                pageIndex: i + 1,
+                totalPages: pages.length,
+                prevContext,
+                bypassCache
+              });
 
         if (resp.limitReached) {
           setPageBadge(rec, "");
@@ -328,7 +491,10 @@
       if (!state.cancelRequested && doneCount > 0) {
         const q = state.quota;
         const qText = q ? ` • Hôm nay: ${q.usedTokens.toLocaleString("vi-VN")}/${q.dailyTokenLimit.toLocaleString("vi-VN")} token` : "";
-        setStatus(`✓ Đã dịch xong ${doneCount}/${pages.length} trang! (Alt+T bật/tắt)${qText}`, q?.isWarning ? "warn" : "info");
+        setStatus(
+          `✓ [${MODE_LABELS[mode] || mode}] Xong ${doneCount}/${pages.length} trang! (Alt+T bật/tắt)${qText}`,
+          q?.isWarning ? "warn" : "info"
+        );
       }
     } catch (err) {
       setStatus(`Lỗi: ${err.message}`, err.quotaExceeded ? "warn" : "error");
@@ -339,15 +505,25 @@
     }
   }
 
+  function getSelectedLayoutMode() {
+    if (modeSelect) return modeSelect.value;
+    return state.settings.layoutMode || "auto";
+  }
+
   async function scanFullChapter() {
     mountFab();
     try {
-      setStatus("Đang cuộn nhanh để phát hiện toàn bộ trang truyện trong chap...");
-      const pages = await window.CTHScanner.triggerLazyLoadAll((pct) => {
-        setStatus(`Đang quét danh sách ảnh... ${pct}%`);
+      const boot = await sendBg({ type: "GET_BOOTSTRAP" });
+      state.settings = boot.settings;
+      const layoutMode = getSelectedLayoutMode();
+      const readingOrder = state.settings.readingOrder || "RTL";
+
+      setStatus(`Đang quét trang (${MODE_LABELS[layoutMode] || layoutMode})...`);
+      const { mode, pages } = await window.CTHScanner.triggerLazyLoadAll(layoutMode, readingOrder, (pct) => {
+        setStatus(`Đang quét danh sách ảnh (${MODE_LABELS[layoutMode] || layoutMode})... ${pct}%`);
       });
-      setStatus(`Đã tìm thấy ${pages.length} trang truyện. Bắt đầu dịch...`);
-      await translatePagesList(pages);
+      setStatus(`[${MODE_LABELS[mode] || mode}] Tìm thấy ${pages.length} trang. Bắt đầu dịch...`);
+      await translatePagesList(pages, { mode });
     } catch (err) {
       state.scanning = false;
       updateFabButtons();
@@ -358,13 +534,16 @@
   async function scanVisiblePageOnly() {
     mountFab();
     try {
-      const pages = window.CTHScanner.scanComicPages();
+      const boot = await sendBg({ type: "GET_BOOTSTRAP" });
+      state.settings = boot.settings;
+      const readingOrder = state.settings.readingOrder || "RTL";
+      const { mode, pages } = window.CTHScanner.scanComicPages(getSelectedLayoutMode(), readingOrder);
       const visible = window.CTHScanner.findVisiblePage(pages);
       if (!visible) {
         setStatus("Không thấy trang truyện nào trong màn hình hiện tại.", "warn");
         return;
       }
-      await translatePagesList([visible]);
+      await translatePagesList([visible], { mode });
     } catch (err) {
       state.scanning = false;
       updateFabButtons();
@@ -373,12 +552,17 @@
   }
 
   async function restoreCachedPagesIfAny() {
-    const pages = window.CTHScanner.scanComicPages();
-    if (!pages.length) return;
     const boot = await sendBg({ type: "GET_BOOTSTRAP" }).catch(() => null);
     if (!boot) return;
     state.settings = boot.settings;
     state.quota = boot.quota;
+    if (modeSelect) modeSelect.value = state.settings.layoutMode || "auto";
+
+    const { pages } = window.CTHScanner.scanComicPages(
+      state.settings.layoutMode || "auto",
+      state.settings.readingOrder || "RTL"
+    );
+    if (!pages.length) return;
 
     const cacheResp = await sendBg({
       type: "GET_CACHED_PAGES",
@@ -406,21 +590,21 @@
       restored++;
     }
     if (restored > 0) {
-      setStatus(`Đã nạp lại bản dịch đã lưu của ${restored} trang (0 lượt API).`);
+      setStatus(`Đã nạp lại bản dịch đã lưu của ${restored} trang (0 token).`);
     }
   }
 
   function updateFabButtons() {
     if (!scanAllBtn) return;
     if (state.scanning) {
-      scanAllBtn.textContent = "⏹ Dừng quét";
+      scanAllBtn.textContent = "⏹ Dừng";
       scanAllBtn.className = "cth-btn cth-btn-danger";
     } else {
-      scanAllBtn.textContent = "⚡ Quét toàn chap";
+      scanAllBtn.textContent = "⚡ Quét dịch";
       scanAllBtn.className = "cth-btn cth-btn-primary";
     }
     toggleBtn.classList.toggle("cth-btn-active", state.overlaysVisible);
-    toggleBtn.textContent = state.overlaysVisible ? "Đang hiện Dịch" : "Đang xem Gốc";
+    toggleBtn.textContent = state.overlaysVisible ? "Dịch" : "Gốc";
     editBtn.classList.toggle("cth-btn-active", state.editMode);
   }
 
@@ -430,20 +614,35 @@
     fabEl.id = "cth-fab";
     fabEl.innerHTML = `
       <div class="cth-fab-pill">
-        <button class="cth-btn cth-btn-primary" id="cth-scan-all">⚡ Quét toàn chap</button>
-        <button class="cth-btn" id="cth-scan-one" title="Chỉ dịch trang đang xem">1 trang</button>
-        <button class="cth-btn cth-btn-active" id="cth-toggle" title="Phím tắt: Alt+T">Đang hiện Dịch</button>
-        <button class="cth-btn" id="cth-edit" title="Bật rồi click lên chữ đã dịch để sửa">Sửa khung</button>
+        <select id="cth-mode" class="cth-select" title="Kiểu hiển thị trang truyện">
+          <option value="auto">Tự động</option>
+          <option value="single">Single Page</option>
+          <option value="double">Double Page</option>
+          <option value="wide_strip">Wide Strip</option>
+          <option value="long_strip">Long Strip</option>
+        </select>
+        <button class="cth-btn cth-btn-primary" id="cth-scan-all">⚡ Quét dịch</button>
+        <button class="cth-btn" id="cth-scan-one" title="Chỉ dịch 1 trang đang xem">1 trang</button>
+        <button class="cth-btn cth-btn-active" id="cth-toggle" title="Phím tắt: Alt+T">Dịch</button>
+        <button class="cth-btn" id="cth-edit" title="Bật rồi click lên chữ đã dịch để sửa">Sửa</button>
         <button class="cth-btn" id="cth-open-hub" title="Mở Hub Bộ truyện & Cài đặt">Hub</button>
       </div>
       <div class="cth-status-bar" id="cth-status" style="display:none;"></div>
     `;
     document.body.appendChild(fabEl);
 
+    modeSelect = fabEl.querySelector("#cth-mode");
     scanAllBtn = fabEl.querySelector("#cth-scan-all");
     toggleBtn = fabEl.querySelector("#cth-toggle");
     editBtn = fabEl.querySelector("#cth-edit");
     statusEl = fabEl.querySelector("#cth-status");
+
+    modeSelect.value = state.settings.layoutMode || "auto";
+    modeSelect.addEventListener("change", () => {
+      state.settings.layoutMode = modeSelect.value;
+      sendBg({ type: "SAVE_SETTINGS", settings: { layoutMode: modeSelect.value } }).catch(() => {});
+      setStatus(`Đã chọn chế độ: ${MODE_LABELS[modeSelect.value] || modeSelect.value}`);
+    });
 
     scanAllBtn.addEventListener("click", () => {
       if (state.scanning) {
@@ -466,7 +665,7 @@
       updateFabButtons();
       syncAllPositions();
       if (state.editMode) {
-        setStatus("Chế độ sửa khung BẬT: click trực tiếp lên khung chữ đã dịch để chỉnh font/câu.");
+        setStatus("Chế độ sửa khung BẬT: click trực tiếp lên chữ đã dịch để chỉnh font/câu.");
       } else {
         setStatus("");
       }
@@ -478,7 +677,6 @@
     updateFabButtons();
   }
 
-  // Keyboard shortcut: Alt+T toggles original vs translated
   window.addEventListener("keydown", (e) => {
     if (e.altKey && e.key.toLowerCase() === "t") {
       state.overlaysVisible = !state.overlaysVisible;
@@ -487,11 +685,9 @@
     }
   });
 
-  // Keep canvas overlays glued to images on resize/scroll/layout changes
   window.addEventListener("resize", syncAllPositions, { passive: true });
-  setInterval(syncAllPositions, 900);
+  setInterval(syncAllPositions, 700);
 
-  // Listen for commands from Side Panel Hub
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg.type === "CMD_SCAN_ALL") {
       scanFullChapter();
@@ -506,10 +702,12 @@
       sendResponse({ ok: true, visible: state.overlaysVisible });
     } else if (msg.type === "CMD_SETTINGS_UPDATED") {
       state.settings = msg.settings || state.settings;
+      if (modeSelect && state.settings.layoutMode) {
+        modeSelect.value = state.settings.layoutMode;
+      }
       if (fabEl) {
         fabEl.style.display = state.settings.showFab === false ? "none" : "block";
       }
-      // Re-render already translated pages with updated font/scale immediately!
       for (const rec of state.pageRecords.values()) {
         if (rec.sourceDataUrl && rec.bubbles.length) {
           window.CTHRenderer.renderOverlayForPage({
@@ -525,22 +723,26 @@
     return false;
   });
 
-  // Only show FAB on pages that actually look like they contain comic/large images (or if user clicks Side Panel)
   async function init() {
     const boot = await sendBg({ type: "GET_BOOTSTRAP" }).catch(() => null);
     if (boot) {
       state.settings = boot.settings;
       state.quota = boot.quota;
     }
-    const pages = window.CTHScanner.scanComicPages();
+    const { pages } = window.CTHScanner.scanComicPages(
+      state.settings.layoutMode || "auto",
+      state.settings.readingOrder || "RTL"
+    );
     if (pages.length > 0 && state.settings.showFab !== false) {
       mountFab();
       restoreCachedPagesIfAny();
     } else {
-      // Re-check once after 2s for SPA/React manga readers (MangaDex, Webtoon, etc.)
       setTimeout(() => {
-        const laterPages = window.CTHScanner.scanComicPages();
-        if (laterPages.length > 0 && state.settings.showFab !== false) {
+        const later = window.CTHScanner.scanComicPages(
+          state.settings.layoutMode || "auto",
+          state.settings.readingOrder || "RTL"
+        );
+        if (later.pages.length > 0 && state.settings.showFab !== false) {
           mountFab();
           restoreCachedPagesIfAny();
         }

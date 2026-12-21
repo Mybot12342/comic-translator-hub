@@ -12,7 +12,7 @@
       <img src="../assets/icons/icon48.png" alt="Logo" />
       <div>
         <h1>COMIC TRANSLATOR HUB</h1>
-        <span class="subtitle">v2.0.1 • Gemini 3.5 Flash Lite</span>
+        <span class="subtitle">v2.1 • Single / Double / Wide / Long Strip</span>
       </div>
     </div>
     <div id="quota-box" class="quota-box">
@@ -113,18 +113,27 @@
           </select>
         </div>
         <div>
-          <label>Thể loại mặc định</label>
-          <select id="set-genre">
-            <option>Hành động / Fantasy</option>
-            <option>Học đường</option>
-            <option>Tiên hiệp / Kiếm hiệp</option>
-            <option>Đô thị / Manhwa</option>
-            <option>Hài hước</option>
-            <option>Lãng mạn</option>
-            <option>Kinh dị</option>
+          <label>Kiểu hiển thị trang</label>
+          <select id="set-layout">
+            <option value="auto">Tự động nhận diện</option>
+            <option value="single">Single Page (1 trang)</option>
+            <option value="double">Double Page (2 trang đôi)</option>
+            <option value="wide_strip">Wide Strip (Dải ngang)</option>
+            <option value="long_strip">Long Strip (Dải dọc / Webtoon)</option>
           </select>
         </div>
       </div>
+
+      <label>Thể loại mặc định</label>
+      <select id="set-genre">
+        <option>Hành động / Fantasy</option>
+        <option>Học đường</option>
+        <option>Tiên hiệp / Kiếm hiệp</option>
+        <option>Đô thị / Manhwa</option>
+        <option>Hài hước</option>
+        <option>Lãng mạn</option>
+        <option>Kinh dị</option>
+      </select>
 
       <label>Cỡ chữ đồng bộ (<span id="font-scale-val">100%</span>)</label>
       <input id="set-font-scale" type="range" min="0.7" max="1.4" step="0.05" />
