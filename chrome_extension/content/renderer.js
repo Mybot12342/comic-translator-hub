@@ -401,8 +401,60 @@
     return { x: bestX, y: bestY, w: rawW, h: rawH };
   }
 
+  function expandBoxByPercent(box, pct, imgW, imgH) {
+    const padX = box.w * (pct / 2);
+    const padY = box.h * (pct / 2);
+    const x1 = Math.max(0, box.x - padX);
+    const y1 = Math.max(0, box.y - padY);
+    const x2 = Math.min(imgW, box.x + box.w + padX);
+    const y2 = Math.min(imgH, box.y + box.h + padY);
+    return { x: x1, y: y1, w: Math.max(20, x2 - x1), h: Math.max(18, y2 - y1) };
+  }
+
   /**
-   * Trim touching/overlapping edges between neighboring boxes so two speech bubbles never draw over each other's text.
+   * Safety net: if AI accidentally merged a wide 2-lobe linked bubble into 1 wide box with a long sentence,
+   * split it into 2 side-by-side boxes in reading order so each lobe gets a clean half of the dialogue.
+   */
+  function splitMergedBubbleIfNeeded(box, text, bgType, readingOrder = "RTL") {
+    if (bgType !== "solid_bubble") return [{ box, text }];
+    const words = String(text || "").trim().split(/\s+/).filter(Boolean);
+    if (box.w <= box.h * 1.15 || words.length < 8) return [{ box, text }];
+
+    // Prefer splitting right after punctuation near the middle of the sentence
+    const midIdx = Math.floor(words.length / 2);
+    let splitAt = midIdx;
+    let bestDist = Infinity;
+    for (let i = 2; i <= words.length - 3; i++) {
+      if (/[,.;:!?…]$/.test(words[i])) {
+        const d = Math.abs(i + 1 - midIdx);
+        if (d < bestDist && d <= Math.max(3, Math.floor(words.length * 0.25))) {
+          bestDist = d;
+          splitAt = i + 1;
+        }
+      }
+    }
+    const firstText = words.slice(0, splitAt).join(" ").trim();
+    const secondText = words.slice(splitAt).join(" ").trim();
+    if (!firstText || !secondText) return [{ box, text }];
+
+    const halfGap = 3;
+    const midX = box.x + box.w / 2;
+    const leftBox = { x: box.x, y: box.y, w: Math.max(24, midX - halfGap - box.x), h: box.h };
+    const rightBox = { x: midX + halfGap, y: box.y, w: Math.max(24, box.x + box.w - (midX + halfGap)), h: box.h };
+
+    return String(readingOrder).toUpperCase() === "RTL"
+      ? [
+          { box: rightBox, text: firstText },
+          { box: leftBox, text: secondText }
+        ]
+      : [
+          { box: leftBox, text: firstText },
+          { box: rightBox, text: secondText }
+        ];
+  }
+
+  /**
+   * Resolve overlapping/touching boxes before rendering so bubbles never eat into each other.
    */
   function deoverlapBoxes(items) {
     const gap = 3;
@@ -504,6 +556,7 @@
 
     const globalScale = Number(settings.fontScale || 1.0);
     const isManga = (settings.comicType || "manga") === "manga";
+    const readingOrder = settings.readingOrder || "RTL";
     const items = [];
 
     for (const b of bubbles || []) {
@@ -519,13 +572,21 @@
       const bgType = b.bg_type || "solid_bubble";
 
       // Auto-snap solid manga bubbles if AI's box_2d drifted clearly off-bubble
-      const box =
+      let box =
         bgType === "solid_bubble"
           ? snapBoxToWhiteBubble(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH)
           : { x: rawX, y: rawY, w: rawW, h: rawH };
 
+      // Expand manga solid bubbles by ~12% (+6% each side) so original English letters never peek out at edges
+      if (isManga && bgType === "solid_bubble") {
+        box = expandBoxByPercent(box, 0.12, imgW, imgH);
+      }
+
       const bg = sampleBorderColor(srcCtx, box.x, box.y, box.w, box.h, imgW, imgH);
-      items.push({ b, rawText, bgType, box, bg });
+      const parts = splitMergedBubbleIfNeeded(box, rawText, bgType, readingOrder);
+      for (const part of parts) {
+        items.push({ b, rawText: part.text, bgType, box: part.box, bg });
+      }
     }
 
     // Resolve overlapping/touching boxes before drawing so bubbles never eat into each other
@@ -552,8 +613,18 @@
       const displayText = spec.uppercase || b.uppercase ? rawText.toLocaleUpperCase("vi-VN") : rawText;
 
       const isEmphasis = b.style === "skill" || b.style === "action" || bgType === "action_overlay";
-      const padX = bgType === "solid_bubble" ? Math.max(2, box.w * 0.04) : Math.max(2, box.w * 0.025);
-      const padY = bgType === "solid_bubble" ? Math.max(2, box.h * 0.04) : Math.max(2, box.h * 0.025);
+      const isOvalManga = isManga && bgType === "solid_bubble";
+      // Extra inner padding inside oval manga bubbles prevents top/bottom corner clipping (e.g. "NHƯNG" -> "HƯNG")
+      const padX = isOvalManga
+        ? Math.max(4, box.w * 0.14)
+        : bgType === "solid_bubble"
+          ? Math.max(2, box.w * 0.04)
+          : Math.max(2, box.w * 0.025);
+      const padY = isOvalManga
+        ? Math.max(4, box.h * 0.11)
+        : bgType === "solid_bubble"
+          ? Math.max(2, box.h * 0.04)
+          : Math.max(2, box.h * 0.025);
       const maxW = Math.max(20, box.w - padX * 2);
       const maxH = Math.max(18, box.h - padY * 2);
 
