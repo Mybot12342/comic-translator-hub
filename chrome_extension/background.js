@@ -455,6 +455,7 @@ async function handleMessage(msg, sender) {
         }
       }
       const glossary = await getSeriesGlossary(seriesTitle);
+      let recordedViaCallback = false;
       let result;
       try {
         result = await translateComicImage({
@@ -471,7 +472,12 @@ async function handleMessage(msg, sender) {
           totalPages,
           preferredModel,
           exhaustedModels,
-          singleBubble
+          singleBubble,
+          onRawUsage: async ({ model, usageMeta, tokensUsed }) => {
+            recordedViaCallback = true;
+            recordTpmTokens(model, tokensUsed);
+            await addTokenUsage(usageMeta, model);
+          }
         });
       } catch (err) {
         if (err instanceof QuotaExceededError && Array.isArray(err.dailyExhausted)) {
@@ -482,7 +488,7 @@ async function handleMessage(msg, sender) {
         throw err;
       }
 
-      // 5. Save cache, per-model exact usageMetadata counter, TPM window, and series/history Hub
+      // 5. Save cache, per-model exact usageMetadata counter (only if callback didn't already fire), and series/history Hub
       if (imageUrl) {
         await setCachedPage(imageUrl, {
           bubbles: result.bubbles,
@@ -490,8 +496,10 @@ async function handleMessage(msg, sender) {
           pageUrl: refUrl
         });
       }
-      recordTpmTokens(result.usedModel, result.tokensUsed);
-      await addTokenUsage(result.usageMeta || result.tokensUsed, result.usedModel);
+      if (!recordedViaCallback) {
+        recordTpmTokens(result.usedModel, result.tokensUsed);
+        await addTokenUsage(result.usageMeta || result.tokensUsed, result.usedModel);
+      }
       const quotaAfter = await getQuotaStatus(settings, getTpmSnapshot());
       await upsertSeriesProgress({
         seriesTitle,

@@ -254,8 +254,8 @@ class MainWindow(QMainWindow):
         self.cfg.model_order = ordered_ids
 
         rpm_badges = {
-            "gemma-4-31b-it": "16K tok • 14.4K RPD",
-            "gemma-4-26b-a4b-it": "16K tok • 14.4K RPD",
+            "gemma-4-31b-it": "30 RPM • 16K TPM • 14.4K RPD",
+            "gemma-4-26b-a4b-it": "30 RPM • 16K TPM • 14.4K RPD",
             "gemini-3.5-flash-lite": "15 RPM • 250K TPM • Nhanh nhất",
             "gemini-3.1-flash-lite": "15 RPM • 250K TPM • Nhanh",
             "gemini-helium": "5 RPM • 250K TPM • 20 RPD",

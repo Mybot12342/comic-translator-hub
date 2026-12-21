@@ -247,8 +247,8 @@ function renderPipeline(pipe) {
 }
 
 const AI_MODEL_CATALOG = [
-  { id: "gemma-4-31b-it", label: "Gemma 4 31B IT", rpm: "16K tok • 14.4K RPD", defaultLimit: 16000, defaultRpd: 14400 },
-  { id: "gemma-4-26b-a4b-it", label: "Gemma 4 26B A4B IT", rpm: "16K tok • 14.4K RPD", defaultLimit: 16000, defaultRpd: 14400 },
+  { id: "gemma-4-31b-it", label: "Gemma 4 31B IT", rpm: "30 RPM • 16K TPM • 14.4K RPD", defaultLimit: 16000, defaultRpd: 14400 },
+  { id: "gemma-4-26b-a4b-it", label: "Gemma 4 26B A4B IT", rpm: "30 RPM • 16K TPM • 14.4K RPD", defaultLimit: 16000, defaultRpd: 14400 },
   { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite", rpm: "15 RPM • 250K TPM • Nhanh nhất", defaultLimit: 250000, defaultRpd: 500 },
   { id: "gemini-3.1-flash-lite", label: "Gemini 3.1 Flash Lite", rpm: "15 RPM • 250K TPM • Nhanh", defaultLimit: 250000, defaultRpd: 500 },
   { id: "gemini-helium", label: "Gemini Helium", rpm: "5 RPM • 250K TPM • 20 RPD", defaultLimit: 250000, defaultRpd: 20 },

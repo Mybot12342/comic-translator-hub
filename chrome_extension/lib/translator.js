@@ -202,7 +202,8 @@ export async function translateComicImage({
   totalPages = 1,
   preferredModel = "",
   exhaustedModels = new Set(),
-  singleBubble = false
+  singleBubble = false,
+  onRawUsage = null
 }) {
   const prompt = singleBubble
     ? buildSingleBubblePrompt({
@@ -224,9 +225,9 @@ export async function translateComicImage({
 
   let result;
   if (settings.provider === "openai") {
-    result = await callOpenAI(settings, prompt, mimeType, base64Data);
+    result = await callOpenAI(settings, prompt, mimeType, base64Data, onRawUsage);
   } else {
-    result = await callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel, exhaustedModels, singleBubble);
+    result = await callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel, exhaustedModels, singleBubble, onRawUsage);
   }
 
   const parsed = extractJson(result.rawText);
@@ -319,6 +320,7 @@ function buildModelChain(settings, preferredModel = "", exhaustedModels = new Se
 
 function getModelRpmCap(model) {
   // Based on Google AI Studio Free Tier limits
+  if (/^gemma-4-/i.test(model)) return 28; // AI Studio cap: 30 RPM
   if (model.includes("flash-lite")) return 14;
   return 5;
 }
@@ -356,7 +358,7 @@ function parseRetrySeconds(rawText) {
   return 65;
 }
 
-async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel = "", exhaustedModels = new Set(), singleBubble = false) {
+async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel = "", exhaustedModels = new Set(), singleBubble = false, onRawUsage = null) {
   const apiKey = (settings.geminiApiKey || "").trim();
   if (!apiKey) {
     throw new TranslationError(
@@ -382,7 +384,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     triedModels.push(model);
     try {
       recordModelRequest(model);
-      return await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble);
+      return await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage);
     } catch (err) {
       lastError = err;
       if (err instanceof QuotaExceededError) {
@@ -401,7 +403,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
         await sleep(1800);
         try {
           recordModelRequest(model);
-          return await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble);
+          return await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage);
         } catch (retryErr) {
           lastError = retryErr;
           _modelCooldownUntil.set(model, Date.now() + 30000);
@@ -427,7 +429,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     const waitMs = Math.max(1500, soonestTime - Date.now());
     await sleep(waitMs);
     recordModelRequest(soonestModel);
-    return await callGeminiSingle(apiKey, soonestModel, prompt, mimeType, base64Data, singleBubble);
+    return await callGeminiSingle(apiKey, soonestModel, prompt, mimeType, base64Data, singleBubble, onRawUsage);
   }
 
   const listStr = (triedModels.length ? triedModels : chain).join(", ");
@@ -442,7 +444,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
 const _modelThinkingMode = new Map();
 const _noMediaResModels = new Set();
 
-async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble = false) {
+async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble = false, onRawUsage = null) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
   const isGemma = /^gemma-/i.test(model);
@@ -483,19 +485,19 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
   if (res.status === 400) {
     if (useMediaRes && /mediaResolution/i.test(text)) {
       _noMediaResModels.add(model);
-      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble);
+      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage);
     }
     if (thinkMode === "level_minimal") {
       _modelThinkingMode.set(model, "budget_zero");
-      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble);
+      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage);
     }
     if (thinkMode === "budget_zero") {
       _modelThinkingMode.set(model, "none");
-      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble);
+      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage);
     }
     if (useMediaRes) {
       _noMediaResModels.add(model);
-      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble);
+      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage);
     }
     if (generationConfig.responseMimeType && /json|mime/i.test(text)) {
       _noMediaResModels.add(model);
@@ -541,10 +543,15 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
   }
 
   const json = JSON.parse(text);
-  const out = json?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!out) {
-    throw new TranslationError("Gemini không trả về nội dung (có thể bị bộ lọc an toàn chặn trang này).");
-  }
+  const parts = json?.candidates?.[0]?.content?.parts || [];
+  // Prefer non-thought text parts (Gemma 4 / Gemini reasoning models may put thought in parts[0])
+  const out =
+    parts.filter((p) => p && !p.thought && typeof p.text === "string").map((p) => p.text).join("\n").trim() ||
+    parts[0]?.text ||
+    "";
+
+  // Immediately record exact AI Studio usageMetadata on EVERY HTTP 200 response
+  // (even if JSON parsing later fails or content is empty/blocked, Google already counted it!)
   const usage = json?.usageMetadata || {};
   const promptTokens = Number(usage.promptTokenCount || 0);
   const candidatesTokens = Number(usage.candidatesTokenCount || 0);
@@ -554,23 +561,35 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
     promptTokens + candidatesTokens + thoughtsTokens;
   const isEstimated = !exactTotal;
   const tokensUsed = exactTotal || Math.round((prompt.length + out.length) / 4 + 258);
+  const usageMeta = {
+    promptTokens,
+    candidatesTokens,
+    thoughtsTokens,
+    totalTokens: tokensUsed,
+    requests: 1,
+    isEstimated
+  };
+  if (typeof onRawUsage === "function") {
+    try {
+      await onRawUsage({ model, usageMeta, tokensUsed });
+    } catch {
+      // non-fatal
+    }
+  }
+
+  if (!out) {
+    throw new TranslationError("Gemini không trả về nội dung (có thể bị bộ lọc an toàn chặn trang này).");
+  }
 
   return {
     rawText: out,
     tokensUsed,
-    usageMeta: {
-      promptTokens,
-      candidatesTokens,
-      thoughtsTokens,
-      totalTokens: tokensUsed,
-      requests: 1,
-      isEstimated
-    },
+    usageMeta,
     usedModel: model
   };
 }
 
-async function callOpenAI(settings, prompt, mimeType, base64Data) {
+async function callOpenAI(settings, prompt, mimeType, base64Data, onRawUsage = null) {
   const apiKey = (settings.openaiApiKey || "").trim();
   if (!apiKey) {
     throw new TranslationError("Chưa nhập OpenAI API Key trong Cài đặt.");
@@ -617,17 +636,26 @@ async function callOpenAI(settings, prompt, mimeType, base64Data) {
   const exactTotal = Number(json?.usage?.total_tokens || 0) || promptTokens + candidatesTokens;
   const tokensUsed = exactTotal || Math.round((prompt.length + out.length) / 4 + 258);
 
+  const usageMeta = {
+    promptTokens,
+    candidatesTokens,
+    thoughtsTokens: 0,
+    totalTokens: tokensUsed,
+    requests: 1,
+    isEstimated: !exactTotal
+  };
+  if (typeof onRawUsage === "function") {
+    try {
+      await onRawUsage({ model, usageMeta, tokensUsed });
+    } catch {
+      // non-fatal
+    }
+  }
+
   return {
     rawText: out,
     tokensUsed,
-    usageMeta: {
-      promptTokens,
-      candidatesTokens,
-      thoughtsTokens: 0,
-      totalTokens: tokensUsed,
-      requests: 1,
-      isEstimated: !exactTotal
-    },
+    usageMeta,
     usedModel: model
   };
 }

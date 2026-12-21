@@ -228,7 +228,9 @@ def _call_gemini_single(api_key: str, model: str, prompt: str, mime: str, img_b6
 
     data = resp.json()
     try:
-        out_text = data["candidates"][0]["content"]["parts"][0]["text"]
+        parts = data["candidates"][0]["content"]["parts"]
+        non_thought = [p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought") and p.get("text")]
+        out_text = "\n".join(non_thought).strip() or str(parts[0]["text"])
     except (KeyError, IndexError) as exc:
         raise TranslationError(f"Phản hồi Gemini không hợp lệ: {data}") from exc
 
