@@ -184,15 +184,6 @@ class MainWindow(QMainWindow):
         top.addWidget(title)
         top.addStretch()
 
-        scan_btn = QPushButton("🔄 Quét tất cả model AI Studio")
-        scan_btn.setStyleSheet("background-color: #2563EB; color: white; font-weight: bold; padding: 7px 12px; border-radius: 8px;")
-        scan_btn.clicked.connect(self._discover_models)
-        top.addWidget(scan_btn)
-
-        enable_all_btn = QPushButton("✓ Bật tất cả model")
-        enable_all_btn.clicked.connect(self._enable_all_models)
-        top.addWidget(enable_all_btn)
-
         studio_btn = QPushButton("🔗 Xem token & quota thật trên AI Studio")
         studio_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl("https://aistudio.google.com/rate-limit")))
         top.addWidget(studio_btn)

@@ -586,28 +586,6 @@ document.getElementById("btn-reset-font").addEventListener("click", () => {
   document.getElementById("custom-font-status").textContent = "Đã đặt lại về 3 font mặc định (bấm Lưu cài đặt).";
 });
 
-document.getElementById("btn-discover-models")?.addEventListener("click", async () => {
-  const msg = document.getElementById("ai-save-msg");
-  msg.textContent = "Đang quét toàn bộ model từ Google AI Studio...";
-  try {
-    const resp = await sendBg({ type: "DISCOVER_GEMINI_MODELS" });
-    discoveredModelsCache = resp.discoveredModels || [];
-    renderAiModelsTab(currentSettings, resp.quota);
-    msg.textContent = `✓ Đã tìm thấy ${discoveredModelsCache.length} model hỗ trợ dịch truyện trong AI Studio! Bấm '✓ Bật tất cả model' rồi 'Lưu' để dùng hết.`;
-  } catch (err) {
-    msg.textContent = `Lỗi quét model: ${err.message}`;
-  }
-});
-
-document.getElementById("btn-enable-all-models")?.addEventListener("click", () => {
-  document.querySelectorAll(".ai-enable").forEach((el) => {
-    el.checked = true;
-    el.closest(".ai-card")?.classList.remove("disabled");
-  });
-  const msg = document.getElementById("ai-save-msg");
-  msg.textContent = "Đã tick bật tất cả model — bấm 'Lưu lựa chọn AI & Hạn mức' để áp dụng!";
-});
-
 document.getElementById("btn-toggle-account-form")?.addEventListener("click", () => {
   const form = document.getElementById("google-account-form");
   if (form?.classList.contains("open")) closeAccountForm();
