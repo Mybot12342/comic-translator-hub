@@ -39,20 +39,20 @@ function buildAutoScanPrompt({ genre, readingOrder, sourceLang, glossary, prevCo
   const shortCtx = String(prevContext || "").slice(0, 140);
   const orderLabel = readingOrder === "RTL" ? "Phải→Trái" : "Trái→Phải";
 
-  return `Dịch truyện tranh sang tiếng Việt (${genre}, ${sourceLang}, đọc ${orderLabel}, trang ${pageIndex}/${totalPages}).
+  return `Dịch TOÀN BỘ lời thoại trong trang truyện tranh sang TIẾNG VIỆT (${genre}, nguồn ${sourceLang}, đọc ${orderLabel}, trang ${pageIndex}/${totalPages}).
 Ngữ cảnh trước: ${shortCtx || "Trang đầu"}.
 Xưng hô/tên: ${glossaryLines || "Tự giữ nhất quán"}.
 
-CHỈ DỊCH: bong bóng thoại, suy nghĩ, tên chiêu thức, khung thuyết minh, VÀ chữ dẫn truyện viết trên nền tranh/nền tối không viền.
-BỎ QUA TUYỆT ĐỐI:
-- Mọi âm thanh SFX (clank, keng, clang, boom, bang, crack, swoosh, slash, thud, whoosh, climb, mmngh, ドン, んっ, よじ, 두근, 콰앙, 철컹, 챙, 탁...).
-- Watermark, logo, chữ trang trí nền, trang credit/tuyển nhân sự/donate (nếu cả trang là credit thì trả "bubbles":[]).
+BẮT BUỘC:
+1. 100% giá trị "text_vi" PHẢI ĐƯỢC DỊCH SANG TIẾNG VIỆT tự nhiên (ví dụ tiếng Indonesia/Anh "VR-NYA ADA DI KAMARKU" => "KÍNH VR ĐỂ TRONG PHÒNG TỚ"). TUYỆT ĐỐI KHÔNG chép lại nguyên văn tiếng nước ngoài vào "text_vi".
+2. PHÁT HIỆN HẾT mọi bong bóng thoại, suy nghĩ, tên chiêu thức, khung thuyết minh, VÀ chữ dẫn truyện viết trên nền tranh/nền tối không viền.
+3. BỎ QUA âm thanh SFX (clank, keng, clang, boom, bang, crack, swoosh, slash, thud, whoosh, tep, fidg, climb, mmngh, ドン, んっ, よじ, そわ, とっ, 두근, 콰앙, 철컹, 챙, 탁...), watermark/logo và trang credit.
 
-Tọa độ \`box_2d\` = [ymin,xmin,ymax,xmax] thang 0..1000: BẮT BUỘC ôm trọn TOÀN BỘ khối chữ từ ký tự ngoài cùng trái đến phải, trên đến dưới bên trong bong bóng.
-Phân loại \`style\`: "dialogue" | "action" | "skill" | "narration".
-Phân loại \`bg_type\`: "solid_bubble" | "action_overlay" | "narration_box".
+Tọa độ box_2d = [ymin,xmin,ymax,xmax] thang 0..1000: BẮT BUỘC ôm trọn TOÀN BỘ khối chữ từ ký tự ngoài cùng bên trái đến ngoài cùng bên phải, trên cùng đến dưới cùng bên trong bong bóng.
+style: "dialogue" | "action" | "skill" | "narration".
+bg_type: "solid_bubble" | "action_overlay" | "narration_box".
 
-Trả DUY NHẤT JSON ngắn gọn (không lặp lại chữ gốc để tiết kiệm token):
+Trả DUY NHẤT JSON:
 {"bubbles":[{"id":"1","box_2d":[y1,x1,y2,x2],"style":"dialogue","bg_type":"solid_bubble","text_vi":"..."}],"context_summary":"1 câu ngắn","glossary_updates":[]}`;
 }
 

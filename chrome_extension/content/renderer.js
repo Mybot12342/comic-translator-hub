@@ -115,27 +115,28 @@
     const colIsMostlyDark = (px, y1, y2) => {
       let dark = 0;
       let total = 0;
-      const step = Math.max(1, Math.floor((y2 - y1) / 16));
+      const step = Math.max(1, Math.floor((y2 - y1) / 18));
       for (let py = y1; py <= y2; py += step) {
         total++;
         if (lumAt(px, py) < 95) dark++;
       }
-      return total > 0 && dark / total > 0.55;
+      // Require continuous line (>78% dark) so thick letter stems inside the bubble don't stop expansion
+      return total > 0 && dark / total > 0.78;
     };
 
     const rowIsMostlyDark = (py, x1, x2) => {
       let dark = 0;
       let total = 0;
-      const step = Math.max(1, Math.floor((x2 - x1) / 16));
+      const step = Math.max(1, Math.floor((x2 - x1) / 18));
       for (let px = x1; px <= x2; px += step) {
         total++;
         if (lumAt(px, py) < 95) dark++;
       }
-      return total > 0 && dark / total > 0.55;
+      return total > 0 && dark / total > 0.78;
     };
 
-    const maxPadX = Math.max(4, Math.round(w * 0.08));
-    const maxPadY = Math.max(4, Math.round(h * 0.06));
+    const maxPadX = Math.max(8, Math.round(w * 0.16));
+    const maxPadY = Math.max(6, Math.round(h * 0.12));
 
     let x1 = Math.max(0, Math.floor(x));
     let x2 = Math.min(imgW - 1, Math.ceil(x + w));
