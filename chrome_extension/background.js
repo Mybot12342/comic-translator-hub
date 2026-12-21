@@ -30,7 +30,7 @@ import {
   upsertGoogleAccount,
   upsertSeriesProgress
 } from "./lib/storage.js";
-import { QuotaExceededError, translateComicImage } from "./lib/translator.js";
+import { QuotaExceededError, resetRuntimeRateState, translateComicImage } from "./lib/translator.js";
 
 // Sliding 60-second TPM window per model (in memory)
 const _tpmHistory = new Map();
@@ -255,16 +255,22 @@ async function handleMessage(msg, sender) {
         apiKey: msg.apiKey || "",
         setActive: msg.setActive !== false
       });
+      _tpmHistory.clear();
+      resetRuntimeRateState();
       return { settings, quota: await getQuotaStatus(settings, getTpmSnapshot()) };
     }
 
     case "SWITCH_GOOGLE_ACCOUNT": {
       const settings = await switchGoogleAccount(msg.accountId);
+      _tpmHistory.clear();
+      resetRuntimeRateState();
       return { settings, quota: await getQuotaStatus(settings, getTpmSnapshot()) };
     }
 
     case "DELETE_GOOGLE_ACCOUNT": {
       const settings = await deleteGoogleAccount(msg.accountId);
+      _tpmHistory.clear();
+      resetRuntimeRateState();
       return { settings, quota: await getQuotaStatus(settings, getTpmSnapshot()) };
     }
 

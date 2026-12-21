@@ -30,7 +30,7 @@ COMIC_TYPE_HINTS = {
 }
 
 _MODEL_THINKING_MODE: dict[str, str] = {}
-_MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
+_MODEL_COOLDOWN_UNTIL: dict[tuple[str, str], float] = {}
 
 
 def sort_bubbles_reading_order(bubbles: list[dict[str, Any]], reading_order: str = "RTL") -> list[dict[str, Any]]:
@@ -299,23 +299,25 @@ def _call_gemini_pool(
     last_err: Exception | None = None
     now = time.time()
 
+    key_tag = api_key[-12:] if len(api_key) > 12 else api_key
     for model in chain:
         if not model:
             continue
-        if _MODEL_COOLDOWN_UNTIL.get(model, 0) > now:
+        ck = (key_tag, model)
+        if _MODEL_COOLDOWN_UNTIL.get(ck, 0) > now:
             continue
         try:
             text, tokens = _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble, on_attempt=on_attempt)
             return text, tokens, model
         except QuotaExceededError as exc:
             last_err = exc
-            _MODEL_COOLDOWN_UNTIL[model] = time.time() + 65
+            _MODEL_COOLDOWN_UNTIL[ck] = time.time() + 65
         except TranslationError as exc:
             last_err = exc
             if "404" in str(exc):
-                _MODEL_COOLDOWN_UNTIL[model] = time.time() + 3600
+                _MODEL_COOLDOWN_UNTIL[ck] = time.time() + 3600
             elif "503" in str(exc) or "500" in str(exc):
-                _MODEL_COOLDOWN_UNTIL[model] = time.time() + 25
+                _MODEL_COOLDOWN_UNTIL[ck] = time.time() + 25
             else:
                 raise
 

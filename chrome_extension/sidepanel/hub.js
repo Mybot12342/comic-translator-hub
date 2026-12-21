@@ -587,6 +587,7 @@ function renderGoogleAccounts(settings) {
       renderGoogleAccounts(resp.settings);
       renderQuota(resp.quota);
       renderAiModelsTab(resp.settings, resp.quota);
+      sendToActiveTab({ type: "CMD_SETTINGS_UPDATED", settings: resp.settings }).catch(() => {});
     });
     card.querySelector(".acc-edit").addEventListener("click", () => openAccountForm(acc));
     card.querySelector(".acc-studio").addEventListener("click", () => {

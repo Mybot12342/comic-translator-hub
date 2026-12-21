@@ -179,11 +179,43 @@ export async function upsertGoogleAccount({ id = "", label = "", email = "", api
   const accounts = [...(settings.googleAccounts || [])];
   let targetId = id ? String(id) : "";
   const idx = targetId ? accounts.findIndex((a) => a.id === targetId) : -1;
+  let apiKeyChanged = false;
   if (idx >= 0) {
+    apiKeyChanged = Boolean(accounts[idx].apiKey && accounts[idx].apiKey.trim() !== cleanKey);
     accounts[idx] = { ...accounts[idx], label: cleanLabel, email: cleanEmail, apiKey: cleanKey };
   } else {
     targetId = accounts.length === 0 ? "default" : `acc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
     accounts.push({ id: targetId, label: cleanLabel, email: cleanEmail, apiKey: cleanKey });
+  }
+
+  // If the user replaced the API key on an existing account slot, reset today's exhausted locks/counters for that slot
+  if (apiKeyChanged && targetId) {
+    await withStorageLock(async () => {
+      const rawStore = await chrome.storage.local.get([
+        "tokensByDay",
+        "tokensByDayByModel",
+        "usageStatsByDayByModel",
+        "accountUsageByDay"
+      ]);
+      const key = todayKey();
+      if (targetId === "default") {
+        const tokensByDay = rawStore.tokensByDay || {};
+        const tokensByDayByModel = rawStore.tokensByDayByModel || {};
+        const usageStatsByDayByModel = rawStore.usageStatsByDayByModel || {};
+        delete tokensByDay[key];
+        delete tokensByDayByModel[key];
+        delete usageStatsByDayByModel[key];
+        await chrome.storage.local.set({ tokensByDay, tokensByDayByModel, usageStatsByDayByModel });
+      } else {
+        const accountUsageByDay = rawStore.accountUsageByDay || {};
+        const bucket = accountUsageByDay[targetId] || {};
+        if (bucket.tokensByDay) delete bucket.tokensByDay[key];
+        if (bucket.tokensByDayByModel) delete bucket.tokensByDayByModel[key];
+        if (bucket.usageStatsByDayByModel) delete bucket.usageStatsByDayByModel[key];
+        accountUsageByDay[targetId] = bucket;
+        await chrome.storage.local.set({ accountUsageByDay });
+      }
+    });
   }
 
   const nextActive = setActive ? targetId : settings.activeGoogleAccountId || targetId;

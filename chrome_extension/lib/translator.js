@@ -297,10 +297,23 @@ const FREE_MODEL_POOL = [
   "gemini-3-flash"
 ];
 
-// Per-model sliding 60s request history, cooldown timestamp, and last-sent pacing timestamp
+// Per-(apiKey, model) sliding 60s request history, cooldown timestamp, and last-sent pacing timestamp
+// Keyed by apiKey suffix + model so switching Google accounts NEVER inherits cooldowns from another account!
 const _modelRequests = new Map();
 const _modelCooldownUntil = new Map();
 const _modelLastSentAt = new Map();
+
+function modelRateKey(apiKey, model) {
+  const k = String(apiKey || "").trim();
+  const tag = k.length > 12 ? k.slice(-12) : k || "nokey";
+  return `${tag}::${model}`;
+}
+
+export function resetRuntimeRateState() {
+  _modelRequests.clear();
+  _modelCooldownUntil.clear();
+  _modelLastSentAt.clear();
+}
 
 function buildModelChain(settings, preferredModel = "", exhaustedModels = new Set()) {
   const enabledList =
@@ -359,35 +372,38 @@ function getModelMinGapMs(model) {
   return 9500;
 }
 
-async function paceModelRequest(model) {
+async function paceModelRequest(apiKey, model) {
+  const rk = modelRateKey(apiKey, model);
   const gap = getModelMinGapMs(model);
-  const prev = _modelLastSentAt.get(model) || 0;
+  const prev = _modelLastSentAt.get(rk) || 0;
   const now = Date.now();
   const target = Math.max(now, prev + gap);
   // Reserve the slot immediately so concurrent workers stagger cleanly instead of bursting together
-  _modelLastSentAt.set(model, target);
+  _modelLastSentAt.set(rk, target);
   const waitMs = target - now;
   if (waitMs > 0) {
     await sleep(Math.min(waitMs, 10000));
   }
 }
 
-function isModelCoolingDown(model) {
-  const until = _modelCooldownUntil.get(model) || 0;
+function isModelCoolingDown(apiKey, model) {
+  const until = _modelCooldownUntil.get(modelRateKey(apiKey, model)) || 0;
   return Date.now() < until;
 }
 
-function recordModelRequest(model) {
+function recordModelRequest(apiKey, model) {
+  const rk = modelRateKey(apiKey, model);
   const now = Date.now();
-  const list = (_modelRequests.get(model) || []).filter((t) => now - t < 61000);
+  const list = (_modelRequests.get(rk) || []).filter((t) => now - t < 61000);
   list.push(now);
-  _modelRequests.set(model, list);
+  _modelRequests.set(rk, list);
 }
 
-function isModelNearRpmCap(model) {
+function isModelNearRpmCap(apiKey, model) {
+  const rk = modelRateKey(apiKey, model);
   const now = Date.now();
-  const list = (_modelRequests.get(model) || []).filter((t) => now - t < 61000);
-  _modelRequests.set(model, list);
+  const list = (_modelRequests.get(rk) || []).filter((t) => now - t < 61000);
+  _modelRequests.set(rk, list);
   return list.length >= getModelRpmCap(model);
 }
 
@@ -424,33 +440,34 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
   const dailyExhausted = [];
   let lastError = null;
 
-  // Pass 1: try every model that isn't cooling down or at RPM cap
+  // Pass 1: try every model that isn't cooling down or at RPM cap for THIS API key
   for (const model of chain) {
-    if (isModelCoolingDown(model) || isModelNearRpmCap(model)) {
+    if (isModelCoolingDown(apiKey, model) || isModelNearRpmCap(apiKey, model)) {
       continue;
     }
     triedModels.push(model);
+    const rk = modelRateKey(apiKey, model);
     try {
-      await paceModelRequest(model);
-      recordModelRequest(model);
+      await paceModelRequest(apiKey, model);
+      recordModelRequest(apiKey, model);
       return await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt);
     } catch (err) {
       lastError = err;
       if (err instanceof QuotaExceededError) {
         const waitSec = err.retrySeconds || 65;
-        _modelCooldownUntil.set(model, Date.now() + waitSec * 1000);
+        _modelCooldownUntil.set(rk, Date.now() + waitSec * 1000);
         if (err.isDailyQuota) {
           dailyExhausted.push({ model, reason: err.dailyReason || "Chạm RPD Google AI Studio" });
         }
         continue; // Immediately rotate to next free model!
       }
       if (err?.isNotFound) {
-        _modelCooldownUntil.set(model, Date.now() + 3600 * 1000);
+        _modelCooldownUntil.set(rk, Date.now() + 3600 * 1000);
         continue;
       }
       if (err?.isBadRequest) {
         // Model rejected payload with 400 even after stripping optional config -> park briefly & rotate
-        _modelCooldownUntil.set(model, Date.now() + 300 * 1000);
+        _modelCooldownUntil.set(rk, Date.now() + 300 * 1000);
         continue;
       }
       if (err?.isEmptyOrBadJson) {
@@ -459,7 +476,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
       }
       if (err?.isOverloaded) {
         // Rotate immediately on 503 / timeout / network blip; keep cooldown <= 14s so Pass 2 can safely recover when few models remain
-        _modelCooldownUntil.set(model, Date.now() + (err?.isTimeout ? 14000 : 12000));
+        _modelCooldownUntil.set(rk, Date.now() + (err?.isTimeout ? 14000 : 12000));
         continue;
       }
       throw err;
@@ -468,27 +485,30 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
 
   // Pass 2: safely try up to 2 soonest-recovering models (<=22s, under MV3 idle cutoff) with jitter & full try/catch
   const sortedByCooldown = [...chain].sort(
-    (a, b) => (_modelCooldownUntil.get(a) || 0) - (_modelCooldownUntil.get(b) || 0)
+    (a, b) =>
+      (_modelCooldownUntil.get(modelRateKey(apiKey, a)) || 0) -
+      (_modelCooldownUntil.get(modelRateKey(apiKey, b)) || 0)
   );
   for (const cand of sortedByCooldown.slice(0, 2)) {
-    const until = _modelCooldownUntil.get(cand) || 0;
+    const rk = modelRateKey(apiKey, cand);
+    const until = _modelCooldownUntil.get(rk) || 0;
     const waitMs = until - Date.now();
     if (waitMs > 22000) break;
     const jitter = 800 + Math.floor(Math.random() * 1200);
     await sleep(Math.min(22000, Math.max(1500, waitMs + jitter)));
     try {
-      await paceModelRequest(cand);
-      recordModelRequest(cand);
+      await paceModelRequest(apiKey, cand);
+      recordModelRequest(apiKey, cand);
       return await callGeminiSingle(apiKey, cand, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt);
     } catch (retryErr) {
       lastError = retryErr;
       if (retryErr instanceof QuotaExceededError) {
-        _modelCooldownUntil.set(cand, Date.now() + (retryErr.retrySeconds || 65) * 1000);
+        _modelCooldownUntil.set(rk, Date.now() + (retryErr.retrySeconds || 65) * 1000);
         if (retryErr.isDailyQuota) {
           dailyExhausted.push({ model: cand, reason: retryErr.dailyReason || "Chạm RPD Google AI Studio" });
         }
       } else {
-        _modelCooldownUntil.set(cand, Date.now() + 35000);
+        _modelCooldownUntil.set(rk, Date.now() + 35000);
       }
     }
   }

@@ -37,31 +37,43 @@
 
   function sendBg(payload, attempt = 0) {
     return new Promise((resolve, reject) => {
-      chrome.runtime.sendMessage(payload, (resp) => {
-        if (chrome.runtime.lastError) {
-          const msg = chrome.runtime.lastError.message || "";
-          // MV3 Service Worker can briefly close the channel during long requests; retry once automatically
-          if (attempt < 1 && /message channel closed|receiving end does not exist/i.test(msg)) {
-            setTimeout(() => {
-              sendBg(payload, attempt + 1).then(resolve, reject);
-            }, 450);
+      if (typeof chrome === "undefined" || !chrome.runtime?.id) {
+        reject(new Error("Extension vừa được cập nhật/tải lại — hãy bấm F5 tải lại trang truyện này nhé!"));
+        return;
+      }
+      try {
+        chrome.runtime.sendMessage(payload, (resp) => {
+          if (chrome.runtime.lastError) {
+            const msg = chrome.runtime.lastError.message || "";
+            // MV3 Service Worker can briefly close the channel during long requests; retry once automatically
+            if (attempt < 1 && /message channel closed|receiving end does not exist/i.test(msg)) {
+              setTimeout(() => {
+                sendBg(payload, attempt + 1).then(resolve, reject);
+              }, 450);
+              return;
+            }
+            reject(new Error(msg));
             return;
           }
-          reject(new Error(msg));
-          return;
-        }
-        if (!resp) {
-          reject(new Error("Không nhận được phản hồi từ Extension."));
-          return;
-        }
-        if (!resp.ok) {
-          const err = new Error(resp.error || "Lỗi không xác định");
-          err.quotaExceeded = Boolean(resp.quotaExceeded);
-          reject(err);
-          return;
-        }
-        resolve(resp);
-      });
+          if (!resp) {
+            reject(new Error("Không nhận được phản hồi từ Extension."));
+            return;
+          }
+          if (!resp.ok) {
+            const err = new Error(resp.error || "Lỗi không xác định");
+            err.quotaExceeded = Boolean(resp.quotaExceeded);
+            reject(err);
+            return;
+          }
+          resolve(resp);
+        });
+      } catch (err) {
+        reject(new Error(
+          /context invalidated/i.test(err?.message || "")
+            ? "Extension vừa được cập nhật/tải lại — hãy bấm F5 tải lại trang truyện này nhé!"
+            : (err?.message || String(err))
+        ));
+      }
     });
   }
 
