@@ -453,11 +453,11 @@ scrollModeBtn.addEventListener("click", async () => {
   try {
     const r = await sendToActiveTab({ type: "CMD_TOGGLE_SCROLL_MODE" });
     const on = Boolean(r?.scrollMode);
-    scrollModeBtn.textContent = on ? "↕ 2. Dịch kéo (Bật)" : "↕ 2. Dịch kéo (Tắt)";
+    scrollModeBtn.textContent = on ? "⌖ 2. Từng khung: BẬT" : "⌖ 2. Dịch từng khung";
     scrollModeBtn.classList.toggle("btn-primary", on);
     msg.textContent = on
-      ? "Đang BẬT Dịch kéo: cuộn tới đâu tự dịch & thay chữ tới đó!"
-      : "Đã TẮT Dịch kéo.";
+      ? "Kéo chuột khoanh 1 khung thoại bất kỳ để dịch riêng (~400 token/khung). Bấm Esc để tắt."
+      : "Đã TẮT chế độ Dịch từng khung.";
   } catch (err) {
     msg.textContent = err.message;
   }

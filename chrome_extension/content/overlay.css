@@ -107,6 +107,24 @@
   outline: none;
 }
 
+/* Bubble-selection crosshair overlay (Mode 2: Dịch từng khung) */
+#cth-select-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483635;
+  cursor: crosshair;
+  background: rgba(15, 23, 42, 0.08);
+}
+
+#cth-select-rect {
+  position: fixed;
+  border: 2px dashed #38bdf8;
+  background: rgba(56, 189, 248, 0.16);
+  pointer-events: none;
+  z-index: 2147483636;
+  border-radius: 4px;
+}
+
 .cth-status-bar {
   margin-top: 6px;
   background: rgba(15, 23, 42, 0.95);

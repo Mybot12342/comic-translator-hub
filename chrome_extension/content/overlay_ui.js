@@ -899,86 +899,154 @@
     }
   }
 
+  let _selectLayer = null;
+  let _selectBox = null;
+
   function stopScrollMode() {
     state.scrollMode = false;
-    state.scrollQueue = [];
-    if (state.scrollObserver) {
-      state.scrollObserver.disconnect();
-      state.scrollObserver = null;
+    if (_selectLayer) {
+      _selectLayer.remove();
+      _selectLayer = null;
+    }
+    if (_selectBox) {
+      _selectBox.remove();
+      _selectBox = null;
     }
     updateFabButtons();
   }
 
-  async function processScrollQueue() {
-    if (state.scrollProcessing || !state.scrollMode) return;
-    state.scrollProcessing = true;
+  function findComicImageAtRect(clientRect) {
+    const cx = clientRect.left + clientRect.width / 2;
+    const cy = clientRect.top + clientRect.height / 2;
+    const { pages } = window.CTHScanner.scanComicPages(
+      getSelectedLayoutMode(),
+      state.settings.readingOrder || "RTL"
+    );
+    for (const p of pages) {
+      const r = p.img.getBoundingClientRect();
+      if (cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom) {
+        return p;
+      }
+    }
+    return null;
+  }
+
+  async function translateSingleBubbleRegion(clientRect) {
+    const page = findComicImageAtRect(clientRect);
+    if (!page) {
+      setStatus("Hãy khoanh chuột bên trong 1 ảnh trang truyện.", "warn");
+      return;
+    }
+
+    const r = page.img.getBoundingClientRect();
+    const rx1 = Math.max(r.left, clientRect.left);
+    const ry1 = Math.max(r.top, clientRect.top);
+    const rx2 = Math.min(r.right, clientRect.right);
+    const ry2 = Math.min(r.bottom, clientRect.bottom);
+    if (rx2 - rx1 < 18 || ry2 - ry1 < 16) return;
+
+    const rec = ensureCanvasForPage(page.img, page.url);
+    setPageBadge(rec, "Đang dịch khung đã chọn...");
+    setStatus("⌖ Đang dịch riêng khung thoại bạn khoanh...");
 
     try {
-      while (state.scrollMode && state.scrollQueue.length > 0) {
-        const p = state.scrollQueue.shift();
-        if (!p || !document.body.contains(p.img)) continue;
-        const rec = ensureCanvasForPage(p.img, p.url);
-        if (rec.bubbles && rec.bubbles.length > 0) continue;
+      const fullDataUrl = rec.sourceDataUrl || (await getPageDataUrl(page.img, page.url));
+      const im = await loadImageFromDataUrl(fullDataUrl);
+      const iw = im.naturalWidth || im.width;
+      const ih = im.naturalHeight || im.height;
 
-        setPageBadge(rec, "Dịch kéo...");
-        setStatus(`↕ Dịch kéo: đang dịch trang đang xem...`);
+      // Map screen rect -> normalized 0..1000 & pixel coordinates on full image
+      const xmin = Math.max(0, Math.min(1000, Math.round(((rx1 - r.left) / Math.max(1, r.width)) * 1000)));
+      const ymin = Math.max(0, Math.min(1000, Math.round(((ry1 - r.top) / Math.max(1, r.height)) * 1000)));
+      const xmax = Math.max(0, Math.min(1000, Math.round(((rx2 - r.left) / Math.max(1, r.width)) * 1000)));
+      const ymax = Math.max(0, Math.min(1000, Math.round(((ry2 - r.top) / Math.max(1, r.height)) * 1000)));
 
-        try {
-          const resp = await translateTallLongStripImage({
-            p,
-            rec,
-            pageIndex: p.index || 1,
-            totalPages: state.scrollQueuedUrls.size,
-            prevContext: state.scrollContext,
-            bypassCache: false
-          });
+      const sx = Math.floor((xmin / 1000) * iw);
+      const sy = Math.floor((ymin / 1000) * ih);
+      const sw = Math.max(20, Math.ceil(((xmax - xmin) / 1000) * iw));
+      const sh = Math.max(20, Math.ceil(((ymax - ymin) / 1000) * ih));
 
-          if (resp.limitReached) {
-            setPageBadge(rec, "");
-            stopScrollMode();
-            const q = resp.quota;
-            window.alert(
-              `⛔ ĐÃ HẾT HẠN MỨC TOKEN TRONG NGÀY (${q.usedTokens.toLocaleString("vi-VN")}/${q.dailyTokenLimit.toLocaleString("vi-VN")} token).\nĐã tắt Dịch kéo để tránh vượt sang trả phí.`
-            );
-            setStatus(`⛔ Hết hạn mức token — đã khóa dịch.`, "error");
-            break;
-          }
+      // Crop tiny bubble image -> super fast & low tokens (~350-500 tokens!)
+      const cropCanvas = document.createElement("canvas");
+      cropCanvas.width = sw;
+      cropCanvas.height = sh;
+      cropCanvas.getContext("2d").drawImage(im, sx, sy, sw, sh, 0, 0, sw, sh);
+      const cropDataUrl = cropCanvas.toDataURL("image/jpeg", 0.85);
 
-          state.quota = resp.quota;
-          state.scrollContext = resp.context_summary || state.scrollContext;
-          rec.bubbles = resp.bubbles || [];
-          rec.context_summary = state.scrollContext;
-          rec.sourceDataUrl = resp.imageDataUrl;
+      const resp = await sendBg({
+        type: "TRANSLATE_PAGE",
+        imageUrl: "",
+        inlineDataUrl: cropDataUrl,
+        pageTitle: document.title,
+        pageUrl: window.location.href,
+        pageIndex: page.index || 1,
+        totalPages: 1,
+        prevContext: rec.context_summary || "",
+        bypassCache: true
+      });
 
-          if (rec.sourceDataUrl && rec.bubbles.length > 0) {
-            await window.CTHRenderer.renderOverlayForPage({
-              canvas: rec.canvas,
-              sourceDataUrl: rec.sourceDataUrl,
-              bubbles: rec.bubbles,
-              settings: state.settings
-            });
-            syncCanvasPosition(rec);
-          }
-          setPageBadge(rec, "");
-          const q = state.quota;
-          if (q) {
-            setStatus(
-              `↕ Dịch kéo đang bật • Token: ${q.usedTokens.toLocaleString("vi-VN")}/${q.dailyTokenLimit.toLocaleString("vi-VN")}`,
-              q.isWarning ? "warn" : "info"
-            );
-          }
-        } catch (err) {
-          setPageBadge(rec, "");
-          if (err?.quotaExceeded) {
-            setStatus(`Lỗi: ${err.message}`, "warn");
-            stopScrollMode();
-            break;
-          }
-          console.warn("[CTH ScrollMode] Bỏ qua trang lỗi:", err);
-        }
+      if (resp.limitReached) {
+        setPageBadge(rec, "");
+        window.alert("⛔ Đã hết hạn mức token của các AI đang bật hôm nay.");
+        stopScrollMode();
+        return;
       }
-    } finally {
-      state.scrollProcessing = false;
+
+      state.quota = resp.quota;
+      const detected = resp.bubbles || [];
+      const mergedText = detected.map((b) => b.text_vi).filter(Boolean).join(" ").trim();
+      const firstStyle = detected[0]?.style || "dialogue";
+      const firstBg = detected[0]?.bg_type || "solid_bubble";
+
+      if (!mergedText) {
+        setPageBadge(rec, "");
+        setStatus("Không thấy lời thoại cần dịch trong vùng đã khoanh.", "warn");
+        return;
+      }
+
+      const newBubble = {
+        id: `sel_${Date.now()}`,
+        order: (rec.bubbles?.length || 0) + 1,
+        box_2d: [ymin, xmin, ymax, xmax],
+        style: firstStyle,
+        bg_type: firstBg,
+        text_vi: mergedText,
+        uppercase: firstStyle === "action" || firstStyle === "dialogue",
+        font_scale: 1.0
+      };
+
+      rec.sourceDataUrl = fullDataUrl;
+      rec.bubbles = [...(rec.bubbles || []), newBubble];
+      rec.context_summary = resp.context_summary || rec.context_summary;
+
+      await window.CTHRenderer.renderOverlayForPage({
+        canvas: rec.canvas,
+        sourceDataUrl: rec.sourceDataUrl,
+        bubbles: rec.bubbles,
+        settings: state.settings
+      });
+      syncCanvasPosition(rec);
+      setPageBadge(rec, "");
+
+      if (page.url && !page.url.startsWith("blob:")) {
+        await sendBg({
+          type: "SAVE_MANUAL_EDIT",
+          imageUrl: page.url,
+          pageUrl: window.location.href,
+          bubbles: rec.bubbles,
+          context_summary: rec.context_summary
+        }).catch(() => {});
+      }
+
+      const q = state.quota;
+      setStatus(
+        `✓ Đã dịch khung (${resp.tokensUsed || 0} token) • Còn kéo khung khác hoặc bấm Esc để tắt` +
+          (q ? ` • Hôm nay: ${q.usedTokens.toLocaleString("vi-VN")}/${q.dailyTokenLimit.toLocaleString("vi-VN")}` : "")
+      );
+    } catch (err) {
+      setPageBadge(rec, "");
+      logPageError(page.index || 1, err?.message || String(err));
+      setStatus(`Lỗi dịch khung: ${err.message}`, "error");
     }
   }
 
@@ -986,7 +1054,7 @@
     mountFab();
     if (state.scrollMode) {
       stopScrollMode();
-      setStatus("Đã tắt chế độ Dịch kéo.");
+      setStatus("Đã tắt chế độ Dịch từng khung.");
       return false;
     }
 
@@ -995,35 +1063,59 @@
       state.settings = boot.settings;
       state.quota = boot.quota;
     }
+
     state.scrollMode = true;
-    state.scrollQueuedUrls.clear();
     updateFabButtons();
 
-    const { pages } = window.CTHScanner.scanComicPages(
-      getSelectedLayoutMode(),
-      state.settings.readingOrder || "RTL"
-    );
+    _selectLayer = document.createElement("div");
+    _selectLayer.id = "cth-select-layer";
+    document.body.appendChild(_selectLayer);
 
-    const imgToPage = new Map(pages.map((p) => [p.img, p]));
-    state.scrollObserver = new IntersectionObserver(
-      (entries) => {
-        if (!state.scrollMode) return;
-        for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
-          const p = imgToPage.get(entry.target);
-          if (!p || state.scrollQueuedUrls.has(p.url)) continue;
-          state.scrollQueuedUrls.add(p.url);
-          state.scrollQueue.push(p);
-        }
-        processScrollQueue();
-      },
-      { rootMargin: "400px 0px 400px 0px", threshold: 0.05 }
-    );
+    let startX = 0;
+    let startY = 0;
+    let dragging = false;
 
-    for (const p of pages) {
-      state.scrollObserver.observe(p.img);
-    }
-    setStatus("↕ Đã bật Dịch kéo: kéo tới đâu tự dịch & thay chữ tới đó!");
+    _selectLayer.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      dragging = true;
+      startX = e.clientX;
+      startY = e.clientY;
+      _selectBox = document.createElement("div");
+      _selectBox.id = "cth-select-rect";
+      _selectBox.style.left = `${startX}px`;
+      _selectBox.style.top = `${startY}px`;
+      _selectBox.style.width = "0px";
+      _selectBox.style.height = "0px";
+      document.body.appendChild(_selectBox);
+      e.preventDefault();
+    });
+
+    _selectLayer.addEventListener("mousemove", (e) => {
+      if (!dragging || !_selectBox) return;
+      const x = Math.min(startX, e.clientX);
+      const y = Math.min(startY, e.clientY);
+      const w = Math.abs(e.clientX - startX);
+      const h = Math.abs(e.clientY - startY);
+      _selectBox.style.left = `${x}px`;
+      _selectBox.style.top = `${y}px`;
+      _selectBox.style.width = `${w}px`;
+      _selectBox.style.height = `${h}px`;
+    });
+
+    _selectLayer.addEventListener("mouseup", (e) => {
+      if (!dragging) return;
+      dragging = false;
+      const rect = _selectBox ? _selectBox.getBoundingClientRect() : null;
+      if (_selectBox) {
+        _selectBox.remove();
+        _selectBox = null;
+      }
+      if (rect && rect.width >= 20 && rect.height >= 16) {
+        translateSingleBubbleRegion(rect);
+      }
+    });
+
+    setStatus("⌖ Đã bật Dịch từng khung: kéo chuột khoanh 1 khung thoại bất kỳ để dịch (Esc để tắt).");
     return true;
   }
 
@@ -1038,7 +1130,7 @@
     }
     if (scrollBtn) {
       scrollBtn.classList.toggle("cth-btn-active", state.scrollMode);
-      scrollBtn.textContent = state.scrollMode ? "↕ Dịch kéo: ON" : "↕ Dịch kéo";
+      scrollBtn.textContent = state.scrollMode ? "⌖ Từng khung: ON" : "⌖ Từng khung";
     }
     toggleBtn.classList.toggle("cth-btn-active", state.overlaysVisible);
     toggleBtn.textContent = state.overlaysVisible ? "Dịch" : "Gốc";
@@ -1059,7 +1151,7 @@
           <option value="long_strip">Long Strip</option>
         </select>
         <button class="cth-btn cth-btn-primary" id="cth-scan-all" title="Chế độ 1: Dịch toàn bộ chap">⚡ Toàn truyện</button>
-        <button class="cth-btn" id="cth-scroll-mode" title="Chế độ 2: Kéo tới đâu tự dịch & thay chữ tới đó">↕ Dịch kéo</button>
+        <button class="cth-btn" id="cth-scroll-mode" title="Chế độ 2: Khoanh chuột dịch từng khung thoại bất kỳ">⌖ Từng khung</button>
         <button class="cth-btn cth-btn-active" id="cth-toggle" title="Phím tắt: Alt+T">Dịch</button>
         <button class="cth-btn" id="cth-edit" title="Bật rồi click lên chữ đã dịch để sửa">Sửa</button>
         <button class="cth-btn" id="cth-open-hub" title="Mở Hub Bộ truyện & Cài đặt">Hub</button>
@@ -1117,6 +1209,11 @@
   }
 
   window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.scrollMode) {
+      stopScrollMode();
+      setStatus("Đã tắt chế độ Dịch từng khung.");
+      return;
+    }
     if (e.altKey && e.key.toLowerCase() === "t") {
       state.overlaysVisible = !state.overlaysVisible;
       updateFabButtons();
