@@ -282,7 +282,11 @@
       const cacheCheck = await sendBg({ type: "GET_CACHED_PAGES", imageUrls: [p.url] });
       const cached = cacheCheck?.hits?.[p.url];
       if (cached && Array.isArray(cached.bubbles)) {
-        const imgResp = await sendBg({ type: "FETCH_IMAGE_BASE64", imageUrl: p.url });
+        const imgResp = await sendBg({
+          type: "FETCH_IMAGE_BASE64",
+          imageUrl: p.url,
+          pageUrl: window.location.href
+        });
         return {
           fromCache: true,
           bubbles: cached.bubbles,
@@ -293,7 +297,11 @@
       }
     }
 
-    const imgResp = await sendBg({ type: "FETCH_IMAGE_BASE64", imageUrl: p.url });
+    const imgResp = await sendBg({
+      type: "FETCH_IMAGE_BASE64",
+      imageUrl: p.url,
+      pageUrl: window.location.href
+    });
     const im = await loadImageFromDataUrl(imgResp.dataUrl);
     const w = im.naturalWidth || im.width;
     const h = im.naturalHeight || im.height;
@@ -574,7 +582,11 @@
     for (const p of pages) {
       const hit = cacheResp.hits[p.url];
       if (!hit || !Array.isArray(hit.bubbles) || !hit.bubbles.length) continue;
-      const imgResp = await sendBg({ type: "FETCH_IMAGE_BASE64", imageUrl: p.url }).catch(() => null);
+      const imgResp = await sendBg({
+        type: "FETCH_IMAGE_BASE64",
+        imageUrl: p.url,
+        pageUrl: window.location.href
+      }).catch(() => null);
       if (!imgResp) continue;
       const rec = ensureCanvasForPage(p.img, p.url);
       rec.bubbles = hit.bubbles;

@@ -30,14 +30,65 @@ function arrayBufferToBase64(buffer) {
   return btoa(binary);
 }
 
-async function fetchImageAsBase64(imageUrl) {
+let _dnrRuleSeq = 9100;
+
+async function fetchWithOptionalReferer(imageUrl, refererUrl) {
+  let res = await fetch(imageUrl, { credentials: "include" });
+  if (
+    (res.status === 403 || res.status === 401) &&
+    refererUrl &&
+    chrome.declarativeNetRequest?.updateSessionRules
+  ) {
+    let targetOrigin = "";
+    let refOrigin = "";
+    try {
+      targetOrigin = new URL(imageUrl).origin + "/";
+      refOrigin = new URL(refererUrl).origin + "/";
+    } catch {
+      return res;
+    }
+
+    const ruleId = _dnrRuleSeq++;
+    if (_dnrRuleSeq > 9900) _dnrRuleSeq = 9100;
+
+    await chrome.declarativeNetRequest.updateSessionRules({
+      addRules: [
+        {
+          id: ruleId,
+          priority: 1,
+          action: {
+            type: "modifyHeaders",
+            requestHeaders: [
+              { header: "Referer", operation: "set", value: refOrigin }
+            ]
+          },
+          condition: {
+            urlFilter: targetOrigin,
+            resourceTypes: ["xmlhttprequest", "other", "image"]
+          }
+        }
+      ]
+    });
+
+    try {
+      res = await fetch(imageUrl, { credentials: "include", cache: "no-store" });
+    } finally {
+      await chrome.declarativeNetRequest
+        .updateSessionRules({ removeRuleIds: [ruleId] })
+        .catch(() => {});
+    }
+  }
+  return res;
+}
+
+async function fetchImageAsBase64(imageUrl, refererUrl = "") {
   if (imageUrl.startsWith("data:")) {
     const match = imageUrl.match(/^data:([^;]+);base64,(.+)$/);
     if (!match) throw new Error("Định dạng data URL không hợp lệ.");
     return { mimeType: match[1], base64: match[2], dataUrl: imageUrl };
   }
 
-  const res = await fetch(imageUrl, { credentials: "include" });
+  const res = await fetchWithOptionalReferer(imageUrl, refererUrl);
   if (!res.ok) {
     throw new Error(`Không tải được ảnh (${res.status}): ${imageUrl}`);
   }
@@ -102,7 +153,8 @@ async function handleMessage(msg, sender) {
     }
 
     case "FETCH_IMAGE_BASE64": {
-      const img = await fetchImageAsBase64(msg.imageUrl);
+      const ref = msg.pageUrl || sender?.tab?.url || "";
+      const img = await fetchImageAsBase64(msg.imageUrl, ref);
       return img;
     }
 
@@ -142,13 +194,15 @@ async function handleMessage(msg, sender) {
       const settings = await getSettings();
       const seriesTitle = normalizeSeriesKey(pageTitle, pageUrl);
 
+      const refUrl = pageUrl || sender?.tab?.url || "";
+
       // 1. Check cache first (0 API cost!)
       if (!bypassCache && imageUrl) {
         const cached = await getCachedPage(imageUrl);
         if (cached && Array.isArray(cached.bubbles)) {
           const img = inlineDataUrl
             ? await fetchImageAsBase64(inlineDataUrl)
-            : await fetchImageAsBase64(imageUrl).catch(() => null);
+            : await fetchImageAsBase64(imageUrl, refUrl).catch(() => null);
           return {
             fromCache: true,
             bubbles: cached.bubbles,
@@ -168,10 +222,10 @@ async function handleMessage(msg, sender) {
         };
       }
 
-      // 3. Fetch clean image (CORS-free)
+      // 3. Fetch clean image (CORS-free + automatic Referer on 403 CDNs like Webtoon)
       const img = inlineDataUrl
         ? await fetchImageAsBase64(inlineDataUrl)
-        : await fetchImageAsBase64(imageUrl);
+        : await fetchImageAsBase64(imageUrl, refUrl);
 
       // 4. Call Vision AI with full-chapter rolling context + series glossary
       const glossary = await getSeriesGlossary(seriesTitle);
