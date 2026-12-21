@@ -381,13 +381,13 @@
    * For Long Strip webtoons with ultra-tall single images (>2200px & aspect >2.4),
    * slice into vertical segments so Vision AI reads small bubbles accurately, then remap coords.
    */
-  async function translateTallLongStripImage({ p, rec, pageIndex, totalPages, prevContext, bypassCache }) {
+  async function translateTallLongStripImage({ p, rec, pageIndex, totalPages, prevContext, bypassCache, preferredModel = "", preloadedDataUrl = "" }) {
     // Check cache first via background (skip blob: URLs which change per session)
     if (!bypassCache && p.url && !p.url.startsWith("blob:")) {
       const cacheCheck = await sendBg({ type: "GET_CACHED_PAGES", imageUrls: [p.url] });
       const cached = cacheCheck?.hits?.[p.url];
       if (cached && Array.isArray(cached.bubbles)) {
-        const dataUrl = await getPageDataUrl(p.img, p.url);
+        const dataUrl = preloadedDataUrl || (await getPageDataUrl(p.img, p.url));
         return {
           fromCache: true,
           bubbles: cached.bubbles,
@@ -398,7 +398,7 @@
       }
     }
 
-    const dataUrl = await getPageDataUrl(p.img, p.url);
+    const dataUrl = preloadedDataUrl || (await getPageDataUrl(p.img, p.url));
     const im = await loadImageFromDataUrl(dataUrl);
     const w = im.naturalWidth || im.width;
     const h = im.naturalHeight || im.height;
@@ -426,7 +426,8 @@
         pageIndex,
         totalPages,
         prevContext,
-        bypassCache
+        bypassCache,
+        preferredModel
       });
       return { ...resp, imageDataUrl: dataUrl };
     }
@@ -507,6 +508,31 @@
     };
   }
 
+  function createPipelineState(totalPages) {
+    const t0 = Date.now();
+    return {
+      active: true,
+      startedAt: t0,
+      totalPages,
+      steps: [
+        { id: "list", label: "Lấy danh sách trang", status: "done", detail: `Đã có ${totalPages} trang`, pct: 100, sec: 1 },
+        { id: "fetch", label: "Tải & nén ảnh song song", status: "running", detail: `0/${totalPages} trang`, pct: 0, sec: 0, startAt: t0 },
+        { id: "filter", label: "Đọc & lọc cache / trang màu", status: "pending", detail: "Đang chờ...", pct: 0, sec: 0, startAt: 0 },
+        { id: "translate", label: "Dịch nội dung (3 luồng free)", status: "pending", detail: "0 vùng chữ", pct: 0, sec: 0, startAt: 0 },
+        { id: "render", label: "Vẽ bản dịch vào ảnh", status: "pending", detail: `0/${totalPages} trang`, pct: 0, sec: 0, startAt: 0 },
+        { id: "done", label: "Hoàn tất", status: "pending", detail: "Đang xử lý...", pct: 0, sec: 0, startAt: 0 }
+      ]
+    };
+  }
+
+  let _lastPipeEmit = 0;
+  function emitPipeline(pipe, force = false) {
+    const now = Date.now();
+    if (!force && now - _lastPipeEmit < 180) return;
+    _lastPipeEmit = now;
+    sendBg({ type: "REPORT_PIPELINE", status: pipe }).catch(() => {});
+  }
+
   async function translatePagesList(pages, { mode = "long_strip", bypassCache = false } = {}) {
     if (state.scanning) {
       state.cancelRequested = true;
@@ -527,130 +553,250 @@
     state.cancelRequested = false;
     updateFabButtons();
 
+    const pipe = createPipelineState(pages.length);
+    const stepFetch = pipe.steps[1];
+    const stepFilter = pipe.steps[2];
+    const stepTrans = pipe.steps[3];
+    const stepRender = pipe.steps[4];
+    const stepDone = pipe.steps[5];
+    emitPipeline(pipe, true);
+
     let prevContext = "";
     let warned80 = false;
-    let doneCount = 0;
+    let totalBubbles = 0;
+    let fetchedCount = 0;
+    let renderedCount = 0;
+    let skippedCount = 0;
+    let cachedCount = 0;
+    let limitHit = false;
 
-    // Sample first few loaded pages to detect if this chapter is black-and-white manga
-    state.chapterIsGrayscale = false;
-    if (pages.length >= 3 && state.settings.skipColorCreditInManga !== false) {
-      let bwCount = 0;
-      let checked = 0;
-      for (let k = 0; k < Math.min(4, pages.length); k++) {
-        try {
-          const sampleUrl = await getPageDataUrl(pages[k].img, pages[k].url);
-          const sampleIm = await loadImageFromDataUrl(sampleUrl);
-          checked++;
-          if (!isColorPage(sampleIm)) bwCount++;
-        } catch {
-          // ignore sample error
-        }
-      }
-      state.chapterIsGrayscale = checked >= 2 && bwCount / checked >= 0.75;
-    }
+    const workerModels = [
+      state.settings.geminiModel || "gemini-3.5-flash-lite",
+      "gemini-helium",
+      "gemini-4-hydrogen"
+    ];
 
     try {
-      for (let i = 0; i < pages.length; i++) {
-        if (state.cancelRequested) {
-          setStatus(`Đã dừng ở trang ${i}/${pages.length}.`, "warn");
-          break;
+      // STEP 2: Fetch images in parallel batches of 5
+      setStatus(`⚡ Đang tải song song ${pages.length} ảnh...`);
+      const loadedItems = new Array(pages.length);
+      const fetchQueue = pages.map((p, idx) => ({ p, idx }));
+
+      const fetchWorkers = Array.from({ length: Math.min(5, pages.length) }, async () => {
+        while (fetchQueue.length > 0 && !state.cancelRequested) {
+          const { p, idx } = fetchQueue.shift();
+          try {
+            const dataUrl = await getPageDataUrl(p.img, p.url);
+            const im = await loadImageFromDataUrl(dataUrl);
+            const isColor = isColorPage(im);
+            loadedItems[idx] = { p, idx, dataUrl, im, isColor };
+          } catch (err) {
+            logPageError(idx + 1, `Lỗi tải ảnh: ${err?.message || err}`);
+          }
+          fetchedCount++;
+          stepFetch.detail = `Xong ${fetchedCount}/${pages.length} trang`;
+          stepFetch.pct = Math.round((fetchedCount / pages.length) * 100);
+          stepFetch.sec = Math.max(1, Math.round((Date.now() - stepFetch.startAt) / 1000));
+          emitPipeline(pipe);
         }
+      });
+      await Promise.all(fetchWorkers);
+      stepFetch.status = "done";
+      stepFetch.pct = 100;
+      stepFetch.sec = Math.max(1, Math.round((Date.now() - stepFetch.startAt) / 1000));
 
-        const p = pages[i];
-        const rec = ensureCanvasForPage(p.img, p.url);
-        setPageBadge(rec, `Đang quét trang ${i + 1}/${pages.length}...`);
-        setStatus(`[${MODE_LABELS[mode] || mode}] Đang dịch trang ${i + 1}/${pages.length}...`);
+      // STEP 3: Filter B&W manga color credit pages + check cache
+      stepFilter.status = "running";
+      stepFilter.startAt = Date.now();
+      emitPipeline(pipe, true);
 
-        let resp;
-        try {
-          if (mode === "long_strip") {
-            resp = await translateTallLongStripImage({
-              p,
-              rec,
-              pageIndex: i + 1,
-              totalPages: pages.length,
-              prevContext,
-              bypassCache
-            });
-          } else {
-            const inlineDataUrl = p.url && p.url.startsWith("blob:") ? await getPageDataUrl(p.img, p.url) : undefined;
-            resp = await sendBg({
-              type: "TRANSLATE_PAGE",
-              imageUrl: p.url.startsWith("blob:") ? "" : p.url,
-              inlineDataUrl,
-              pageTitle: document.title,
-              pageUrl: window.location.href,
-              pageIndex: i + 1,
-              totalPages: pages.length,
-              prevContext,
-              bypassCache
-            });
-          }
-        } catch (pageErr) {
-          logPageError(i + 1, pageErr?.message || String(pageErr));
-          if (pageErr?.quotaExceeded) {
-            throw pageErr;
-          }
-          setPageBadge(rec, "Bỏ qua trang lỗi");
-          console.warn("[CTH] Bỏ qua trang lỗi:", i + 1, pageErr);
+      const validLoaded = loadedItems.filter(Boolean);
+      const bwSamples = validLoaded.slice(0, 4).filter((it) => !it.isColor).length;
+      state.chapterIsGrayscale =
+        state.settings.skipColorCreditInManga !== false &&
+        validLoaded.length >= 3 &&
+        bwSamples / Math.min(4, validLoaded.length) >= 0.75;
+
+      const urlsToCheck = validLoaded.map((it) => it.p.url).filter((u) => u && !u.startsWith("blob:"));
+      const cacheResp =
+        !bypassCache && urlsToCheck.length
+          ? await sendBg({ type: "GET_CACHED_PAGES", imageUrls: urlsToCheck }).catch(() => ({ hits: {} }))
+          : { hits: {} };
+      const cacheHits = cacheResp?.hits || {};
+
+      const toTranslate = [];
+      for (const it of validLoaded) {
+        if (state.chapterIsGrayscale && it.isColor) {
+          skippedCount++;
           continue;
         }
-
-        if (resp.limitReached) {
-          setPageBadge(rec, "");
-          const q = resp.quota;
-          window.alert(
-            `⛔ ĐÃ HẾT HẠN MỨC TOKEN TRONG NGÀY (${q.usedTokens.toLocaleString("vi-VN")}/${q.dailyTokenLimit.toLocaleString("vi-VN")} token).\n\n` +
-              `Extension đã khóa dịch để tránh vượt sang trả phí.\n` +
-              `Bạn có thể đợi sang ngày mai để tự reset hoặc tự tăng hạn mức token trong tab Cài đặt & Font.`
-          );
-          setStatus(
-            `⛔ Đã hết hạn mức token (${q.usedTokens.toLocaleString("vi-VN")}/${q.dailyTokenLimit.toLocaleString("vi-VN")}) — đã khóa dịch.`,
-            "error"
-          );
-          break;
+        if (!bypassCache && cacheHits[it.p.url] && Array.isArray(cacheHits[it.p.url].bubbles)) {
+          cachedCount++;
+          const rec = ensureCanvasForPage(it.p.img, it.p.url);
+          rec.bubbles = cacheHits[it.p.url].bubbles;
+          rec.context_summary = cacheHits[it.p.url].context_summary || "";
+          rec.sourceDataUrl = it.dataUrl;
+          totalBubbles += rec.bubbles.length;
+          if (rec.bubbles.length > 0) {
+            await window.CTHRenderer.renderOverlayForPage({
+              canvas: rec.canvas,
+              sourceDataUrl: rec.sourceDataUrl,
+              bubbles: rec.bubbles,
+              settings: state.settings
+            });
+            syncCanvasPosition(rec);
+          }
+          renderedCount++;
+          continue;
         }
-
-        state.quota = resp.quota;
-        prevContext = resp.context_summary || prevContext;
-        rec.bubbles = resp.bubbles || [];
-        rec.context_summary = prevContext;
-        rec.sourceDataUrl = resp.imageDataUrl;
-
-        if (rec.sourceDataUrl && rec.bubbles.length > 0) {
-          await window.CTHRenderer.renderOverlayForPage({
-            canvas: rec.canvas,
-            sourceDataUrl: rec.sourceDataUrl,
-            bubbles: rec.bubbles,
-            settings: state.settings
-          });
-          syncCanvasPosition(rec);
-        } else {
-          const ctx = rec.canvas.getContext("2d");
-          ctx.clearRect(0, 0, rec.canvas.width, rec.canvas.height);
-        }
-
-        setPageBadge(rec, "");
-        doneCount++;
-
-        if (!resp.fromCache && state.quota?.isWarning && !warned80) {
-          warned80 = true;
-          setStatus(
-            `⚠ Sắp hết hạn mức token: ${state.quota.usedTokens.toLocaleString("vi-VN")}/${state.quota.dailyTokenLimit.toLocaleString("vi-VN")} token (${state.quota.percent}%). Đang dịch tiếp (${doneCount}/${pages.length})...`,
-            "warn"
-          );
-        }
+        toTranslate.push(it);
       }
 
-      if (!state.cancelRequested && doneCount > 0) {
+      stepFilter.status = "done";
+      stepFilter.pct = 100;
+      stepFilter.sec = Math.max(1, Math.round((Date.now() - stepFilter.startAt) / 1000));
+      stepFilter.detail = `Cần dịch ${toTranslate.length} • Cache ${cachedCount} • Bỏ trang màu ${skippedCount}`;
+
+      // STEP 4 & 5: Translate in parallel across 3 free AI Studio models + render live!
+      stepTrans.status = toTranslate.length ? "running" : "done";
+      stepTrans.startAt = Date.now();
+      stepTrans.detail = `Đã dịch ${totalBubbles} vùng chữ`;
+      stepRender.status = "running";
+      stepRender.startAt = Date.now();
+      stepRender.detail = `Xong ${renderedCount}/${pages.length} trang`;
+      emitPipeline(pipe, true);
+
+      let translatedCount = 0;
+      const transQueue = [...toTranslate];
+
+      const transWorkers = Array.from({ length: Math.min(3, toTranslate.length) }, async (_, workerIdx) => {
+        const preferredModel = workerModels[workerIdx % workerModels.length];
+        while (transQueue.length > 0 && !state.cancelRequested && !limitHit) {
+          const it = transQueue.shift();
+          const p = it.p;
+          const rec = ensureCanvasForPage(p.img, p.url);
+          setPageBadge(rec, `Đang dịch (${preferredModel.replace("gemini-", "")})...`);
+
+          try {
+            let resp;
+            if (mode === "long_strip") {
+              resp = await translateTallLongStripImage({
+                p,
+                rec,
+                pageIndex: it.idx + 1,
+                totalPages: pages.length,
+                prevContext,
+                bypassCache,
+                preferredModel,
+                preloadedDataUrl: it.dataUrl
+              });
+            } else {
+              const aiDataUrl = compressForAI(it.im, 1024, 0.78);
+              const r = await sendBg({
+                type: "TRANSLATE_PAGE",
+                imageUrl: p.url.startsWith("blob:") ? "" : p.url,
+                inlineDataUrl: aiDataUrl,
+                pageTitle: document.title,
+                pageUrl: window.location.href,
+                pageIndex: it.idx + 1,
+                totalPages: pages.length,
+                prevContext,
+                bypassCache,
+                preferredModel
+              });
+              resp = { ...r, imageDataUrl: it.dataUrl };
+            }
+
+            if (resp.limitReached) {
+              setPageBadge(rec, "");
+              limitHit = true;
+              const q = resp.quota;
+              window.alert(
+                `⛔ ĐÃ HẾT HẠN MỨC TOKEN TRONG NGÀY (${q.usedTokens.toLocaleString("vi-VN")}/${q.dailyTokenLimit.toLocaleString("vi-VN")} token).\nExtension đã khóa dịch để tránh vượt sang trả phí.`
+              );
+              setStatus(
+                `⛔ Đã hết hạn mức token (${q.usedTokens.toLocaleString("vi-VN")}/${q.dailyTokenLimit.toLocaleString("vi-VN")}) — đã khóa dịch.`,
+                "error"
+              );
+              break;
+            }
+
+            state.quota = resp.quota;
+            if (resp.context_summary) prevContext = resp.context_summary;
+            rec.bubbles = resp.bubbles || [];
+            rec.context_summary = prevContext;
+            rec.sourceDataUrl = resp.imageDataUrl || it.dataUrl;
+            totalBubbles += rec.bubbles.length;
+            translatedCount++;
+
+            stepTrans.detail = `Đã dịch ${totalBubbles} vùng chữ (${translatedCount}/${toTranslate.length} trang)`;
+            stepTrans.pct = toTranslate.length ? Math.round((translatedCount / toTranslate.length) * 100) : 100;
+            stepTrans.sec = Math.max(1, Math.round((Date.now() - stepTrans.startAt) / 1000));
+
+            if (rec.sourceDataUrl && rec.bubbles.length > 0) {
+              await window.CTHRenderer.renderOverlayForPage({
+                canvas: rec.canvas,
+                sourceDataUrl: rec.sourceDataUrl,
+                bubbles: rec.bubbles,
+                settings: state.settings
+              });
+              syncCanvasPosition(rec);
+            } else {
+              const ctx = rec.canvas.getContext("2d");
+              ctx.clearRect(0, 0, rec.canvas.width, rec.canvas.height);
+            }
+            renderedCount++;
+            stepRender.detail = `Xong ${renderedCount}/${pages.length} trang`;
+            stepRender.pct = Math.round((renderedCount / pages.length) * 100);
+            stepRender.sec = Math.max(1, Math.round((Date.now() - stepRender.startAt) / 1000));
+            setPageBadge(rec, "");
+            setStatus(`⚡ Song song 3 luồng: ${renderedCount}/${pages.length} trang • ${totalBubbles} vùng chữ...`);
+            emitPipeline(pipe);
+
+            if (!resp.fromCache && state.quota?.isWarning && !warned80) {
+              warned80 = true;
+              setStatus(
+                `⚠ Sắp hết hạn mức token: ${state.quota.usedTokens.toLocaleString("vi-VN")}/${state.quota.dailyTokenLimit.toLocaleString("vi-VN")} token (${state.quota.percent}%).`,
+                "warn"
+              );
+            }
+          } catch (pageErr) {
+            logPageError(it.idx + 1, pageErr?.message || String(pageErr), preferredModel);
+            setPageBadge(rec, "Bỏ qua trang lỗi");
+            console.warn("[CTH] Bỏ qua trang lỗi:", it.idx + 1, pageErr);
+          }
+        }
+      });
+
+      await Promise.all(transWorkers);
+
+      stepTrans.status = limitHit ? "error" : "done";
+      stepTrans.pct = 100;
+      stepTrans.sec = Math.max(1, Math.round((Date.now() - stepTrans.startAt) / 1000));
+      stepRender.status = "done";
+      stepRender.pct = 100;
+      stepRender.sec = Math.max(1, Math.round((Date.now() - stepRender.startAt) / 1000));
+
+      stepDone.status = "done";
+      stepDone.pct = 100;
+      stepDone.sec = Math.max(1, Math.round((Date.now() - pipe.startedAt) / 1000));
+      stepDone.detail = `Đã xong trong ${stepDone.sec} giây`;
+      pipe.active = false;
+      emitPipeline(pipe, true);
+
+      if (!state.cancelRequested && !limitHit) {
         const q = state.quota;
-        const qText = q ? ` • Hôm nay: ${q.usedTokens.toLocaleString("vi-VN")}/${q.dailyTokenLimit.toLocaleString("vi-VN")} token` : "";
+        const qText = q ? ` • Token: ${q.usedTokens.toLocaleString("vi-VN")}/${q.dailyTokenLimit.toLocaleString("vi-VN")}` : "";
         setStatus(
-          `✓ [${MODE_LABELS[mode] || mode}] Xong ${doneCount}/${pages.length} trang! (Alt+T bật/tắt)${qText}`,
+          `✓ Xong ${renderedCount}/${pages.length} trang (${totalBubbles} vùng chữ) trong ${stepDone.sec}s!${qText}`,
           q?.isWarning ? "warn" : "info"
         );
       }
     } catch (err) {
+      pipe.active = false;
+      stepDone.status = "error";
+      stepDone.detail = err.message;
+      emitPipeline(pipe, true);
       setStatus(`Lỗi: ${err.message}`, err.quotaExceeded ? "warn" : "error");
       logPageError(0, err?.message || String(err));
     } finally {

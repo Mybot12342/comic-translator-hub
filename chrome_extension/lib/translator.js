@@ -183,7 +183,8 @@ export async function translateComicImage({
   glossary,
   prevContext,
   pageIndex = 1,
-  totalPages = 1
+  totalPages = 1,
+  preferredModel = ""
 }) {
   const prompt = buildAutoScanPrompt({
     genre: genre || settings.defaultGenre,
@@ -199,7 +200,7 @@ export async function translateComicImage({
   if (settings.provider === "openai") {
     result = await callOpenAI(settings, prompt, mimeType, base64Data);
   } else {
-    result = await callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data);
+    result = await callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel);
   }
 
   const parsed = extractJson(result.rawText);
@@ -223,8 +224,8 @@ const FREE_MODEL_POOL = [
 const _modelRequests = new Map();
 const _modelCooldownUntil = new Map();
 
-function buildModelChain(settings) {
-  const primary = (settings.geminiModel || "gemini-3.5-flash-lite").trim();
+function buildModelChain(settings, preferredModel = "") {
+  const primary = (preferredModel || settings.geminiModel || "gemini-3.5-flash-lite").trim();
   const rawFallbacks = String(settings.geminiFallbackModel || "")
     .split(/[,;\n]+/)
     .map((s) => s.trim())
@@ -232,7 +233,7 @@ function buildModelChain(settings) {
 
   const seen = new Set();
   const chain = [];
-  for (const m of [primary, ...rawFallbacks, ...FREE_MODEL_POOL]) {
+  for (const m of [primary, settings.geminiModel, ...rawFallbacks, ...FREE_MODEL_POOL]) {
     if (m && !seen.has(m)) {
       seen.add(m);
       chain.push(m);
@@ -280,7 +281,7 @@ function parseRetrySeconds(rawText) {
   return 65;
 }
 
-async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data) {
+async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel = "") {
   const apiKey = (settings.geminiApiKey || "").trim();
   if (!apiKey) {
     throw new TranslationError(
@@ -288,7 +289,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     );
   }
 
-  const chain = buildModelChain(settings);
+  const chain = buildModelChain(settings, preferredModel);
   let lastError = null;
 
   // Pass 1: try every model that isn't cooling down or at RPM cap

@@ -295,3 +295,63 @@ input[type="range"] {
   font-size: 15px;
   color: #111827;
 }
+
+/* 6-Step Parallel Pipeline Tracker */
+.pipeline-box {
+  background: #0f172a;
+  border: 1px solid #1e293b;
+  border-radius: 12px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+}
+
+.pipe-row {
+  margin-bottom: 9px;
+}
+
+.pipe-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  margin-bottom: 3px;
+}
+
+.pipe-title {
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.pipe-meta {
+  color: #94a3b8;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.pipe-time {
+  background: #1e293b;
+  color: #cbd5e1;
+  border-radius: 999px;
+  padding: 1px 6px;
+  font-size: 10px;
+}
+
+.pipe-bar {
+  height: 5px;
+  background: #1e293b;
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.pipe-fill {
+  height: 100%;
+  width: 0%;
+  background: #3b82f6;
+  transition: width 0.2s ease;
+}
+
+.pipe-row.done .pipe-fill { background: #16a34a; }
+.pipe-row.done .pipe-title { color: #86efac; }
+.pipe-row.error .pipe-fill { background: #ef4444; }
+.pipe-row.error .pipe-title { color: #fca5a5; }

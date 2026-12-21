@@ -223,6 +223,32 @@ function toggleProviderFields() {
   document.getElementById("openai-fields").style.display = isGemini ? "none" : "block";
 }
 
+function renderPipeline(pipe) {
+  const sec = document.getElementById("pipeline-section");
+  const wrap = document.getElementById("pipeline-steps");
+  if (!sec || !wrap) return;
+  if (!pipe || !Array.isArray(pipe.steps) || !pipe.steps.length) {
+    sec.style.display = "none";
+    return;
+  }
+  sec.style.display = "block";
+  wrap.innerHTML = "";
+  for (const s of pipe.steps) {
+    const row = document.createElement("div");
+    row.className = `pipe-row ${s.status || "pending"}`;
+    const icon = s.status === "done" ? "✓ " : s.status === "running" ? "⟳ " : s.status === "error" ? "✕ " : "";
+    const secBadge = s.sec ? `<span class="pipe-time">${s.sec}s</span>` : "";
+    row.innerHTML = `
+      <div class="pipe-head">
+        <span class="pipe-title">${icon}${s.label}</span>
+        <span class="pipe-meta">${s.detail || ""} ${secBadge}</span>
+      </div>
+      <div class="pipe-bar"><div class="pipe-fill" style="width:${Math.max(0, Math.min(100, s.pct || 0))}%"></div></div>
+    `;
+    wrap.appendChild(row);
+  }
+}
+
 async function refreshAll() {
   const data = await sendBg({ type: "GET_BOOTSTRAP" });
   renderQuota(data.quota);
@@ -230,6 +256,8 @@ async function refreshAll() {
   renderHistory(data.history);
   renderErrorLogs(data.errorLogs);
   populateSettings(data.settings);
+  const p = await sendBg({ type: "GET_PIPELINE" }).catch(() => null);
+  if (p?.pipelineStatus) renderPipeline(p.pipelineStatus);
 }
 
 // Tabs switching
@@ -375,8 +403,12 @@ attachInlineConfirm(
   }
 );
 
-// Auto-refresh quota/history when storage changes
-chrome.storage.onChanged.addListener(() => {
+// Auto-refresh quota/history/pipeline when storage changes
+chrome.storage.onChanged.addListener((changes) => {
+  if (changes.pipelineStatus) {
+    renderPipeline(changes.pipelineStatus.newValue);
+    if (Object.keys(changes).length === 1) return;
+  }
   refreshAll().catch(() => {});
 });
 

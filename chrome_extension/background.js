@@ -234,6 +234,16 @@ async function handleMessage(msg, sender) {
       return { saved: true };
     }
 
+    case "REPORT_PIPELINE": {
+      await chrome.storage.local.set({ pipelineStatus: msg.status || null });
+      return { saved: true };
+    }
+
+    case "GET_PIPELINE": {
+      const { pipelineStatus = null } = await chrome.storage.local.get("pipelineStatus");
+      return { pipelineStatus };
+    }
+
     case "TRANSLATE_PAGE": {
       const {
         imageUrl,
@@ -243,7 +253,8 @@ async function handleMessage(msg, sender) {
         pageIndex = 1,
         totalPages = 1,
         prevContext = "",
-        bypassCache = false
+        bypassCache = false,
+        preferredModel = ""
       } = msg;
 
       const settings = await getSettings();
@@ -294,7 +305,8 @@ async function handleMessage(msg, sender) {
         glossary,
         prevContext,
         pageIndex,
-        totalPages
+        totalPages,
+        preferredModel
       });
 
       // 5. Save cache, token usage counter, and series/history Hub
