@@ -1,6 +1,7 @@
 import {
   addErrorLog,
   addTokenUsage,
+  applySeriesConsolidation,
   clearAllHistory,
   clearAllSeries,
   clearErrorLogs,
@@ -26,6 +27,7 @@ import {
   isUsableTranslationModel,
   markModelDailyExhausted,
   normalizeSeriesKey,
+  recordManualCorrections,
   saveDiscoveredModels,
   saveSettings,
   setCachedPage,
@@ -37,7 +39,120 @@ import {
   upsertGoogleAccount,
   upsertSeriesProgress
 } from "./lib/storage.js";
-import { QuotaExceededError, resetRuntimeRateState, translateComicImage } from "./lib/translator.js";
+import {
+  QuotaExceededError,
+  consolidateSeriesMemory,
+  resetRuntimeRateState,
+  translateComicImage
+} from "./lib/translator.js";
+
+// Prevent duplicate background memory consolidation jobs per series across parallel workers
+const _consolidatingSeries = new Set();
+
+async function runSeriesConsolidation(seriesTitle, { auto = false } = {}) {
+  const cleanTitle = String(seriesTitle || "").trim();
+  if (!cleanTitle) return { skipped: true, reason: "missing_title" };
+  if (_consolidatingSeries.has(cleanTitle)) return { skipped: true, reason: "already_running" };
+
+  _consolidatingSeries.add(cleanTitle);
+  try {
+    const settings = await getSettings();
+    if (settings.provider !== "gemini" || !String(settings.geminiApiKey || "").trim()) {
+      return { skipped: true, reason: "no_gemini_key" };
+    }
+    const quota = await getQuotaStatus(settings, getTpmSnapshot());
+    if (quota.isReached) {
+      return { skipped: true, reason: "quota_reached" };
+    }
+
+    const candidates = [
+      "gemini-3.5-flash-lite",
+      "gemma-4-26b-a4b-it",
+      "gemma-4-31b-it",
+      "gemini-3.1-flash-lite"
+    ];
+    const enabledSet = new Set(
+      Array.isArray(settings.enabledModels) && settings.enabledModels.length > 0
+        ? settings.enabledModels
+        : candidates
+    );
+    const mqMap = quota.modelQuotas || {};
+    const exhaustedModels = new Set();
+    let hasReadyModel = false;
+    for (const mq of Object.values(mqMap)) {
+      const busy =
+        mq.isReached ||
+        mq.isDailyLocked ||
+        mq.rpdPercent >= 95 ||
+        mq.isMinuteBusy ||
+        Number(mq.tpmPercent || 0) >= 85;
+      if (busy) {
+        exhaustedModels.add(mq.model);
+      } else if (enabledSet.has(mq.model) && candidates.includes(mq.model)) {
+        hasReadyModel = true;
+      }
+    }
+    if (auto && !hasReadyModel) {
+      return { skipped: true, reason: "no_idle_model" };
+    }
+
+    const seriesMem = await getSeriesMemory(cleanTitle);
+    const recentLines = seriesMem.bible?.recentLines || [];
+    const hasData =
+      recentLines.length > 0 ||
+      (seriesMem.glossary?.length || 0) > 0 ||
+      (seriesMem.bible?.corrections?.length || 0) > 0;
+    if (!hasData) {
+      return { skipped: true, reason: "no_data" };
+    }
+
+    let recordedViaCallback = false;
+    let res;
+    try {
+      res = await consolidateSeriesMemory({
+        settings,
+        seriesTitle: cleanTitle,
+        comicType: seriesMem.comicType || settings.comicType || "manga",
+        bible: seriesMem.bible,
+        glossary: seriesMem.glossary,
+        recentLines,
+        exhaustedModels,
+        onRequestAttempt: async ({ model }) => {
+          recordedViaCallback = true;
+          await addTokenUsage({ totalTokens: 0, requests: 1 }, model);
+        },
+        onRawUsage: async ({ model, usageMeta, tokensUsed }) => {
+          recordedViaCallback = true;
+          recordTpmTokens(model, tokensUsed);
+          await addTokenUsage(usageMeta, model);
+        }
+      });
+    } catch (err) {
+      if (Array.isArray(err?.dailyExhausted)) {
+        for (const item of err.dailyExhausted) {
+          await markModelDailyExhausted(item.model, item.reason);
+        }
+      }
+      if (auto) return { skipped: true, reason: err?.message || "consolidation_failed" };
+      throw err;
+    }
+
+    if (!recordedViaCallback && res?.usedModel) {
+      recordTpmTokens(res.usedModel, res.tokensUsed);
+      await addTokenUsage(res.usageMeta || res.tokensUsed, res.usedModel);
+    }
+    await applySeriesConsolidation(cleanTitle, res.consolidated);
+    return {
+      consolidated: res.consolidated,
+      usedModel: res.usedModel,
+      tokensUsed: res.tokensUsed,
+      seriesLibrary: await getSeriesLibrary(),
+      quota: await getQuotaStatus(settings, getTpmSnapshot())
+    };
+  } finally {
+    _consolidatingSeries.delete(cleanTitle);
+  }
+}
 
 // Sliding 60-second TPM window per model (in memory)
 const _tpmHistory = new Map();
@@ -420,6 +535,13 @@ async function handleMessage(msg, sender) {
       return { seriesLibrary };
     }
 
+    case "CONSOLIDATE_SERIES_MEMORY": {
+      const seriesTitle =
+        msg.seriesTitle ||
+        normalizeSeriesKey(msg.pageTitle || sender?.tab?.title || "", msg.pageUrl || sender?.tab?.url || "");
+      return await runSeriesConsolidation(seriesTitle, { auto: false });
+    }
+
     case "CLEAR_ALL_SERIES": {
       await clearAllSeries();
       return {
@@ -518,10 +640,34 @@ async function handleMessage(msg, sender) {
     }
 
     case "SAVE_MANUAL_EDIT": {
-      const { imageUrl, bubbles, context_summary, pageUrl, imageHash, imageAspect } = msg;
+      const { imageUrl, bubbles, context_summary, pageUrl, imageHash, imageAspect, pageTitle } = msg;
       const existing = imageUrl ? (await getCachedPage(imageUrl)) || {} : {};
       const resolvedPageUrl = pageUrl || existing.pageUrl || sender?.tab?.url || "";
       const resolvedContext = context_summary ?? existing.context_summary ?? "";
+      const seriesTitle =
+        msg.seriesTitle ||
+        normalizeSeriesKey(pageTitle || sender?.tab?.title || "", resolvedPageUrl);
+      let oldBubbles = Array.isArray(existing.bubbles) ? existing.bubbles : null;
+      if (!oldBubbles && imageHash) {
+        try {
+          const hashHits = await getCachedPagesByHashes(
+            [{ key: "q", hash: imageHash, aspect: imageAspect || 0 }],
+            3
+          );
+          if (Array.isArray(hashHits?.q?.bubbles)) {
+            oldBubbles = hashHits.q.bubbles;
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+      if (seriesTitle && Array.isArray(oldBubbles) && Array.isArray(bubbles)) {
+        try {
+          await recordManualCorrections(seriesTitle, oldBubbles, bubbles);
+        } catch {
+          // non-fatal
+        }
+      }
       if (imageUrl) {
         await setCachedPage(imageUrl, {
           ...existing,
@@ -717,6 +863,8 @@ async function handleMessage(msg, sender) {
       const seriesMem = await getSeriesMemory(seriesTitle);
       const glossary = seriesMem.glossary;
       const effectivePrevContext = prevContext || seriesMem.lastContext || "";
+      const allowLearningSample =
+        !seriesMem.fastModeActive || pageIndex === 1 || pageIndex % 4 === 0;
       let recordedViaCallback = false;
       let result;
       try {
@@ -736,7 +884,12 @@ async function handleMessage(msg, sender) {
           exhaustedModels,
           singleBubble,
           fastMode: Boolean(seriesMem.fastModeActive),
+          allowLearningSample,
           seriesProfile: seriesMem.compactProfile || "",
+          worldSummary: seriesMem.bible?.worldSummary || "",
+          pronounRules: seriesMem.bible?.pronounRules || [],
+          corrections: seriesMem.bible?.corrections || [],
+          styleExamples: seriesMem.bible?.styleExamples || [],
           onRequestAttempt: async ({ model }) => {
             recordedViaCallback = true;
             await addTokenUsage({ totalTokens: 0, requests: 1 }, model);
@@ -777,7 +930,13 @@ async function handleMessage(msg, sender) {
         await addTokenUsage(result.usageMeta || result.tokensUsed, result.usedModel);
       }
       const quotaAfter = await getQuotaStatus(settings, getTpmSnapshot());
-      await upsertSeriesProgress({
+      const recentLines = Array.isArray(result.bubbles)
+        ? result.bubbles
+            .map((b) => String(b?.text_vi || "").trim())
+            .filter((t) => t.length >= 6 && t.length <= 110 && !/^[\s.…!?؟¡¿,\-~—–·•]+$/.test(t))
+            .slice(0, 8)
+        : [];
+      const updatedSeries = await upsertSeriesProgress({
         seriesTitle,
         chapterTitle: pageTitle || seriesTitle,
         pageUrl,
@@ -785,8 +944,19 @@ async function handleMessage(msg, sender) {
         comicType: settings.comicType || "manga",
         pagesTranslatedDelta: 1,
         glossaryUpdates: result.glossary_updates,
-        contextSummary: result.context_summary
+        contextSummary: result.context_summary,
+        recentLines,
+        incrementConsolidation: !singleBubble
       });
+
+      // Fire-and-forget memory consolidation every 10 newly translated pages (0ms latency!)
+      if (
+        !singleBubble &&
+        Number(updatedSeries?.bible?.pagesSinceConsolidation || 0) >= 10 &&
+        !_consolidatingSeries.has(seriesTitle)
+      ) {
+        runSeriesConsolidation(seriesTitle, { auto: true }).catch(() => {});
+      }
 
       return {
         fromCache: false,

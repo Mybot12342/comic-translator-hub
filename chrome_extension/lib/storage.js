@@ -886,6 +886,150 @@ export async function getSeriesGlossary(seriesTitle) {
 }
 
 export const SERIES_FAST_MODE_CHAPTERS = 10;
+const GLOSSARY_MAX_STORED = 120;
+const GLOSSARY_PROMPT_LIMIT = 30;
+const WORLD_SUMMARY_MAX = 260;
+const PRONOUN_RULES_MAX = 10;
+const STYLE_EXAMPLES_MAX = 5;
+const CORRECTIONS_MAX = 25;
+const RECENT_LINES_MAX = 20;
+
+export function selectTopGlossary(list, maxCount = GLOSSARY_PROMPT_LIMIT) {
+  if (!Array.isArray(list) || !list.length) return [];
+  const cap = Math.max(0, Number(maxCount) || 0);
+  if (cap === 0) return [];
+  return list
+    .filter((g) => g && g.source && g.target)
+    .map((g) => normalizeGlossaryItem(g))
+    .sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      const hitDiff = Number(b.hits || 0) - Number(a.hits || 0);
+      if (hitDiff !== 0) return hitDiff;
+      return Number(b.lastSeenAt || 0) - Number(a.lastSeenAt || 0);
+    })
+    .slice(0, cap);
+}
+
+function normalizeGlossaryItem(raw, nowTs = Date.now()) {
+  return {
+    source: String(raw?.source || "").trim().slice(0, 80),
+    target: String(raw?.target || "").trim().slice(0, 80),
+    note: String(raw?.note || "").trim().slice(0, 60),
+    kind: String(raw?.kind || "").trim().slice(0, 24),
+    hits: Math.max(1, Math.round(Number(raw?.hits) || 1)),
+    pinned: Boolean(raw?.pinned),
+    lastSeenAt: Number(raw?.lastSeenAt) || nowTs
+  };
+}
+
+function normalizeStringList(rawList, maxItems, maxLen) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    const clean = String(item || "").trim().slice(0, maxLen);
+    if (!clean) continue;
+    const lk = clean.toLowerCase();
+    if (seen.has(lk)) continue;
+    seen.add(lk);
+    out.push(clean);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+function normalizeCorrectionsList(rawList, maxItems = CORRECTIONS_MAX) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const c of rawList) {
+    if (!c || typeof c !== "object") continue;
+    const before = String(c.before || "").trim().slice(0, 140);
+    const after = String(c.after || "").trim().slice(0, 140);
+    if (!before || !after) continue;
+    const key = `${before.toLowerCase()}|||${after.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ before, after, at: Number(c.at) || Date.now() });
+  }
+  return out.slice(-maxItems);
+}
+
+function normalizeSeriesBible(rawBible) {
+  const b = rawBible && typeof rawBible === "object" ? rawBible : {};
+  return {
+    protagonist: String(b.protagonist || "").trim().slice(0, 180),
+    setting: String(b.setting || "").trim().slice(0, 220),
+    worldNotes: normalizeStringList(b.worldNotes, 12, 110),
+    worldSummary: String(b.worldSummary || "").trim().slice(0, WORLD_SUMMARY_MAX),
+    pronounRules: normalizeStringList(b.pronounRules, PRONOUN_RULES_MAX, 80),
+    styleExamples: normalizeStringList(b.styleExamples, STYLE_EXAMPLES_MAX, 110),
+    corrections: normalizeCorrectionsList(b.corrections, CORRECTIONS_MAX),
+    recentLines: normalizeStringList(b.recentLines, RECENT_LINES_MAX, 120),
+    pagesSinceConsolidation: Math.max(0, Math.round(Number(b.pagesSinceConsolidation) || 0)),
+    fastModeOverride:
+      b.fastModeOverride === true
+        ? true
+        : b.fastModeOverride === false
+          ? false
+          : null
+  };
+}
+
+function mergeGlossaryEntries(existingList, updates, { nowTs = Date.now(), isConsolidation = false } = {}) {
+  const map = new Map();
+  for (const raw of Array.isArray(existingList) ? existingList : []) {
+    if (!raw || !raw.source || !raw.target) continue;
+    const norm = normalizeGlossaryItem(raw, nowTs);
+    map.set(norm.source.toLowerCase(), norm);
+  }
+  for (const item of Array.isArray(updates) ? updates : []) {
+    if (!item || !item.source || !item.target) continue;
+    const src = String(item.source).trim().slice(0, 80);
+    const tgt = String(item.target).trim().slice(0, 80);
+    if (!src || !tgt) continue;
+    const note = String(item.note || "").trim().slice(0, 60);
+    const kind = String(item.kind || "").trim().slice(0, 24);
+    const lk = src.toLowerCase();
+    const prev = map.get(lk);
+    if (prev) {
+      const nextHits = isConsolidation
+        ? Math.max(Number(prev.hits || 1), Number(item.hits || 1))
+        : Number(prev.hits || 1) + 1;
+      if (prev.pinned) {
+        // Strictly protect pinned entries: NEVER overwrite target or note
+        map.set(lk, {
+          ...prev,
+          kind: prev.kind || kind,
+          hits: nextHits,
+          pinned: true,
+          lastSeenAt: nowTs
+        });
+      } else {
+        map.set(lk, {
+          source: prev.source || src,
+          target: tgt,
+          note: note || prev.note || "",
+          kind: kind || prev.kind || "",
+          hits: nextHits,
+          pinned: Boolean(item.pinned),
+          lastSeenAt: nowTs
+        });
+      }
+    } else {
+      map.set(lk, {
+        source: src,
+        target: tgt,
+        note,
+        kind,
+        hits: Math.max(1, Math.round(Number(item.hits) || 1)),
+        pinned: Boolean(item.pinned),
+        lastSeenAt: Number(item.lastSeenAt) || nowTs
+      });
+    }
+  }
+  return selectTopGlossary(Array.from(map.values()), GLOSSARY_MAX_STORED);
+}
 
 export function normalizeSeriesGroup(comicType) {
   const t = String(comicType || "").toLowerCase();
@@ -897,22 +1041,18 @@ export function computeSeriesBibleState(series) {
   const chapVals = Object.values(series?.chapters || {});
   const withPages = chapVals.filter((c) => Number(c?.translatedPages || 0) > 0).length;
   const translatedChaptersCount = withPages > 0 ? withPages : chapVals.length;
-  const rawBible = series?.bible && typeof series.bible === "object" ? series.bible : {};
-  const protagonist = String(rawBible.protagonist || "").trim();
-  const setting = String(rawBible.setting || "").trim();
-  const worldNotes = Array.isArray(rawBible.worldNotes)
-    ? rawBible.worldNotes.map((n) => String(n || "").trim()).filter(Boolean)
-    : [];
+  const bible = normalizeSeriesBible(series?.bible);
+  const { protagonist, setting, worldNotes, worldSummary, pronounRules, styleExamples, corrections, fastModeOverride } = bible;
   const glossaryCount = Array.isArray(series?.glossary) ? series.glossary.length : 0;
   const hasUsableMemory = Boolean(
-    protagonist || setting || worldNotes.length >= 3 || glossaryCount >= 3
+    protagonist ||
+      setting ||
+      worldSummary ||
+      worldNotes.length >= 3 ||
+      pronounRules.length > 0 ||
+      corrections.length > 0 ||
+      glossaryCount >= 3
   );
-  const fastModeOverride =
-    rawBible.fastModeOverride === true
-      ? true
-      : rawBible.fastModeOverride === false
-        ? false
-        : null;
   const fastModeActive =
     hasUsableMemory &&
     (fastModeOverride === true ||
@@ -925,8 +1065,8 @@ export function computeSeriesBibleState(series) {
   const settingEffective = setting || worldNotes.slice(-3).join("; ");
   const profileParts = [];
   if (protagonist) profileParts.push(`NV: ${protagonist}`);
-  if (settingEffective) profileParts.push(`Bối cảnh: ${settingEffective}`);
-  const compactProfile = profileParts.join(" | ").slice(0, 220);
+  if (!worldSummary && settingEffective) profileParts.push(`Bối cảnh: ${settingEffective}`);
+  const compactProfile = profileParts.join(" | ").slice(0, WORLD_SUMMARY_MAX);
 
   return {
     group: normalizeSeriesGroup(series?.comicType),
@@ -937,12 +1077,7 @@ export function computeSeriesBibleState(series) {
     progressPct,
     targetChapters: SERIES_FAST_MODE_CHAPTERS,
     compactProfile,
-    bible: {
-      protagonist,
-      setting,
-      worldNotes,
-      fastModeOverride
-    }
+    bible
   };
 }
 
@@ -951,7 +1086,7 @@ export async function getSeriesMemory(seriesTitle) {
   const series = lib[seriesTitle] || null;
   const bibleState = computeSeriesBibleState(series);
   return {
-    glossary: series?.glossary || [],
+    glossary: selectTopGlossary(series?.glossary || [], GLOSSARY_MAX_STORED),
     lastContext: String(series?.lastContext || ""),
     comicType: series?.comicType || "",
     ...bibleState
@@ -969,23 +1104,21 @@ export function updateSeriesMeta(seriesTitle, patch = {}) {
       existing.comicType = String(patch.comicType).toLowerCase();
     }
 
-    const prevBible = existing.bible && typeof existing.bible === "object" ? existing.bible : {};
-    const nextBible = {
-      protagonist: String(prevBible.protagonist || ""),
-      setting: String(prevBible.setting || ""),
-      worldNotes: Array.isArray(prevBible.worldNotes) ? [...prevBible.worldNotes] : [],
-      fastModeOverride:
-        prevBible.fastModeOverride === true
-          ? true
-          : prevBible.fastModeOverride === false
-            ? false
-            : null
-    };
+    const nextBible = normalizeSeriesBible(existing.bible);
     if (patch.protagonist !== undefined) {
       nextBible.protagonist = String(patch.protagonist || "").trim().slice(0, 180);
     }
     if (patch.setting !== undefined) {
       nextBible.setting = String(patch.setting || "").trim().slice(0, 220);
+    }
+    if (patch.worldSummary !== undefined) {
+      nextBible.worldSummary = String(patch.worldSummary || "").trim().slice(0, WORLD_SUMMARY_MAX);
+    }
+    if (patch.pronounRules !== undefined) {
+      nextBible.pronounRules = normalizeStringList(patch.pronounRules, PRONOUN_RULES_MAX, 80);
+    }
+    if (patch.styleExamples !== undefined) {
+      nextBible.styleExamples = normalizeStringList(patch.styleExamples, STYLE_EXAMPLES_MAX, 110);
     }
     if (patch.fastModeOverride !== undefined) {
       nextBible.fastModeOverride =
@@ -1011,14 +1144,17 @@ export function upsertSeriesProgress({
   comicType = "",
   pagesTranslatedDelta = 0,
   glossaryUpdates = [],
-  contextSummary = ""
+  contextSummary = "",
+  recentLines = [],
+  incrementConsolidation = null
 }) {
   return withStorageLock(async () => {
     const { seriesLibrary = {}, history = [] } = await chrome.storage.local.get([
       "seriesLibrary",
       "history"
     ]);
-    const now = new Date().toLocaleString("vi-VN");
+    const nowTs = Date.now();
+    const now = new Date(nowTs).toLocaleString("vi-VN");
     const existing = seriesLibrary[seriesTitle] || {
       title: seriesTitle,
       comicType: comicType || "manga",
@@ -1026,29 +1162,14 @@ export function upsertSeriesProgress({
       chapters: {},
       glossary: [],
       lastContext: "",
-      bible: {
-        protagonist: "",
-        setting: "",
-        worldNotes: [],
-        fastModeOverride: null
-      },
+      bible: normalizeSeriesBible(null),
       updatedAt: now
     };
 
     if (!existing.comicType && comicType) {
       existing.comicType = comicType;
     }
-    if (!existing.bible || typeof existing.bible !== "object") {
-      existing.bible = {
-        protagonist: "",
-        setting: "",
-        worldNotes: [],
-        fastModeOverride: null
-      };
-    }
-    if (!Array.isArray(existing.bible.worldNotes)) {
-      existing.bible.worldNotes = [];
-    }
+    existing.bible = normalizeSeriesBible(existing.bible);
     if (!existing.coverUrl && coverUrl) {
       existing.coverUrl = coverUrl;
     }
@@ -1071,17 +1192,28 @@ export function upsertSeriesProgress({
       }
     }
     if (Array.isArray(glossaryUpdates) && glossaryUpdates.length > 0) {
-      const map = new Map(existing.glossary.map((g) => [String(g.source || "").toLowerCase(), g]));
-      for (const item of glossaryUpdates) {
-        if (item && item.source && item.target) {
-          map.set(String(item.source).toLowerCase(), {
-            source: String(item.source).trim(),
-            target: String(item.target).trim(),
-            note: String(item.note || "").trim()
-          });
-        }
+      existing.glossary = mergeGlossaryEntries(existing.glossary, glossaryUpdates, { nowTs });
+    }
+    if (Array.isArray(recentLines) && recentLines.length > 0) {
+      const combined = [...existing.bible.recentLines];
+      const seen = new Set(combined.map((l) => l.toLowerCase()));
+      for (const rawLine of recentLines) {
+        const clean = String(rawLine || "").trim().slice(0, 120);
+        if (clean.length < 6) continue;
+        const lk = clean.toLowerCase();
+        if (seen.has(lk)) continue;
+        seen.add(lk);
+        combined.push(clean);
       }
-      existing.glossary = Array.from(map.values()).slice(-60);
+      existing.bible.recentLines = combined.slice(-RECENT_LINES_MAX);
+    }
+    const shouldInc =
+      typeof incrementConsolidation === "boolean"
+        ? incrementConsolidation
+        : pagesTranslatedDelta > 0;
+    if (shouldInc) {
+      existing.bible.pagesSinceConsolidation =
+        Number(existing.bible.pagesSinceConsolidation || 0) + Math.max(1, pagesTranslatedDelta || 0);
     }
 
     const normPageUrl = normalizeChapterUrl(pageUrl);
@@ -1117,6 +1249,156 @@ export function upsertSeriesProgress({
       seriesLibrary,
       history: trimmedHistory
     });
+    return existing;
+  });
+}
+
+function boxIoU(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== 4 || b.length !== 4) return 0;
+  const iy1 = Math.max(Number(a[0]) || 0, Number(b[0]) || 0);
+  const ix1 = Math.max(Number(a[1]) || 0, Number(b[1]) || 0);
+  const iy2 = Math.min(Number(a[2]) || 0, Number(b[2]) || 0);
+  const ix2 = Math.min(Number(a[3]) || 0, Number(b[3]) || 0);
+  const inter = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1);
+  if (inter <= 0) return 0;
+  const areaA = Math.max(0, (Number(a[2]) || 0) - (Number(a[0]) || 0)) * Math.max(0, (Number(a[3]) || 0) - (Number(a[1]) || 0));
+  const areaB = Math.max(0, (Number(b[2]) || 0) - (Number(b[0]) || 0)) * Math.max(0, (Number(b[3]) || 0) - (Number(b[1]) || 0));
+  const union = areaA + areaB - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+function normalizeForCorrectionDiff(str) {
+  return String(str || "")
+    .toLowerCase()
+    .replace(/[\s.,!?;:'"“”‘’…\-–—()\[\]]+/g, "");
+}
+
+export function recordManualCorrections(seriesTitle, oldBubbles, newBubbles) {
+  if (!seriesTitle || !Array.isArray(oldBubbles) || !Array.isArray(newBubbles) || !oldBubbles.length || !newBubbles.length) {
+    return Promise.resolve(0);
+  }
+  return withStorageLock(async () => {
+    const { seriesLibrary = {} } = await chrome.storage.local.get("seriesLibrary");
+    const existing = seriesLibrary[seriesTitle];
+    if (!existing) return 0;
+    const bible = normalizeSeriesBible(existing.bible);
+
+    const oldById = new Map();
+    for (const ob of oldBubbles) {
+      if (ob && ob.id !== undefined && ob.id !== null && String(ob.id) !== "") {
+        oldById.set(String(ob.id), ob);
+      }
+    }
+
+    const seen = new Set(bible.corrections.map((c) => `${c.before.toLowerCase()}|||${c.after.toLowerCase()}`));
+    const nowTs = Date.now();
+    let added = 0;
+
+    for (const nb of newBubbles) {
+      if (!nb) continue;
+      const newText = String(nb.text_vi || "").trim();
+      if (!newText) continue;
+
+      let match = nb.id !== undefined && nb.id !== null ? oldById.get(String(nb.id)) : null;
+      if (!match && Array.isArray(nb.box_2d)) {
+        let bestIou = 0;
+        for (const ob of oldBubbles) {
+          const iou = boxIoU(nb.box_2d, ob?.box_2d);
+          if (iou > bestIou) {
+            bestIou = iou;
+            match = ob;
+          }
+        }
+        if (bestIou < 0.45) match = null;
+      }
+      if (!match) continue;
+
+      const oldText = String(match.text_vi || "").trim();
+      if (!oldText) continue;
+      if (normalizeForCorrectionDiff(oldText) === normalizeForCorrectionDiff(newText)) continue;
+
+      const before = oldText.slice(0, 140);
+      const after = newText.slice(0, 140);
+      const pairKey = `${before.toLowerCase()}|||${after.toLowerCase()}`;
+      if (seen.has(pairKey)) continue;
+      seen.add(pairKey);
+      bible.corrections.push({ before, after, at: nowTs });
+      added++;
+    }
+
+    if (added > 0) {
+      bible.corrections = bible.corrections.slice(-CORRECTIONS_MAX);
+      existing.bible = bible;
+      existing.updatedAt = new Date(nowTs).toLocaleString("vi-VN");
+      seriesLibrary[seriesTitle] = existing;
+      await chrome.storage.local.set({ seriesLibrary });
+    }
+    return added;
+  });
+}
+
+export function applySeriesConsolidation(seriesTitle, consolidated = {}) {
+  if (!seriesTitle || !consolidated || typeof consolidated !== "object") {
+    return Promise.resolve(null);
+  }
+  return withStorageLock(async () => {
+    const { seriesLibrary = {} } = await chrome.storage.local.get("seriesLibrary");
+    const existing = seriesLibrary[seriesTitle];
+    if (!existing) return null;
+
+    const nowTs = Date.now();
+    const bible = normalizeSeriesBible(existing.bible);
+    const nextSummary = String(consolidated.worldSummary || "").trim().slice(0, WORLD_SUMMARY_MAX);
+    if (nextSummary) bible.worldSummary = nextSummary;
+
+    if (Array.isArray(consolidated.pronounRules) && consolidated.pronounRules.length > 0) {
+      bible.pronounRules = normalizeStringList(
+        [...consolidated.pronounRules, ...bible.pronounRules],
+        PRONOUN_RULES_MAX,
+        80
+      );
+    }
+    if (Array.isArray(consolidated.styleExamples) && consolidated.styleExamples.length > 0) {
+      bible.styleExamples = normalizeStringList(
+        [...consolidated.styleExamples, ...bible.styleExamples],
+        STYLE_EXAMPLES_MAX,
+        110
+      );
+    }
+    bible.pagesSinceConsolidation = 0;
+    existing.bible = bible;
+
+    if (Array.isArray(consolidated.cleanGlossary) && consolidated.cleanGlossary.length > 0) {
+      const normalizedClean = consolidated.cleanGlossary
+        .map((entry) => {
+          if (Array.isArray(entry) && entry.length >= 2) {
+            return {
+              source: String(entry[0] || "").trim(),
+              target: String(entry[1] || "").trim(),
+              note: String(entry[2] || "").trim(),
+              kind: String(entry[3] || "").trim()
+            };
+          }
+          if (entry && typeof entry === "object" && entry.source && entry.target) {
+            return {
+              source: String(entry.source || "").trim(),
+              target: String(entry.target || "").trim(),
+              note: String(entry.note || "").trim(),
+              kind: String(entry.kind || "").trim()
+            };
+          }
+          return null;
+        })
+        .filter((g) => g && g.source && g.target);
+      existing.glossary = mergeGlossaryEntries(existing.glossary, normalizedClean, {
+        nowTs,
+        isConsolidation: true
+      });
+    }
+
+    existing.updatedAt = new Date(nowTs).toLocaleString("vi-VN");
+    seriesLibrary[seriesTitle] = existing;
+    await chrome.storage.local.set({ seriesLibrary });
     return existing;
   });
 }
@@ -1385,9 +1667,7 @@ export function importTranslationMemory(payload) {
       if (!local.coverUrl && s.coverUrl) local.coverUrl = String(s.coverUrl);
       if (!local.lastContext && s.lastContext) local.lastContext = String(s.lastContext);
 
-      if (!local.bible || typeof local.bible !== "object") {
-        local.bible = { protagonist: "", setting: "", worldNotes: [], fastModeOverride: null };
-      }
+      local.bible = normalizeSeriesBible(local.bible);
       if (s.bible && typeof s.bible === "object") {
         if (!local.bible.protagonist && s.bible.protagonist) {
           local.bible.protagonist = String(s.bible.protagonist).trim().slice(0, 180);
@@ -1395,42 +1675,88 @@ export function importTranslationMemory(payload) {
         if (!local.bible.setting && s.bible.setting) {
           local.bible.setting = String(s.bible.setting).trim().slice(0, 220);
         }
+        if (!local.bible.worldSummary && s.bible.worldSummary) {
+          local.bible.worldSummary = String(s.bible.worldSummary).trim().slice(0, WORLD_SUMMARY_MAX);
+        }
         if (local.bible.fastModeOverride == null && typeof s.bible.fastModeOverride === "boolean") {
           local.bible.fastModeOverride = s.bible.fastModeOverride;
         }
         if (Array.isArray(s.bible.worldNotes)) {
-          const mergedNotes = Array.isArray(local.bible.worldNotes) ? [...local.bible.worldNotes] : [];
-          for (const n of s.bible.worldNotes) {
-            const cn = String(n || "").trim().slice(0, 110);
-            if (!cn) continue;
-            if (!mergedNotes.some((x) => String(x || "").toLowerCase() === cn.toLowerCase())) {
-              mergedNotes.push(cn);
-            }
-          }
-          local.bible.worldNotes = mergedNotes.slice(-12);
+          local.bible.worldNotes = normalizeStringList(
+            [...local.bible.worldNotes, ...s.bible.worldNotes],
+            12,
+            110
+          );
+        }
+        if (Array.isArray(s.bible.pronounRules)) {
+          local.bible.pronounRules = normalizeStringList(
+            [...local.bible.pronounRules, ...s.bible.pronounRules],
+            PRONOUN_RULES_MAX,
+            80
+          );
+        }
+        if (Array.isArray(s.bible.styleExamples)) {
+          local.bible.styleExamples = normalizeStringList(
+            [...local.bible.styleExamples, ...s.bible.styleExamples],
+            STYLE_EXAMPLES_MAX,
+            110
+          );
+        }
+        if (Array.isArray(s.bible.corrections)) {
+          local.bible.corrections = normalizeCorrectionsList(
+            [...local.bible.corrections, ...s.bible.corrections],
+            CORRECTIONS_MAX
+          );
+        }
+        if (Array.isArray(s.bible.recentLines)) {
+          local.bible.recentLines = normalizeStringList(
+            [...local.bible.recentLines, ...s.bible.recentLines],
+            RECENT_LINES_MAX,
+            120
+          );
         }
       }
 
       const gMap = new Map(
-        (Array.isArray(local.glossary) ? local.glossary : []).map((g) => [
-          String(g?.source || "").toLowerCase(),
-          g
-        ])
+        (Array.isArray(local.glossary) ? local.glossary : [])
+          .filter((g) => g && g.source && g.target)
+          .map((g) => {
+            const norm = normalizeGlossaryItem(g);
+            return [norm.source.toLowerCase(), norm];
+          })
       );
       if (Array.isArray(s.glossary)) {
         for (const item of s.glossary) {
-          if (item && item.source && item.target) {
-            const lk = String(item.source).toLowerCase();
-            if (!gMap.has(lk)) importedGlossaryTerms++;
+          if (!item || !item.source || !item.target) continue;
+          const incoming = normalizeGlossaryItem(item);
+          const lk = incoming.source.toLowerCase();
+          const prev = gMap.get(lk);
+          if (!prev) {
+            importedGlossaryTerms++;
+            gMap.set(lk, incoming);
+          } else if (prev.pinned) {
+            // Strictly protect local pinned entry: merge hits/lastSeenAt only
             gMap.set(lk, {
-              source: String(item.source).trim(),
-              target: String(item.target).trim(),
-              note: String(item.note || "").trim()
+              ...prev,
+              kind: prev.kind || incoming.kind,
+              hits: Math.max(prev.hits, incoming.hits),
+              lastSeenAt: Math.max(prev.lastSeenAt, incoming.lastSeenAt)
+            });
+          } else if (incoming.pinned || incoming.lastSeenAt >= prev.lastSeenAt) {
+            gMap.set(lk, {
+              ...incoming,
+              hits: Math.max(prev.hits, incoming.hits),
+              lastSeenAt: Math.max(prev.lastSeenAt, incoming.lastSeenAt)
+            });
+          } else {
+            gMap.set(lk, {
+              ...prev,
+              hits: Math.max(prev.hits, incoming.hits)
             });
           }
         }
       }
-      local.glossary = Array.from(gMap.values()).slice(-60);
+      local.glossary = selectTopGlossary(Array.from(gMap.values()), GLOSSARY_MAX_STORED);
 
       if (s.chapters && typeof s.chapters === "object") {
         local.chapters = { ...(s.chapters || {}), ...(local.chapters || {}) };

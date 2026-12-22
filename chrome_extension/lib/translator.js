@@ -1,3 +1,5 @@
+import { selectTopGlossary } from "./storage.js";
+
 export class QuotaExceededError extends Error {
   constructor(message) {
     super(message);
@@ -152,17 +154,24 @@ function buildAutoScanPrompt({
   pageIndex,
   totalPages,
   fastMode = false,
-  seriesProfile = ""
+  allowLearningSample = false,
+  seriesProfile = "",
+  worldSummary = "",
+  pronounRules = [],
+  corrections = [],
+  styleExamples = []
 }) {
-  const glossaryLines = (glossary || [])
-    .filter((g) => g.source && g.target)
-    .slice(-30)
-    .map((g) => `${g.source}=${g.target}`)
+  const glossaryLines = selectTopGlossary(glossary || [], 30)
+    .map((g) => {
+      const note = String(g.note || "").trim().slice(0, 22);
+      return note ? `${g.source}=${g.target}(${note})` : `${g.source}=${g.target}`;
+    })
     .join(",");
 
   const typeKey = comicType || "manga";
   const pronounHint = COMIC_PRONOUN_ANCHORS[typeKey] || COMIC_PRONOUN_ANCHORS.manga;
   const shortCtx = String(prevContext || "").slice(0, 220);
+  const cleanWorld = String(worldSummary || "").trim().slice(0, 260);
   const cleanProfile = String(seriesProfile || "").trim().slice(0, 220);
   const orderLabel = readingOrder === "RTL" ? "R→L" : "L→R";
   const yonkomaRule =
@@ -170,19 +179,63 @@ function buildAutoScanPrompt({
       ? `\nNếu trang là manga 4-koma (Yonkoma) gồm 2 cột dọc song song (thường 4 khung bằng nhau mỗi cột): BẮT BUỘC đọc hết toàn bộ 4 khung cột PHẢI từ trên xuống dưới trước (khung 1 đến khung 4), sau đó mới đọc tiếp 4 khung cột TRÁI từ trên xuống dưới. Tuyệt đối KHÔNG đọc ngang qua lại giữa hai cột.\nGiữ mỗi bóng thoại hẹp/kéo dài theo chiều dọc hoặc tràn ra ngoài viền khung tranh là 1 phần tử riêng trong "b", dịch súc tích để vừa gọn bề ngang hẹp.`
       : "";
 
+  const dedupeProfileParts = (parts) => {
+    const out = [];
+    for (const raw of parts) {
+      const clean = String(raw || "").trim();
+      if (!clean) continue;
+      const lower = clean.toLowerCase();
+      if (out.some((existing) => existing.toLowerCase().includes(lower))) continue;
+      out.push(clean);
+    }
+    return out;
+  };
+
+  const extraLines = [];
+  const pRules = Array.isArray(pronounRules)
+    ? pronounRules.map((r) => String(r || "").trim()).filter(Boolean).slice(0, 8)
+    : [];
+  if (pRules.length) {
+    extraLines.push(`Xưng hô:${pRules.join("; ").slice(0, 260)}`);
+  }
+  const corrPairs = Array.isArray(corrections)
+    ? corrections
+        .filter((c) => c && c.before && c.after)
+        .slice(-4)
+        .map((c) => {
+          const b = String(c.before).trim().slice(0, 60);
+          const a = String(c.after).trim().slice(0, 60);
+          return b && a && b.toLowerCase() !== a.toLowerCase() ? `${b}→${a}` : "";
+        })
+        .filter(Boolean)
+    : [];
+  if (corrPairs.length) {
+    extraLines.push(`Tránh lỗi cũ:${corrPairs.join("; ").slice(0, 360)}`);
+  }
+  const styles = Array.isArray(styleExamples)
+    ? styleExamples.map((s) => String(s || "").trim()).filter(Boolean).slice(0, 3)
+    : [];
+  if (styles.length) {
+    extraLines.push(`Văn phong:${styles.join(" | ").slice(0, 200)}`);
+  }
+  const extraBlock = extraLines.length ? `\n${extraLines.join("\n")}` : "";
+
   if (fastMode) {
-    const profileLine = cleanProfile || shortCtx || "theo bộ";
+    const profileLine = dedupeProfileParts([cleanWorld, cleanProfile]).join(" | ").slice(0, 260) || shortCtx || "theo bộ";
+    const fastOutputRule = allowLearningSample
+      ? `JSON (không trả tóm tắt; "u" chỉ ghi tên riêng/thuật ngữ MỚI nếu có): {"b":[{"r":[y1,x1,y2,x2],"s":"d","g":"s","t":"..."}],"u":[["Gốc","Việt"]]}`
+      : `CHỈ JSON (không trả tóm tắt/từ điển): {"b":[{"r":[y1,x1,y2,x2],"s":"d","g":"s","t":"..."}]}`;
     return `Dịch nhanh ${typeKey} (${orderLabel}, p${pageIndex}/${totalPages}) sang TIẾNG VIỆT sát nghĩa (${pronounHint}; cấm giữ chữ gốc).
-Hồ sơ bộ:${profileLine}. Từ điển:${glossaryLines || "nhất quán"}.
+Hồ sơ bộ:${profileLine}. Từ điển:${glossaryLines || "nhất quán"}.${extraBlock}
 Nối từ gạch nối cuối dòng. CHỈ dịch thoại chính trong bong bóng/khung dẫn truyện rõ ràng; BỎ QUA chữ siêu nhỏ ngoài bóng/chibi nền, SFX (HUH?!, SHOCK, yay!, VRRR), dấu câu lẻ, credit/Ko-fi & chữ Nhật rác.
 r=[y1,x1,y2,x2] (0..1000) ôm trọn LÒNG TRẮNG từng bong bóng; KHÔNG bỏ sót bất kỳ bong bóng trắng lớn nào; 2 bong bóng đứng sát nhau (dù chung 1 câu) PHẢI tách thành 2 phần tử riêng đúng tọa độ r, tuyệt đối không dồn 2 bóng vào 1 ô (thứ tự ${orderLabel}).${yonkomaRule}
 s:d|a|k|n. g:s(bóng trắng kín)|o(nền tối không viền)|n(khung vuông).
-CHỈ JSON (không trả tóm tắt/từ điển): {"b":[{"r":[y1,x1,y2,x2],"s":"d","g":"s","t":"..."}]}`;
+${fastOutputRule}`;
   }
 
-  const contextBlock = [cleanProfile, shortCtx].filter(Boolean).join(" | ") || "đầu";
+  const contextBlock = dedupeProfileParts([cleanWorld, cleanProfile, shortCtx]).join(" | ").slice(0, 320) || "đầu";
   return `Dịch ${typeKey} (${genre}, ${orderLabel}, p${pageIndex}/${totalPages}) sang TIẾNG VIỆT sát nghĩa, súc tích (${pronounHint}; cấm giữ chữ gốc).
-Bối cảnh:${contextBlock}. Từ điển:${glossaryLines || "nhất quán"}.
+Bối cảnh:${contextBlock}. Từ điển:${glossaryLines || "nhất quán"}.${extraBlock}
 Nối từ gạch nối cuối dòng (SUBTE-RRÁNEOS→SUBTERRÁNEOS). CHỈ dịch thoại chính trong bong bóng/khung dẫn truyện rõ ràng; BỎ QUA chữ siêu nhỏ ngoài bóng/chibi nền, SFX (HUH?!, SHOCK, yay!, VRRR), dấu câu lẻ, credit/Ko-fi & chữ Nhật rác.
 r=[y1,x1,y2,x2] (0..1000) ôm trọn LÒNG TRẮNG từng bong bóng; KHÔNG bỏ sót bất kỳ bong bóng trắng lớn nào; 2 bong bóng đứng sát nhau (dù chung 1 câu) PHẢI tách thành 2 phần tử riêng đúng tọa độ r, tuyệt đối không dồn 2 bóng vào 1 ô (thứ tự ${orderLabel}).${yonkomaRule}
 s:d(thoại)|a(hét)|k(chiêu)|n(dẫn). g:s(bóng trắng kín)|o(nền tối không viền)|n(khung vuông).
@@ -255,7 +308,12 @@ export async function translateComicImage({
   exhaustedModels = new Set(),
   singleBubble = false,
   fastMode = false,
+  allowLearningSample = false,
   seriesProfile = "",
+  worldSummary = "",
+  pronounRules = [],
+  corrections = [],
+  styleExamples = [],
   onRawUsage = null,
   onRequestAttempt = null
 }) {
@@ -276,7 +334,12 @@ export async function translateComicImage({
         pageIndex,
         totalPages,
         fastMode,
-        seriesProfile
+        allowLearningSample,
+        seriesProfile,
+        worldSummary,
+        pronounRules,
+        corrections,
+        styleExamples
       });
 
   let result;
@@ -309,9 +372,19 @@ export async function translateComicImage({
     ? parsed.u
         .map((pair) =>
           Array.isArray(pair) && pair.length >= 2
-            ? { source: String(pair[0] || "").trim(), target: String(pair[1] || "").trim() }
+            ? {
+                source: String(pair[0] || "").trim(),
+                target: String(pair[1] || "").trim(),
+                note: String(pair[2] || "").trim(),
+                kind: String(pair[3] || "").trim()
+              }
             : pair && typeof pair === "object" && pair.source && pair.target
-              ? { source: String(pair.source).trim(), target: String(pair.target).trim() }
+              ? {
+                  source: String(pair.source).trim(),
+                  target: String(pair.target).trim(),
+                  note: String(pair.note || "").trim(),
+                  kind: String(pair.kind || "").trim()
+                }
               : null
         )
         .filter((g) => g && g.source && g.target)
@@ -989,5 +1062,316 @@ async function callOpenAI(settings, prompt, mimeType, base64Data, onRawUsage = n
     tokensUsed,
     usageMeta,
     usedModel: model
+  };
+}
+
+/**
+ * Call Gemini / Gemma in pure text-only mode (NO inline_data image, NO mediaResolution)
+ * for low-cost background memory consolidation. Does NOT alter callGeminiSingle's image guard.
+ */
+async function callGeminiTextOnly(
+  settings,
+  prompt,
+  exhaustedModels = new Set(),
+  onRawUsage = null,
+  onRequestAttempt = null
+) {
+  await hydrateModelCapabilities();
+  const apiKey = (settings?.geminiApiKey || "").trim();
+  if (!apiKey) {
+    throw new TranslationError("Chưa nhập Gemini API Key.");
+  }
+
+  const preferredOrder = [
+    "gemini-3.5-flash-lite",
+    "gemma-4-26b-a4b-it",
+    "gemma-4-31b-it",
+    "gemini-3.1-flash-lite"
+  ];
+  const enabledSet = new Set(
+    Array.isArray(settings?.enabledModels) && settings.enabledModels.length > 0
+      ? settings.enabledModels
+      : preferredOrder
+  );
+  const chain = preferredOrder.filter(
+    (m) => enabledSet.has(m) && !exhaustedModels.has(m)
+  );
+  if (!chain.length) {
+    throw new QuotaExceededError("Không có model rảnh để chưng cất trí nhớ bộ truyện.");
+  }
+
+  const dailyExhausted = [];
+  let lastError = null;
+
+  const sendTextOnlyOnce = async (model, retriedCaps = new Set()) => {
+    const isGemma = /^gemma-/i.test(model);
+    const thinkMode = _modelThinkingMode.get(model) || "level_minimal";
+    const useJsonMime = !_noJsonMimeModels.has(model);
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+    const generationConfig = {
+      temperature: 0.15,
+      maxOutputTokens: isGemma ? 2400 : 2200
+    };
+    if (useJsonMime) generationConfig.responseMimeType = "application/json";
+    if (thinkMode === "level_minimal") {
+      generationConfig.thinkingConfig = { thinkingLevel: "MINIMAL" };
+    } else if (thinkMode === "budget_zero" && !isGemma) {
+      generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25000);
+    if (retriedCaps.size === 0 && typeof onRequestAttempt === "function") {
+      try {
+        await onRequestAttempt({ model });
+      } catch {
+        // non-fatal
+      }
+    }
+
+    let res;
+    try {
+      res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig
+        })
+      });
+    } catch (fetchErr) {
+      if (fetchErr?.name === "AbortError") {
+        _modelCooldownUntil.set(modelRateKey(apiKey, model), Date.now() + 15000);
+        const tErr = new TranslationError(`Model ${model} phản hồi quá chậm khi chưng cất trí nhớ (>25s).`);
+        tErr.isTimeout = true;
+        throw tErr;
+      }
+      throw fetchErr;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const text = await res.text();
+    if (res.status === 400) {
+      const isGlobalBadReq = /API_KEY_INVALID|API key not valid|location is not supported/i.test(text);
+      if (isGlobalBadReq) {
+        const gErr = new TranslationError(`Lỗi cấu hình API (${res.status}): ${text.slice(0, 240)}`);
+        gErr.isGlobalBadRequest = true;
+        throw gErr;
+      }
+      if (
+        thinkMode === "level_minimal" &&
+        !retriedCaps.has("thinkingConfig") &&
+        /thinkingLevel|thinking_level|thinkingConfig|thinking_config/i.test(text)
+      ) {
+        _modelThinkingMode.set(model, isGemma ? "none" : "budget_zero");
+        persistModelCapabilities();
+        const nextCaps = new Set(retriedCaps);
+        nextCaps.add("thinkingConfig");
+        return sendTextOnlyOnce(model, nextCaps);
+      }
+      if (
+        thinkMode === "budget_zero" &&
+        !isGemma &&
+        !retriedCaps.has("thinkingBudget") &&
+        /thinkingBudget|thinking_budget|thinkingConfig|thinking_config/i.test(text)
+      ) {
+        _modelThinkingMode.set(model, "none");
+        persistModelCapabilities();
+        const nextCaps = new Set(retriedCaps);
+        nextCaps.add("thinkingBudget");
+        return sendTextOnlyOnce(model, nextCaps);
+      }
+      if (
+        useJsonMime &&
+        !retriedCaps.has("responseMimeType") &&
+        /responseMimeType|response_mime_type|json.*mime|mime.*json/i.test(text)
+      ) {
+        _noJsonMimeModels.add(model);
+        persistModelCapabilities();
+        const nextCaps = new Set(retriedCaps);
+        nextCaps.add("responseMimeType");
+        return sendTextOnlyOnce(model, nextCaps);
+      }
+      throw new TranslationError(`Gemini text-only 400 (${model}): ${text.slice(0, 220)}`);
+    }
+    if (res.status === 404) {
+      _modelCooldownUntil.set(modelRateKey(apiKey, model), Date.now() + 3600 * 1000);
+      const err404 = new TranslationError(`Model ${model} không khả dụng trên project này (404).`);
+      err404.isNotFound = true;
+      throw err404;
+    }
+    if (!res.ok && (res.status === 429 || text.includes("RESOURCE_EXHAUSTED"))) {
+      const metricMatch = text.match(/"quotaMetric"\s*:\s*"([^"]+)"/i);
+      const idMatch = text.match(/"quotaId"\s*:\s*"([^"]+)"/i);
+      const valueMatch = text.match(/"quotaValue"\s*:\s*"?(\d+)"?/i);
+      const metricOrId = `${metricMatch ? metricMatch[1] : ""} ${idMatch ? idMatch[1] : ""}`.trim();
+      const isZeroQuota =
+        /\blimit:\s*0\b/i.test(text) || Boolean(valueMatch && valueMatch[1] === "0");
+      const isDailyQuota = metricOrId
+        ? /PerDay|Daily|\bRPD\b/i.test(metricOrId)
+        : /PerDay|RequestsPerDay|TokensPerDay|generate_requests_per_model_per_day|\bRPD\b/i.test(text);
+      const retrySec = isZeroQuota || isDailyQuota ? 3600 : parseRetrySeconds(text, res.headers?.get?.("Retry-After") || "");
+      _modelCooldownUntil.set(modelRateKey(apiKey, model), Date.now() + retrySec * 1000);
+      if (isZeroQuota || isDailyQuota) {
+        dailyExhausted.push({
+          model,
+          reason: isZeroQuota ? "Quota 0/0 (không có gói miễn phí)" : `Chạm RPD Google${valueMatch ? ` (${valueMatch[1]}/ngày)` : ""}`
+        });
+      }
+      throw new QuotaExceededError(`Model ${model} chạm giới hạn khi chưng cất trí nhớ.`);
+    }
+    if (!res.ok) {
+      if (res.status === 503 || res.status === 500 || text.includes("UNAVAILABLE")) {
+        _modelCooldownUntil.set(modelRateKey(apiKey, model), Date.now() + 30000);
+      }
+      throw new TranslationError(`Gemini text-only lỗi (${res.status}): ${text.slice(0, 180)}`);
+    }
+
+    const json = JSON.parse(text);
+    const candidate = json?.candidates?.[0];
+    const parts = candidate?.content?.parts || [];
+    const out = parts
+      .filter((p) => p && !p.thought && typeof p.text === "string")
+      .map((p) => p.text)
+      .join("\n")
+      .trim();
+
+    const usage = json?.usageMetadata || {};
+    const promptTokens = Number(usage.promptTokenCount || 0);
+    const candidatesTokens = Number(usage.candidatesTokenCount || 0);
+    const thoughtsTokens = Number(usage.thoughtsTokenCount || 0);
+    const exactTotal = Number(usage.totalTokenCount || 0) || promptTokens + candidatesTokens + thoughtsTokens;
+    const tokensUsed = exactTotal || Math.round((prompt.length + out.length) / 4);
+    const usageMeta = {
+      promptTokens,
+      candidatesTokens,
+      thoughtsTokens,
+      totalTokens: tokensUsed,
+      requests: typeof onRequestAttempt === "function" ? 0 : 1,
+      isEstimated: !exactTotal
+    };
+    if (typeof onRawUsage === "function") {
+      try {
+        await onRawUsage({ model, usageMeta, tokensUsed });
+      } catch {
+        // non-fatal
+      }
+    }
+
+    if (!out) {
+      throw new TranslationError(`Model ${model} trả nội dung rỗng khi chưng cất trí nhớ.`);
+    }
+    // Verify JSON structure before returning
+    extractJson(out);
+    return { rawText: out, tokensUsed, usageMeta, usedModel: model };
+  };
+
+  for (const model of chain) {
+    if (isModelCoolingDown(apiKey, model) || isModelNearRpmCap(apiKey, model)) continue;
+    try {
+      await paceModelRequest(apiKey, model);
+      recordModelRequest(apiKey, model);
+      return await sendTextOnlyOnce(model);
+    } catch (err) {
+      lastError = err;
+      if (err?.isGlobalBadRequest) throw err;
+    }
+  }
+
+  const finalErr = lastError || new QuotaExceededError("Không có model rảnh để chưng cất trí nhớ.");
+  if (dailyExhausted.length) finalErr.dailyExhausted = dailyExhausted;
+  throw finalErr;
+}
+
+export async function consolidateSeriesMemory({
+  settings,
+  seriesTitle,
+  comicType = "manga",
+  bible = {},
+  glossary = [],
+  recentLines = [],
+  exhaustedModels = new Set(),
+  onRawUsage = null,
+  onRequestAttempt = null
+}) {
+  const topTerms = selectTopGlossary(glossary || [], 40)
+    .map((g) => {
+      const note = g.note ? `(${g.note.slice(0, 20)})` : "";
+      const pin = g.pinned ? "[PIN]" : "";
+      return `${g.source}=${g.target}${note}${pin}`;
+    })
+    .join("; ");
+  const curSummary = String(bible?.worldSummary || bible?.setting || "").trim().slice(0, 260);
+  const notes = Array.isArray(bible?.worldNotes) ? bible.worldNotes.slice(-6).join(" | ") : "";
+  const corr = Array.isArray(bible?.corrections)
+    ? bible.corrections
+        .slice(-10)
+        .map((c) => `${String(c.before || "").slice(0, 40)}→${String(c.after || "").slice(0, 40)}`)
+        .join("; ")
+    : "";
+  const lines = Array.isArray(recentLines) ? recentLines.slice(-20).join(" / ") : "";
+
+  const curPronouns = Array.isArray(bible?.pronounRules)
+    ? bible.pronounRules.map((s) => String(s || "").trim()).filter(Boolean).slice(0, 10).join("; ")
+    : "";
+  const curStyles = Array.isArray(bible?.styleExamples)
+    ? bible.styleExamples.map((s) => String(s || "").trim()).filter(Boolean).slice(0, 5).join(" | ")
+    : "";
+
+  const prompt = `Chưng cất trí nhớ dịch truyện "${String(seriesTitle || "").slice(0, 60)}" (${comicType}) thành hồ sơ ngắn để dịch nhanh & nhất quán hơn.
+Tóm tắt cũ:${curSummary || "chưa có"}. Ghi chú:${notes || "không"}.
+Xưng hô hiện có:${curPronouns || "chưa có"}.
+Văn phong mẫu hiện có:${curStyles || "chưa có"}.
+Từ điển hiện có:${topTerms || "chưa có"}.
+Sửa tay của người dùng:${corr || "chưa có"}.
+Câu thoại gần đây:${lines || "chưa có"}.
+Yêu cầu:
+- "worldSummary": tóm tắt nhân vật chính + bối cảnh + giọng truyện (<=240 ký tự).
+- "pronounRules": gộp trùng, chuẩn hóa và giữ lại các quy tắc xưng hô cũ còn đúng (tối đa 8 quy tắc dạng "A->B: xưng/gọi").
+- "styleExamples": giữ lại & bổ sung các câu tiếng Việt mẫu ngắn đúng giọng nhân vật (tối đa 5 câu).
+- "cleanGlossary": chuẩn hóa tối đa 30 mục [["Gốc","Việt","note ngắn","kind"]], KHÔNG đổi nghĩa mục có [PIN].
+CHỈ trả JSON: {"worldSummary":"...","pronounRules":["..."],"styleExamples":["..."],"cleanGlossary":[["Gốc","Việt","note","kind"]]}`;
+
+  const result = await callGeminiTextOnly(
+    settings,
+    prompt,
+    exhaustedModels,
+    onRawUsage,
+    onRequestAttempt
+  );
+  const parsed = extractJson(result.rawText);
+
+  const worldSummary = String(parsed.worldSummary || "").trim().slice(0, 260);
+  const pronounRules = Array.isArray(parsed.pronounRules)
+    ? parsed.pronounRules.map((s) => String(s || "").trim().slice(0, 80)).filter(Boolean).slice(0, 10)
+    : [];
+  const styleExamples = Array.isArray(parsed.styleExamples)
+    ? parsed.styleExamples.map((s) => String(s || "").trim().slice(0, 110)).filter(Boolean).slice(0, 5)
+    : [];
+  const cleanGlossary = Array.isArray(parsed.cleanGlossary)
+    ? parsed.cleanGlossary
+        .map((entry) => {
+          if (Array.isArray(entry) && entry.length >= 2) {
+            return [
+              String(entry[0] || "").trim().slice(0, 80),
+              String(entry[1] || "").trim().slice(0, 80),
+              String(entry[2] || "").trim().slice(0, 60),
+              String(entry[3] || "").trim().slice(0, 24)
+            ];
+          }
+          return null;
+        })
+        .filter((e) => e && e[0] && e[1])
+        .slice(0, 30)
+    : [];
+
+  return {
+    consolidated: { worldSummary, pronounRules, styleExamples, cleanGlossary },
+    usedModel: result.usedModel || "",
+    tokensUsed: result.tokensUsed || 0,
+    usageMeta: result.usageMeta || null
   };
 }
