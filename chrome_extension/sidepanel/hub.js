@@ -1050,7 +1050,7 @@ async function onQuickComicOptionChange() {
   const comicType = document.getElementById("quick-comic-type")?.value || "manga";
   const selectedGenres = getActiveSelectedGenres(currentSettings);
   const defaultGenre = selectedGenres.join(", ");
-  const readingOrder = comicType === "manga" ? "RTL" : "LTR";
+  const readingOrder = comicType === "manga" || comicType === "4koma" ? "RTL" : "LTR";
   const layoutMode = comicType === "manhwa" || comicType === "manhua" ? "long_strip" : currentSettings.layoutMode || "auto";
   const resp = await sendBg({
     type: "SAVE_SETTINGS",

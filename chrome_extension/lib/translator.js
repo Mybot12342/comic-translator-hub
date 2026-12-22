@@ -136,6 +136,7 @@ function extractJson(rawText) {
 
 const COMIC_PRONOUN_ANCHORS = {
   manga: "Nhật: cậu/tớ, anh/em, tôi/cậu, senpai/đàn anh, giữ tên Nhật",
+  "4koma": "Nhật: cậu/tớ, anh/em, tôi/cậu, senpai/đàn anh, giữ tên Nhật",
   manhwa: "Hàn: anh/em, cậu/tôi, tiền bối, hệ thống, giữ tên Hàn",
   manhua: "Trung: ta/ngươi, huynh/đệ, sư huynh, bản tọa, giữ từ tu luyện",
   comic: "Âu Mỹ: tự nhiên, ngắn gọn, hiện đại"
@@ -164,27 +165,28 @@ function buildAutoScanPrompt({
   const shortCtx = String(prevContext || "").slice(0, 220);
   const cleanProfile = String(seriesProfile || "").trim().slice(0, 220);
   const orderLabel = readingOrder === "RTL" ? "R→L" : "L→R";
+  const yonkomaRule =
+    typeKey === "manga" || typeKey === "4koma"
+      ? `\nNếu trang là manga 4-koma (Yonkoma) gồm 2 cột dọc song song (thường 4 khung bằng nhau mỗi cột): BẮT BUỘC đọc hết toàn bộ 4 khung cột PHẢI từ trên xuống dưới trước (khung 1 đến khung 4), sau đó mới đọc tiếp 4 khung cột TRÁI từ trên xuống dưới. Tuyệt đối KHÔNG đọc ngang qua lại giữa hai cột.\nGiữ mỗi bóng thoại hẹp/kéo dài theo chiều dọc hoặc tràn ra ngoài viền khung tranh là 1 phần tử riêng trong "b", dịch súc tích để vừa gọn bề ngang hẹp.`
+      : "";
 
   if (fastMode) {
     const profileLine = cleanProfile || shortCtx || "theo bộ";
     return `Dịch nhanh ${typeKey} (${orderLabel}, p${pageIndex}/${totalPages}) sang TIẾNG VIỆT sát nghĩa (${pronounHint}; cấm giữ chữ gốc).
 Hồ sơ bộ:${profileLine}. Từ điển:${glossaryLines || "nhất quán"}.
-Nối từ gạch nối cuối dòng. Bỏ SFX, dấu câu lẻ, credit/Ko-fi & chữ Nhật rác nếu thoại chính là Latinh.
-r=[y1,x1,y2,x2] (0..1000) ôm trọn LÒNG TRẮNG từng bong bóng; mỗi bóng = 1 phần tử riêng, tách khung nối 2 nhánh theo ${orderLabel}.
+Nối từ gạch nối cuối dòng. CHỈ dịch thoại chính trong bong bóng/khung dẫn truyện rõ ràng; BỎ QUA chữ siêu nhỏ ngoài bóng/chibi nền, SFX (HUH?!, SHOCK, yay!, VRRR), dấu câu lẻ, credit/Ko-fi & chữ Nhật rác.
+r=[y1,x1,y2,x2] (0..1000) ôm trọn LÒNG TRẮNG từng bong bóng; KHÔNG bỏ sót bất kỳ bong bóng trắng lớn nào; 2 bong bóng đứng sát nhau (dù chung 1 câu) PHẢI tách thành 2 phần tử riêng đúng tọa độ r, tuyệt đối không dồn 2 bóng vào 1 ô (thứ tự ${orderLabel}).${yonkomaRule}
 s:d|a|k|n. g:s(bóng trắng kín)|o(nền tối không viền)|n(khung vuông).
 CHỈ JSON (không trả tóm tắt/từ điển): {"b":[{"r":[y1,x1,y2,x2],"s":"d","g":"s","t":"..."}]}`;
   }
 
   const contextBlock = [cleanProfile, shortCtx].filter(Boolean).join(" | ") || "đầu";
-  return `Dịch thoại ${typeKey} (${genre}, ${sourceLang}, đọc ${orderLabel}, p${pageIndex}/${totalPages}) sang TIẾNG VIỆT sát nghĩa, súc tích đúng nhịp thoại manga (${pronounHint}; cấm giữ chữ gốc).
-Bối cảnh:${contextBlock}. Từ điển tên:${glossaryLines || "nhất quán"}.
-Nối liền từ bị gạch nối ngắt dòng (vd SUBTE-RRÁNEOS→SUBTERRÁNEOS, DEVO-RAHOMBRES→DEVORAHOMBRES) trước khi dịch.
-Nếu lời thoại chính là tiếng Anh/Latinh, chỉ dịch thoại và dẫn truyện tiếng Anh/Latinh; BỎ QUA tiêu đề tiếng Nhật, số chương tiếng Nhật, tên tác giả/credits, banner quảng cáo tập mới (話, 巻, 発売, 原作, 漫画, キャラクター原案, Manga:, Story:, Art:).
-Bỏ qua bóng chỉ có dấu câu (..., !?, ?, !), SFX (boom,clank,ドン,んっ,두근...), watermark, credit/Ko-fi.
-r=[ymin,xmin,ymax,xmax] (0..1000) bao trọn TOÀN BỘ LÒNG TRẮNG bên trong từng bong bóng thoại (từ mép viền đen này sang mép viền đen kia, không chỉ ôm dòng chữ).
-Mỗi bong bóng trắng tách biệt = 1 phần tử riêng trong "b"; TUYỆT ĐỐI không gộp 2 bong bóng sát nhau thành 1 câu dịch. Khung nối 2 nhánh (Z/L/2 bầu dính nhau) BẮT BUỘC tách 2 phần tử riêng theo chiều đọc ${orderLabel}.
-s:d(thoại)|a(hét)|k(chiêu)|n(dẫn). g:s(bong bóng trắng kín)|o(chữ suy nghĩ/dẫn trên nền tối KHÔNG viền kín)|n(khung vuông).
-JSON duy nhất (dùng ' trong câu; "u" chỉ ghi khi có tên riêng mới): {"b":[{"r":[y1,x1,y2,x2],"s":"d","g":"s","t":"..."}],"c":"tên+diễn biến ≤15 từ","u":[["TênGốc","TênViệt"]]}`;
+  return `Dịch ${typeKey} (${genre}, ${orderLabel}, p${pageIndex}/${totalPages}) sang TIẾNG VIỆT sát nghĩa, súc tích (${pronounHint}; cấm giữ chữ gốc).
+Bối cảnh:${contextBlock}. Từ điển:${glossaryLines || "nhất quán"}.
+Nối từ gạch nối cuối dòng (SUBTE-RRÁNEOS→SUBTERRÁNEOS). CHỈ dịch thoại chính trong bong bóng/khung dẫn truyện rõ ràng; BỎ QUA chữ siêu nhỏ ngoài bóng/chibi nền, SFX (HUH?!, SHOCK, yay!, VRRR), dấu câu lẻ, credit/Ko-fi & chữ Nhật rác.
+r=[y1,x1,y2,x2] (0..1000) ôm trọn LÒNG TRẮNG từng bong bóng; KHÔNG bỏ sót bất kỳ bong bóng trắng lớn nào; 2 bong bóng đứng sát nhau (dù chung 1 câu) PHẢI tách thành 2 phần tử riêng đúng tọa độ r, tuyệt đối không dồn 2 bóng vào 1 ô (thứ tự ${orderLabel}).${yonkomaRule}
+s:d(thoại)|a(hét)|k(chiêu)|n(dẫn). g:s(bóng trắng kín)|o(nền tối không viền)|n(khung vuông).
+JSON duy nhất (dùng ' trong câu; "u" chỉ ghi tên riêng mới): {"b":[{"r":[y1,x1,y2,x2],"s":"d","g":"s","t":"..."}],"c":"diễn biến ≤12 từ","u":[["Gốc","Việt"]]}`;
 }
 
 const STYLE_SHORT_MAP = { d: "dialogue", a: "action", k: "skill", n: "narration" };
@@ -416,16 +418,16 @@ function buildModelChain(settings, preferredModel = "", exhaustedModels = new Se
 }
 
 function getModelRpmCap(model) {
-  // Safe steady caps to prevent 429 TPM (16K on Gemma 4) & RPM bursts across 40-chapter/day runs
+  // Safe steady caps tuned for 1-tile Vision images: Gemma 4 stays safely under 16K TPM (no 65s cooldowns!)
   if (/^gemma-4-/i.test(model)) return 10; // AI Studio cap: 30 RPM, 16K TPM
-  if (model.includes("flash-lite")) return 12; // AI Studio cap: 15 RPM, 250K TPM
+  if (model.includes("flash-lite")) return 13; // AI Studio cap: 15 RPM, 250K TPM
   return 4; // AI Studio cap: 5 RPM
 }
 
 function getModelMinGapMs(model) {
-  // Lowered Gemma 4 min-gap to 3.5s (vs Flash Lite 4.3s) so 14.4K-RPD Gemma 4 carries ~65% of load while staying safe from 429/503
-  if (/^gemma-4-/i.test(model)) return 3500;
-  if (model.includes("flash-lite")) return 4300;
+  // 5.2s on Gemma 4 keeps 1-tile usage ~8-9.5K TPM (zero 429 stalls!); 4.1s on Flash Lite runs ~13 req/min per model
+  if (/^gemma-4-/i.test(model)) return 5200;
+  if (model.includes("flash-lite")) return 4100;
   return 12500;
 }
 

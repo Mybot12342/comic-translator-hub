@@ -505,6 +505,694 @@
     return bestMask;
   }
 
+  /**
+   * Separable 1D binary dilation with Chebyshev (square) radius r in O(w * h).
+   */
+  function dilateBinaryMask(src, w, h, r) {
+    if (r <= 0) return src;
+    const tmp = new Uint8Array(w * h);
+    const prefix = new Int32Array(Math.max(w, h) + 1);
+    for (let y = 0; y < h; y++) {
+      const rowOff = y * w;
+      prefix[0] = 0;
+      for (let x = 0; x < w; x++) {
+        prefix[x + 1] = prefix[x] + src[rowOff + x];
+      }
+      for (let x = 0; x < w; x++) {
+        const x1 = x > r ? x - r : 0;
+        const x2 = x + r < w ? x + r : w - 1;
+        tmp[rowOff + x] = prefix[x2 + 1] - prefix[x1] > 0 ? 1 : 0;
+      }
+    }
+    const out = new Uint8Array(w * h);
+    for (let x = 0; x < w; x++) {
+      prefix[0] = 0;
+      for (let y = 0; y < h; y++) {
+        prefix[y + 1] = prefix[y] + tmp[y * w + x];
+      }
+      for (let y = 0; y < h; y++) {
+        const y1 = y > r ? y - r : 0;
+        const y2 = y + r < h ? y + r : h - 1;
+        out[y * w + x] = prefix[y2 + 1] - prefix[y1] > 0 ? 1 : 0;
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Build mask geometry metrics (rowLeft, rowRight, filledArea, centroid) from a binary filledMask.
+   */
+  function finalizeMaskGeometry(filledMask, gx0, gy0, bw, bh) {
+    const rowLeft = new Int32Array(bh);
+    const rowRight = new Int32Array(bh);
+    rowLeft.fill(-1);
+    rowRight.fill(-1);
+    let filledArea = 0;
+    let sumX = 0;
+    let sumY = 0;
+    for (let ry = 0; ry < bh; ry++) {
+      const rowOff = ry * bw;
+      for (let rx = 0; rx < bw; rx++) {
+        if (filledMask[rowOff + rx] === 1) {
+          if (rowLeft[ry] === -1) rowLeft[ry] = rx;
+          rowRight[ry] = rx;
+          filledArea++;
+          sumX += rx;
+          sumY += ry;
+        }
+      }
+    }
+    return {
+      x: gx0,
+      y: gy0,
+      w: bw,
+      h: bh,
+      filledMask,
+      rowLeft,
+      rowRight,
+      filledArea,
+      centroidX: gx0 + sumX / Math.max(1, filledArea),
+      centroidY: gy0 + sumY / Math.max(1, filledArea)
+    };
+  }
+
+  /**
+   * Find 4-way connected dark-ink (luma < 175) letter-sized components inside [winX1..winX2, winY1..winY2].
+   * Automatically ignores long black panel borders, radiating bursts touching artwork, and hair/body ink.
+   */
+  function findLetterComponentsInWindow(srcData, imgW, imgH, winX1, winY1, winX2, winY2) {
+    const x1 = Math.max(0, Math.floor(winX1));
+    const y1 = Math.max(0, Math.floor(winY1));
+    const x2 = Math.min(imgW - 1, Math.ceil(winX2));
+    const y2 = Math.min(imgH - 1, Math.ceil(winY2));
+    const ww = x2 - x1 + 1;
+    const wh = y2 - y1 + 1;
+    if (ww < 6 || wh < 6) return [];
+
+    const maxCompW = Math.max(44, Math.round(imgW * 0.045));
+    const maxCompH = Math.max(48, Math.round(imgH * 0.045));
+    const vis = new Uint8Array(ww * wh);
+    const q = new Int32Array(ww * wh);
+    const comps = [];
+
+    for (let ly = 0; ly < wh; ly++) {
+      const gy = y1 + ly;
+      const rowOff = ly * ww;
+      for (let lx = 0; lx < ww; lx++) {
+        const si = rowOff + lx;
+        if (vis[si]) continue;
+        const gx = x1 + lx;
+        const p = (gy * imgW + gx) * 4;
+        const luma = 0.299 * srcData[p] + 0.587 * srcData[p + 1] + 0.114 * srcData[p + 2];
+        if (luma >= 175) continue;
+
+        let head = 0;
+        let tail = 0;
+        q[tail++] = si;
+        vis[si] = 1;
+        let minLx = lx;
+        let maxLx = lx;
+        let minLy = ly;
+        let maxLy = ly;
+        let area = 0;
+        let touchBoundary = false;
+
+        while (head < tail) {
+          const cur = q[head++];
+          const cx = cur % ww;
+          const cy = (cur - cx) / ww;
+          area++;
+          if (cx < minLx) minLx = cx;
+          if (cx > maxLx) maxLx = cx;
+          if (cy < minLy) minLy = cy;
+          if (cy > maxLy) maxLy = cy;
+          if (cx === 0 || cx === ww - 1 || cy === 0 || cy === wh - 1) touchBoundary = true;
+
+          if (cx > 0) {
+            const ni = cur - 1;
+            if (!vis[ni]) {
+              const np = ((y1 + cy) * imgW + (x1 + cx - 1)) * 4;
+              if (0.299 * srcData[np] + 0.587 * srcData[np + 1] + 0.114 * srcData[np + 2] < 175) {
+                vis[ni] = 1;
+                q[tail++] = ni;
+              }
+            }
+          }
+          if (cx + 1 < ww) {
+            const ni = cur + 1;
+            if (!vis[ni]) {
+              const np = ((y1 + cy) * imgW + (x1 + cx + 1)) * 4;
+              if (0.299 * srcData[np] + 0.587 * srcData[np + 1] + 0.114 * srcData[np + 2] < 175) {
+                vis[ni] = 1;
+                q[tail++] = ni;
+              }
+            }
+          }
+          if (cy > 0) {
+            const ni = cur - ww;
+            if (!vis[ni]) {
+              const np = ((y1 + cy - 1) * imgW + (x1 + cx)) * 4;
+              if (0.299 * srcData[np] + 0.587 * srcData[np + 1] + 0.114 * srcData[np + 2] < 175) {
+                vis[ni] = 1;
+                q[tail++] = ni;
+              }
+            }
+          }
+          if (cy + 1 < wh) {
+            const ni = cur + ww;
+            if (!vis[ni]) {
+              const np = ((y1 + cy + 1) * imgW + (x1 + cx)) * 4;
+              if (0.299 * srcData[np] + 0.587 * srcData[np + 1] + 0.114 * srcData[np + 2] < 175) {
+                vis[ni] = 1;
+                q[tail++] = ni;
+              }
+            }
+          }
+        }
+
+        const cw = maxLx - minLx + 1;
+        const ch = maxLy - minLy + 1;
+        if (!touchBoundary && cw >= 2 && ch >= 4 && cw <= maxCompW && ch <= maxCompH && area >= 4 && area <= 1100) {
+          const minX = x1 + minLx;
+          const minY = y1 + minLy;
+          const maxX = x1 + maxLx;
+          const maxY = y1 + maxLy;
+          comps.push({
+            minX,
+            minY,
+            maxX,
+            maxY,
+            cx: (minX + maxX) / 2,
+            cy: (minY + maxY) / 2,
+            area
+          });
+        }
+      }
+    }
+    return comps;
+  }
+
+  /**
+   * Layer 1 (open/radiating/urchin bubbles): Temporarily dilate dark/gray ink (luma < 232) by r = 2..3px
+   * to seal narrow gaps between radiating flash rays or black spikes, collect & merge sealed white pockets
+   * overlapping seedBox, reverse-dilate back to inner ray tips, reverse-BFS hole-fill enclosed English letters,
+   * and run a 3-hop text-ink completeness pass so zero edge letters bleed through.
+   */
+  function detectSealedRayBubbleMask(srcData, imgW, imgH, seedBox) {
+    const padX = Math.max(Math.round(seedBox.w * 1.15), 110);
+    const padY = Math.max(Math.round(seedBox.h * 1.15), 130);
+    const winX1 = Math.max(0, Math.floor(seedBox.x - padX));
+    const winY1 = Math.max(0, Math.floor(seedBox.y - padY));
+    const winX2 = Math.min(imgW - 1, Math.ceil(seedBox.x + seedBox.w + padX));
+    const winY2 = Math.min(imgH - 1, Math.ceil(seedBox.y + seedBox.h + padY));
+    const winW = winX2 - winX1 + 1;
+    const winH = winY2 - winY1 + 1;
+    if (winW < 18 || winH < 18) return null;
+
+    const totalImgArea = Math.max(1, imgW * imgH);
+    const maxAllowedArea = Math.floor(totalImgArea * 0.10);
+
+    const lumArr = new Uint8Array(winW * winH);
+    const inkWall = new Uint8Array(winW * winH);
+    for (let ly = 0; ly < winH; ly++) {
+      const gy = winY1 + ly;
+      const rowOff = ly * winW;
+      for (let lx = 0; lx < winW; lx++) {
+        const p = (gy * imgW + (winX1 + lx)) * 4;
+        const l = 0.299 * srcData[p] + 0.587 * srcData[p + 1] + 0.114 * srcData[p + 2];
+        lumArr[rowOff + lx] = l;
+        if (l < 232) inkWall[rowOff + lx] = 1;
+      }
+    }
+
+    const expX = seedBox.w * 0.10;
+    const expY = seedBox.h * 0.10;
+    const sx1 = Math.max(winX1 + 1, Math.floor(seedBox.x - expX));
+    const sy1 = Math.max(winY1 + 1, Math.floor(seedBox.y - expY));
+    const sx2 = Math.min(winX2 - 1, Math.ceil(seedBox.x + seedBox.w + expX));
+    const sy2 = Math.min(winY2 - 1, Math.ceil(seedBox.y + seedBox.h + expY));
+
+    const bfsQueue = new Int32Array(winW * winH);
+
+    for (const r of [2, 3]) {
+      const dilatedWall = dilateBinaryMask(inkWall, winW, winH, r);
+      const visited = new Uint8Array(winW * winH);
+      const unionMask = new Uint8Array(winW * winH);
+      let unionArea = 0;
+      let uMinX = winW;
+      let uMaxX = -1;
+      let uMinY = winH;
+      let uMaxY = -1;
+
+      // Sample 7x7 pure-white seeds inside seedBox and merge ALL valid sealed pockets belonging to this bubble
+      // (keeps dark urchin spikes intact while uniting pockets split by English letters!)
+      const trySeed = (gx, gy) => {
+        const slx = gx - winX1;
+        const sly = gy - winY1;
+        if (slx < 0 || slx >= winW || sly < 0 || sly >= winH) return;
+        const startIdx = sly * winW + slx;
+        if (visited[startIdx] || dilatedWall[startIdx] || lumArr[startIdx] < 238) return;
+
+        const compPixels = [];
+        let head = 0;
+        let tail = 0;
+        bfsQueue[tail++] = startIdx;
+        visited[startIdx] = 1;
+
+        let minLx = slx;
+        let maxLx = slx;
+        let minLy = sly;
+        let maxLy = sly;
+        let hitL = 0;
+        let hitR = 0;
+        let hitT = 0;
+        let hitB = 0;
+        let seedOverlap = 0;
+        let leaked = false;
+
+        while (head < tail) {
+          const cur = bfsQueue[head++];
+          const lx = cur % winW;
+          const ly = (cur - lx) / winW;
+          const cgx = winX1 + lx;
+          const cgy = winY1 + ly;
+          compPixels.push(cur);
+
+          if (lx < minLx) minLx = lx;
+          if (lx > maxLx) maxLx = lx;
+          if (ly < minLy) minLy = ly;
+          if (ly > maxLy) maxLy = ly;
+          if (lx === 0) hitL++;
+          if (lx === winW - 1) hitR++;
+          if (ly === 0) hitT++;
+          if (ly === winH - 1) hitB++;
+
+          if (cgx >= sx1 && cgx <= sx2 && cgy >= sy1 && cgy <= sy2) {
+            seedOverlap++;
+          }
+
+          const winSidesTouched =
+            (hitL > 12 ? 1 : 0) +
+            (hitR > 12 ? 1 : 0) +
+            (hitT > 12 ? 1 : 0) +
+            (hitB > 12 ? 1 : 0);
+          if (compPixels.length > maxAllowedArea || winSidesTouched >= 2) {
+            leaked = true;
+            break;
+          }
+
+          if (lx > 0) {
+            const ni = cur - 1;
+            if (!visited[ni] && !dilatedWall[ni]) {
+              visited[ni] = 1;
+              bfsQueue[tail++] = ni;
+            }
+          }
+          if (lx + 1 < winW) {
+            const ni = cur + 1;
+            if (!visited[ni] && !dilatedWall[ni]) {
+              visited[ni] = 1;
+              bfsQueue[tail++] = ni;
+            }
+          }
+          if (ly > 0) {
+            const ni = cur - winW;
+            if (!visited[ni] && !dilatedWall[ni]) {
+              visited[ni] = 1;
+              bfsQueue[tail++] = ni;
+            }
+          }
+          if (ly + 1 < winH) {
+            const ni = cur + winW;
+            if (!visited[ni] && !dilatedWall[ni]) {
+              visited[ni] = 1;
+              bfsQueue[tail++] = ni;
+            }
+          }
+        }
+
+        if (leaked || compPixels.length < 40) return;
+        // Require at least 25% of the pocket to sit inside seedBox so we never merge adjacent panel pockets
+        if (seedOverlap / compPixels.length < 0.25) return;
+
+        for (let i = 0; i < compPixels.length; i++) {
+          const idx = compPixels[i];
+          if (!unionMask[idx]) {
+            unionMask[idx] = 1;
+            unionArea++;
+          }
+        }
+        if (minLx < uMinX) uMinX = minLx;
+        if (maxLx > uMaxX) uMaxX = maxLx;
+        if (minLy < uMinY) uMinY = minLy;
+        if (maxLy > uMaxY) uMaxY = maxLy;
+      };
+
+      for (let gyi = 0; gyi < 7; gyi++) {
+        const gy = Math.round(sy1 + ((sy2 - sy1) * (gyi + 0.5)) / 7);
+        for (let gxi = 0; gxi < 7; gxi++) {
+          const gx = Math.round(sx1 + ((sx2 - sx1) * (gxi + 0.5)) / 7);
+          trySeed(gx, gy);
+        }
+      }
+
+      if (unionArea < Math.max(120, Math.round(seedBox.w * seedBox.h * 0.14))) continue;
+      if (uMaxX - uMinX + 1 < 16 || uMaxY - uMinY + 1 < 14) continue;
+
+      // Undo wall dilation by expanding unionMask outward by r pixels (reaches flush to inner ray tips!)
+      const expanded = dilateBinaryMask(unionMask, winW, winH, r);
+      const exMinX = Math.max(0, uMinX - r);
+      const exMaxX = Math.min(winW - 1, uMaxX + r);
+      const exMinY = Math.max(0, uMinY - r);
+      const exMaxY = Math.min(winH - 1, uMaxY + r);
+
+      // Reverse-BFS from 1px perimeter around [exMinX..exMaxX, exMinY..exMaxY] to fill enclosed letters & holes
+      const bw0 = exMaxX - exMinX + 1;
+      const bh0 = exMaxY - exMinY + 1;
+      const pw = bw0 + 2;
+      const ph = bh0 + 2;
+      const outside = new Uint8Array(pw * ph);
+      const revQ = new Int32Array(pw * ph);
+      let rHead = 0;
+      let rTail = 0;
+      const enq = (px, py) => {
+        const pi = py * pw + px;
+        if (!outside[pi]) {
+          outside[pi] = 1;
+          revQ[rTail++] = pi;
+        }
+      };
+      for (let px = 0; px < pw; px++) {
+        enq(px, 0);
+        enq(px, ph - 1);
+      }
+      for (let py = 1; py < ph - 1; py++) {
+        enq(0, py);
+        enq(pw - 1, py);
+      }
+      while (rHead < rTail) {
+        const cur = revQ[rHead++];
+        const px = cur % pw;
+        const py = (cur - px) / pw;
+        const tryPush = (nx, ny) => {
+          if (nx < 0 || nx >= pw || ny < 0 || ny >= ph) return;
+          const npi = ny * pw + nx;
+          if (outside[npi]) return;
+          if (nx >= 1 && nx <= bw0 && ny >= 1 && ny <= bh0) {
+            if (expanded[(exMinY + ny - 1) * winW + (exMinX + nx - 1)] === 1) return;
+          }
+          outside[npi] = 1;
+          revQ[rTail++] = npi;
+        };
+        tryPush(px - 1, py);
+        tryPush(px + 1, py);
+        tryPush(px, py - 1);
+        tryPush(px, py + 1);
+      }
+
+      // Full-window binary filled mask so text-ink completeness pass can grow freely up to +20px
+      const winFilled = new Uint8Array(winW * winH);
+      let fMinX = exMaxX;
+      let fMaxX = exMinX;
+      let fMinY = exMaxY;
+      let fMaxY = exMinY;
+      let darkInteriorPixels = 0;
+      for (let ry = 0; ry < bh0; ry++) {
+        const ly = exMinY + ry;
+        for (let rx = 0; rx < bw0; rx++) {
+          if (!outside[(ry + 1) * pw + (rx + 1)]) {
+            const lx = exMinX + rx;
+            const wi = ly * winW + lx;
+            winFilled[wi] = 1;
+            if (lx < fMinX) fMinX = lx;
+            if (lx > fMaxX) fMaxX = lx;
+            if (ly < fMinY) fMinY = ly;
+            if (ly > fMaxY) fMaxY = ly;
+            if (lumArr[wi] < 160) darkInteriorPixels++;
+          }
+        }
+      }
+
+      // Text-Ink Completeness Pass: grab letter-sized components strictly inside seedBox (pad 7px) or touching the mask (pad 2px),
+      // capped at 2 hops so outer stars/detached spike tips are never eaten
+      const mGx1 = Math.max(0, seedBox.x - 8);
+      const mGy1 = Math.max(0, seedBox.y - 8);
+      const mGx2 = Math.min(imgW - 1, seedBox.x + seedBox.w + 8);
+      const mGy2 = Math.min(imgH - 1, seedBox.y + seedBox.h + 8);
+      const letterComps = findLetterComponentsInWindow(srcData, imgW, imgH, mGx1, mGy1, mGx2, mGy2);
+      const added = new Uint8Array(letterComps.length);
+
+      const compNearFilled = (c, pad) => {
+        const lx1 = Math.max(0, c.minX - pad - winX1);
+        const ly1 = Math.max(0, c.minY - pad - winY1);
+        const lx2 = Math.min(winW - 1, c.maxX + pad - winX1);
+        const ly2 = Math.min(winH - 1, c.maxY + pad - winY1);
+        for (let ly = ly1; ly <= ly2; ly++) {
+          const rowOff = ly * winW;
+          for (let lx = lx1; lx <= lx2; lx++) {
+            if (winFilled[rowOff + lx] === 1) return true;
+          }
+        }
+        return false;
+      };
+
+      for (let hop = 0; hop < 2; hop++) {
+        let changed = false;
+        for (let ci = 0; ci < letterComps.length; ci++) {
+          if (added[ci]) continue;
+          const c = letterComps[ci];
+          const inSeed =
+            c.minX >= seedBox.x - 4 &&
+            c.maxX <= seedBox.x + seedBox.w + 4 &&
+            c.minY >= seedBox.y - 4 &&
+            c.maxY <= seedBox.y + seedBox.h + 4;
+          if (!compNearFilled(c, inSeed ? 7 : 2)) continue;
+          added[ci] = 1;
+          changed = true;
+          const px1 = Math.max(0, c.minX - 1 - winX1);
+          const py1 = Math.max(0, c.minY - 1 - winY1);
+          const px2 = Math.min(winW - 1, c.maxX + 1 - winX1);
+          const py2 = Math.min(winH - 1, c.maxY + 1 - winY1);
+          for (let ly = py1; ly <= py2; ly++) {
+            const rowOff = ly * winW;
+            for (let lx = px1; lx <= px2; lx++) {
+              winFilled[rowOff + lx] = 1;
+            }
+          }
+          if (px1 < fMinX) fMinX = px1;
+          if (px2 > fMaxX) fMaxX = px2;
+          if (py1 < fMinY) fMinY = py1;
+          if (py2 > fMaxY) fMaxY = py2;
+          darkInteriorPixels += c.area;
+        }
+        if (!changed) break;
+      }
+
+      const bw = fMaxX - fMinX + 1;
+      const bh = fMaxY - fMinY + 1;
+      if (bw < 16 || bh < 14) continue;
+
+      const filledMask = new Uint8Array(bw * bh);
+      for (let ry = 0; ry < bh; ry++) {
+        const srcOff = (fMinY + ry) * winW + fMinX;
+        const dstOff = ry * bw;
+        for (let rx = 0; rx < bw; rx++) {
+          filledMask[dstOff + rx] = winFilled[srcOff + rx];
+        }
+      }
+
+      const geom = finalizeMaskGeometry(filledMask, winX1 + fMinX, winY1 + fMinY, bw, bh);
+      return {
+        ...geom,
+        darkInteriorPixels,
+        fillR: 255,
+        fillG: 255,
+        fillB: 255,
+        fillLuma: 255,
+        softEdge: true
+      };
+    }
+
+    return null;
+  }
+
+  /**
+   * Layer 2 (panel-edge open white bubbles & ultra-faint bursts):
+   * Cluster connected letter-sized dark components starting from seedBox (never jumping across dark ink barriers),
+   * pad up to 6..10px while stopping 2px before any dark panel border, and return crisp rect or soft oval metadata.
+   */
+  function detectOpenTextClusterBox(srcData, imgW, imgH, seedBox) {
+    const padX = Math.max(Math.round(seedBox.w * 0.85), 80);
+    const padY = Math.max(Math.round(seedBox.h * 0.85), 100);
+    const winX1 = Math.max(0, Math.floor(seedBox.x - padX));
+    const winY1 = Math.max(0, Math.floor(seedBox.y - padY));
+    const winX2 = Math.min(imgW - 1, Math.ceil(seedBox.x + seedBox.w + padX));
+    const winY2 = Math.min(imgH - 1, Math.ceil(seedBox.y + seedBox.h + padY));
+
+    const comps = findLetterComponentsInWindow(srcData, imgW, imgH, winX1, winY1, winX2, winY2);
+    if (!comps.length) return null;
+
+    const lumaAt = (gx, gy) => {
+      const ix = Math.max(0, Math.min(imgW - 1, Math.round(gx)));
+      const iy = Math.max(0, Math.min(imgH - 1, Math.round(gy)));
+      const p = (iy * imgW + ix) * 4;
+      return 0.299 * srcData[p] + 0.587 * srcData[p + 1] + 0.114 * srcData[p + 2];
+    };
+
+    const sx1 = seedBox.x - seedBox.w * 0.12;
+    const sy1 = seedBox.y - seedBox.h * 0.12;
+    const sx2 = seedBox.x + seedBox.w * 1.12;
+    const sy2 = seedBox.y + seedBox.h * 1.12;
+
+    const inCluster = new Uint8Array(comps.length);
+    const queue = [];
+    let tx1 = Infinity;
+    let ty1 = Infinity;
+    let tx2 = -Infinity;
+    let ty2 = -Infinity;
+
+    for (let i = 0; i < comps.length; i++) {
+      const c = comps[i];
+      if (c.maxX >= sx1 && c.minX <= sx2 && c.maxY >= sy1 && c.minY <= sy2) {
+        inCluster[i] = 1;
+        queue.push(i);
+        if (c.minX < tx1) tx1 = c.minX;
+        if (c.minY < ty1) ty1 = c.minY;
+        if (c.maxX > tx2) tx2 = c.maxX;
+        if (c.maxY > ty2) ty2 = c.maxY;
+      }
+    }
+    if (!queue.length) return null;
+
+    const maxGapX = Math.max(18, Math.round(seedBox.w * 0.28));
+    const maxGapY = Math.max(22, Math.round(seedBox.h * 0.22));
+    const maxW = Math.max(seedBox.w * 2.5, 220);
+    const maxH = Math.max(seedBox.h * 2.5, 340);
+
+    let head = 0;
+    while (head < queue.length) {
+      const a = comps[queue[head++]];
+      for (let j = 0; j < comps.length; j++) {
+        if (inCluster[j]) continue;
+        const c = comps[j];
+        const gx = Math.max(0, Math.max(a.minX, c.minX) - Math.min(a.maxX, c.maxX));
+        const gy = Math.max(0, Math.max(a.minY, c.minY) - Math.min(a.maxY, c.maxY));
+        const closeEnough =
+          (gx <= maxGapX && gy <= maxGapY) ||
+          (gy === 0 && gx <= 24) ||
+          (gx === 0 && gy <= 24);
+        if (!closeEnough) continue;
+
+        const nextMinX = Math.min(tx1, c.minX);
+        const nextMaxX = Math.max(tx2, c.maxX);
+        const nextMinY = Math.min(ty1, c.minY);
+        const nextMaxY = Math.max(ty2, c.maxY);
+        if (nextMaxX - nextMinX + 1 > maxW || nextMaxY - nextMinY + 1 > maxH) continue;
+
+        // Require bright midpoint between components so clustering never jumps across a dark border or hair
+        const mx = (Math.min(a.maxX, c.maxX) + Math.max(a.minX, c.minX)) / 2;
+        const my = (Math.min(a.maxY, c.maxY) + Math.max(a.minY, c.minY)) / 2;
+        if (lumaAt(mx, my) < 200) continue;
+
+        inCluster[j] = 1;
+        queue.push(j);
+        tx1 = nextMinX;
+        ty1 = nextMinY;
+        tx2 = nextMaxX;
+        ty2 = nextMaxY;
+      }
+    }
+
+    // Add safe white padding (6..10px) stopping 2px before any dark non-letter barrier (luma < 150)
+    const maxPad = 10;
+    const isColClear = (x, yA, yB) => {
+      if (x < 0 || x >= imgW) return false;
+      for (let y = Math.max(0, yA); y <= Math.min(imgH - 1, yB); y += 2) {
+        if (lumaAt(x, y) < 150) return false;
+      }
+      return true;
+    };
+    const isRowClear = (y, xA, xB) => {
+      if (y < 0 || y >= imgH) return false;
+      for (let x = Math.max(0, xA); x <= Math.min(imgW - 1, xB); x += 2) {
+        if (lumaAt(x, y) < 150) return false;
+      }
+      return true;
+    };
+
+    let fx1 = tx1;
+    let fx2 = tx2;
+    let fy1 = ty1;
+    let fy2 = ty2;
+    for (let step = 1; step <= maxPad; step++) {
+      if (fx1 - 2 > 0 && isColClear(fx1 - 3, fy1, fy2)) fx1--;
+      else break;
+    }
+    for (let step = 1; step <= maxPad; step++) {
+      if (fx2 + 2 < imgW - 1 && isColClear(fx2 + 3, fy1, fy2)) fx2++;
+      else break;
+    }
+    for (let step = 1; step <= maxPad; step++) {
+      if (fy1 - 2 > 0 && isRowClear(fy1 - 3, fx1, fx2)) fy1--;
+      else break;
+    }
+    for (let step = 1; step <= maxPad; step++) {
+      if (fy2 + 2 < imgH - 1 && isRowClear(fy2 + 3, fx1, fx2)) fy2++;
+      else break;
+    }
+
+    // Detect whether box presses tightly against a straight dark panel border (>= 55% dark within 4px outside)
+    const edgeDarkRatioVertical = (xFrom, xTo) => {
+      let dark = 0;
+      let total = 0;
+      for (let y = fy1; y <= fy2; y++) {
+        if (y < 0 || y >= imgH) continue;
+        let hasDark = false;
+        for (let x = xFrom; x <= xTo; x++) {
+          if (x >= 0 && x < imgW && lumaAt(x, y) < 140) {
+            hasDark = true;
+            break;
+          }
+        }
+        total++;
+        if (hasDark) dark++;
+      }
+      return total ? dark / total : 0;
+    };
+    const edgeDarkRatioHorizontal = (yFrom, yTo) => {
+      let dark = 0;
+      let total = 0;
+      for (let x = fx1; x <= fx2; x++) {
+        if (x < 0 || x >= imgW) continue;
+        let hasDark = false;
+        for (let y = yFrom; y <= yTo; y++) {
+          if (y >= 0 && y < imgH && lumaAt(x, y) < 140) {
+            hasDark = true;
+            break;
+          }
+        }
+        total++;
+        if (hasDark) dark++;
+      }
+      return total ? dark / total : 0;
+    };
+
+    const nearPanelBorder =
+      edgeDarkRatioVertical(fx1 - 4, fx1 - 1) >= 0.55 ||
+      edgeDarkRatioVertical(fx2 + 1, fx2 + 4) >= 0.55 ||
+      edgeDarkRatioHorizontal(fy1 - 4, fy1 - 1) >= 0.55 ||
+      edgeDarkRatioHorizontal(fy2 + 1, fy2 + 4) >= 0.55;
+
+    return {
+      x: fx1,
+      y: fy1,
+      w: Math.max(20, fx2 - fx1 + 1),
+      h: Math.max(18, fy2 - fy1 + 1),
+      useEllipse: !nearPanelBorder,
+      softEdge: !nearPanelBorder
+    };
+  }
+
   function drawMaskSolidBubble(ctx, mask, r, g, b, luma) {
     const fr = luma >= 205 ? 255 : r;
     const fg = luma >= 205 ? 255 : g;
@@ -526,7 +1214,17 @@
       }
     }
     octx.putImageData(imgData, 0, 0);
-    ctx.drawImage(off, mask.x, mask.y);
+    if (mask.softEdge) {
+      // Soft 2-3px feather into radiating lines, then opaque white core over original English letters
+      ctx.save();
+      ctx.filter = "blur(2.2px)";
+      ctx.drawImage(off, mask.x, mask.y);
+      ctx.filter = "none";
+      ctx.drawImage(off, mask.x, mask.y);
+      ctx.restore();
+    } else {
+      ctx.drawImage(off, mask.x, mask.y);
+    }
   }
 
   function masksShareRegion(m1, m2) {
@@ -804,7 +1502,7 @@
     ctx.closePath();
   }
 
-  function drawCleanSolidBubble(ctx, x, y, w, h, r, g, b, luma, useEllipse = false) {
+  function drawCleanSolidBubble(ctx, x, y, w, h, r, g, b, luma, useEllipse = false, softEdge = false) {
     // Keep white manga bubbles crisp white without bleeding over black bubble outlines
     const fr = luma >= 205 ? 255 : r;
     const fg = luma >= 205 ? 255 : g;
@@ -817,6 +1515,10 @@
       drawRoundedRect(ctx, x, y, w, h, rx);
     }
     ctx.fillStyle = `rgb(${fr},${fg},${fb})`;
+    if (softEdge) {
+      ctx.shadowColor = `rgb(${fr},${fg},${fb})`;
+      ctx.shadowBlur = 4;
+    }
     ctx.fill();
     ctx.restore();
   }
@@ -1128,42 +1830,44 @@
    */
   function deoverlapBoxes(items) {
     const gap = 3;
-    for (let i = 0; i < items.length; i++) {
-      for (let j = i + 1; j < items.length; j++) {
-        // Independent BFS masks have exact non-rectangular shapes -> never clip their bounding boxes unless they share mask pixels
-        if (items[i].mask && items[j].mask) continue;
-        const a = items[i].box;
-        const b = items[j].box;
-        const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
-        const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
-        if (ox <= 0 || oy <= 0) continue;
+    for (let pass = 0; pass < 2; pass++) {
+      for (let i = 0; i < items.length; i++) {
+        for (let j = i + 1; j < items.length; j++) {
+          // Independent BFS masks have exact non-rectangular shapes -> never clip their bounding boxes unless they share mask pixels
+          if (items[i].mask && items[j].mask) continue;
+          const a = items[i].box;
+          const b = items[j].box;
+          const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+          const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+          if (ox <= 0 || oy <= 0) continue;
 
-        const acx = a.x + a.w / 2;
-        const acy = a.y + a.h / 2;
-        const bcx = b.x + b.w / 2;
-        const bcy = b.y + b.h / 2;
+          const acx = a.x + a.w / 2;
+          const acy = a.y + a.h / 2;
+          const bcx = b.x + b.w / 2;
+          const bcy = b.y + b.h / 2;
 
-        // Split along whichever axis has the smaller overlap fraction
-        const fracX = ox / Math.max(1, Math.min(a.w, b.w));
-        const fracY = oy / Math.max(1, Math.min(a.h, b.h));
-        if (fracX <= fracY) {
-          const left = acx <= bcx ? a : b;
-          const right = acx <= bcx ? b : a;
-          const mid = (left.x + left.w + right.x) / 2;
-          const newLeftW = Math.max(24, mid - gap - left.x);
-          const newRightX = Math.min(right.x + right.w - 24, mid + gap);
-          left.w = newLeftW;
-          right.w = Math.max(24, right.x + right.w - newRightX);
-          right.x = newRightX;
-        } else {
-          const top = acy <= bcy ? a : b;
-          const bot = acy <= bcy ? b : a;
-          const mid = (top.y + top.h + bot.y) / 2;
-          const newTopH = Math.max(20, mid - gap - top.y);
-          const newBotY = Math.min(bot.y + bot.h - 20, mid + gap);
-          top.h = newTopH;
-          bot.h = Math.max(20, bot.y + bot.h - newBotY);
-          bot.y = newBotY;
+          // Split along whichever axis has the smaller overlap fraction
+          const fracX = ox / Math.max(1, Math.min(a.w, b.w));
+          const fracY = oy / Math.max(1, Math.min(a.h, b.h));
+          if (fracX <= fracY) {
+            const left = acx <= bcx ? a : b;
+            const right = acx <= bcx ? b : a;
+            const mid = (left.x + left.w + right.x) / 2;
+            const newLeftW = Math.max(24, mid - gap - left.x);
+            const newRightX = Math.min(right.x + right.w - 24, mid + gap);
+            left.w = newLeftW;
+            right.w = Math.max(24, right.x + right.w - newRightX);
+            right.x = newRightX;
+          } else {
+            const top = acy <= bcy ? a : b;
+            const bot = acy <= bcy ? b : a;
+            const mid = (top.y + top.h + bot.y) / 2;
+            const newTopH = Math.max(20, mid - gap - top.y);
+            const newBotY = Math.min(bot.y + bot.h - 20, mid + gap);
+            top.h = newTopH;
+            bot.h = Math.max(20, bot.y + bot.h - newBotY);
+            bot.y = newBotY;
+          }
         }
       }
     }
@@ -1401,21 +2105,23 @@
     isEmphasis = false,
     isOval = false,
     mask = null,
-    maxSizeCap = null
+    maxSizeCap = null,
+    minSizeOverride = null
   ) {
-    // Generous caps (0.045 dialogue / 0.056 action) so full-bubble BFS masks render bold, legible manga lettering
-    const capRatio = isEmphasis ? 0.056 : 0.045;
+    // Generous caps (0.045 dialogue / 0.056 action; boosted slightly on 4-koma) so lettering is bold & PC-readable
+    const isBoosted = Boolean(minSizeOverride && Number.isFinite(minSizeOverride));
+    const capRatio = isEmphasis ? (isBoosted ? 0.058 : 0.056) : (isBoosted ? 0.048 : 0.045);
     const capMax = isEmphasis ? 54 : 44;
     const pageCap = Math.max(20, Math.min(capMax, Math.round(imgW * capRatio)));
     const effArea = mask ? mask.filledArea : maxW * maxH;
     const areaFactor = isEmphasis ? 1.06 : 0.98;
     const areaEstimate = Math.round(Math.sqrt(effArea / Math.max(6, text.length * 0.74)) * areaFactor);
+    const minSize = isBoosted ? Math.max(10, Math.round(minSizeOverride)) : (isEmphasis ? 12 : 10);
     const startSize = Math.max(
-      14,
+      Math.max(14, minSize),
       Math.max(Math.min(pageCap, areaEstimate * 1.18), Math.min(pageCap, areaEstimate)) * globalScale * bubbleScale
     );
-    const roundedStart = Math.min(capMax, Math.max(14, Math.round(startSize)));
-    const minSize = isEmphasis ? 12 : 10;
+    const roundedStart = Math.min(capMax, Math.max(minSize, Math.round(startSize)));
 
     const evalAtSize = (size) => {
       ctx.font = makeFontString(spec, size);
@@ -1513,7 +2219,8 @@
     }
 
     const globalScale = Number(settings.fontScale || 1.0);
-    const isManga = (settings.comicType || "manga") === "manga";
+    const is4KomaExplicit = (settings.comicType || "manga") === "4koma";
+    const isManga = (settings.comicType || "manga") === "manga" || is4KomaExplicit;
     const readingOrder = settings.readingOrder || "RTL";
     const items = [];
 
@@ -1531,6 +2238,9 @@
       const seedBox = { x: rawX, y: rawY, w: rawW, h: rawH };
       let box = { x: rawX, y: rawY, w: rawW, h: rawH };
       let mask = null;
+      let useEllipseOverride = null;
+      let softEdge = false;
+      let skipSplit = false;
 
       if (bgType === "solid_bubble") {
         const roughBg = sampleBorderColor(srcCtx, rawX, rawY, rawW, rawH, imgW, imgH);
@@ -1544,6 +2254,30 @@
           mask = detectFullWhiteBubbleMask(srcImgData, imgW, imgH, seedBox);
           if (mask) {
             box = { x: mask.x, y: mask.y, w: mask.w, h: mask.h };
+          } else if (seedWhiteRatio >= 0.45) {
+            // Layer 1 fallback: seal narrow gaps between radiating flash rays / black spikes temporarily
+            mask = detectSealedRayBubbleMask(srcImgData, imgW, imgH, seedBox);
+            if (mask) {
+              box = { x: mask.x, y: mask.y, w: mask.w, h: mask.h };
+              softEdge = true;
+            } else {
+              // Layer 2 fallback: cluster letter-sized dark components for panel-edge open white bubbles
+              const openBox = detectOpenTextClusterBox(srcImgData, imgW, imgH, seedBox);
+              if (openBox) {
+                box = { x: openBox.x, y: openBox.y, w: openBox.w, h: openBox.h };
+                useEllipseOverride = openBox.useEllipse;
+                softEdge = openBox.softEdge;
+                skipSplit = true;
+              } else {
+                const snapped = snapBoxToWhiteBubble(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH);
+                box = snapped;
+                if (snapped.forceOverlay) {
+                  bgType = "action_overlay";
+                } else if (isManga) {
+                  box = expandBoxByPercent(box, 0.05, imgW, imgH, srcImgData);
+                }
+              }
+            }
           } else {
             const snapped = snapBoxToWhiteBubble(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH);
             box = snapped;
@@ -1555,14 +2289,18 @@
           }
         }
       } else if (bgType === "action_overlay") {
-        // Fix spiky/burst white shout bubbles misclassified by AI as action_overlay (avoids blurred English text bleed-through!)
+        // Fix spiky/burst/radiating white shout bubbles misclassified by AI as action_overlay
         const seedWhiteRatio = whiteRatioInRect(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH);
         if (seedWhiteRatio >= 0.42) {
-          const shoutMask = detectFullWhiteBubbleMask(srcImgData, imgW, imgH, seedBox);
+          let shoutMask = detectFullWhiteBubbleMask(srcImgData, imgW, imgH, seedBox);
+          if (!shoutMask) {
+            shoutMask = detectSealedRayBubbleMask(srcImgData, imgW, imgH, seedBox);
+          }
           if (shoutMask) {
             bgType = "solid_bubble";
             mask = shoutMask;
             box = { x: shoutMask.x, y: shoutMask.y, w: shoutMask.w, h: shoutMask.h };
+            softEdge = Boolean(shoutMask.softEdge);
           }
         }
       }
@@ -1571,15 +2309,25 @@
         mask && typeof mask.fillLuma === "number"
           ? { r: mask.fillR, g: mask.fillG, b: mask.fillB, luma: mask.fillLuma }
           : sampleBorderColor(srcCtx, box.x, box.y, box.w, box.h, imgW, imgH);
-      // Never split a bubble that already resolved to 1 clean closed BFS mask
-      const parts = mask
+      // Never split a bubble that already resolved to 1 clean closed BFS mask or open text cluster
+      const parts = mask || skipSplit
         ? [{ box, text: rawText, mask }]
         : splitMergedBubbleIfNeeded(box, rawText, bgType, readingOrder, srcImgData, imgW, imgH).map((part) => ({
             ...part,
             mask: null
           }));
       for (const part of parts) {
-        items.push({ b, rawText: part.text, bgType, seedBox, box: part.box, bg, mask: part.mask || null });
+        items.push({
+          b,
+          rawText: part.text,
+          bgType,
+          seedBox,
+          box: part.box,
+          bg,
+          mask: part.mask || null,
+          useEllipseOverride,
+          softEdge
+        });
       }
     }
 
@@ -1604,28 +2352,46 @@
       } else if (eraseMask || mask) {
         drawMaskSolidBubble(ctx, eraseMask || mask, bg.r, bg.g, bg.b, bg.luma);
       } else {
-        drawCleanSolidBubble(ctx, box.x, box.y, box.w, box.h, bg.r, bg.g, bg.b, bg.luma, isManga);
+        const useEllipse =
+          typeof item.useEllipseOverride === "boolean" ? item.useEllipseOverride : isManga;
+        drawCleanSolidBubble(ctx, box.x, box.y, box.w, box.h, bg.r, bg.g, bg.b, bg.luma, useEllipse, Boolean(item.softEdge));
       }
     }
+
+    // Auto-detect dense narrow-bubble 4-koma (Yonkoma) pages even when comicType is still set to "manga"
+    const narrowBubbleCount = items.filter((it) => it.box.w <= imgW * 0.16 && it.box.h >= it.box.w * 1.15).length;
+    const is4KomaPage = is4KomaExplicit || (isManga && items.length >= 10 && narrowBubbleCount >= 4);
+    // Keep text crisp & legible while STRICTLY staying inside each speech bubble (no oversized pills covering faces!)
+    const pcMinSize = is4KomaPage ? Math.max(12, Math.min(16, Math.round(imgW * 0.0135))) : null;
 
     // PASS 2A: Compute initial text fit for every item using its disjoint textMask (if partitioned)
     for (const item of items) {
       const { b, rawText, bgType, box } = item;
       const activeMask = item.textMask || item.mask || null;
-      const spec = pickFontSpec(b, settings);
+      const spec = { ...pickFontSpec(b, settings) };
+      if (is4KomaPage) {
+        spec.lineHeightRatio = Math.min(spec.lineHeightRatio, 1.15);
+      }
       const displayText = spec.uppercase || b.uppercase ? rawText.toLocaleUpperCase("vi-VN") : rawText;
       const isEmphasis = b.style === "skill" || b.style === "action" || bgType === "action_overlay";
-      const isOvalManga = isManga && bgType === "solid_bubble" && !activeMask;
-      const padX = isOvalManga
-        ? Math.max(3, box.w * 0.07)
-        : bgType === "solid_bubble"
-          ? Math.max(2, box.w * 0.04)
-          : Math.max(2, box.w * 0.025);
-      const padY = isOvalManga
-        ? Math.max(3, box.h * 0.08)
-        : bgType === "solid_bubble"
-          ? Math.max(2, box.h * 0.04)
-          : Math.max(2, box.h * 0.025);
+      const isOvalManga =
+        typeof item.useEllipseOverride === "boolean"
+          ? item.useEllipseOverride && !activeMask
+          : isManga && bgType === "solid_bubble" && !activeMask;
+      const padX = is4KomaPage
+        ? Math.max(2, box.w * 0.025)
+        : isOvalManga
+          ? Math.max(3, box.w * 0.07)
+          : bgType === "solid_bubble"
+            ? Math.max(2, box.w * 0.04)
+            : Math.max(2, box.w * 0.025);
+      const padY = is4KomaPage
+        ? Math.max(2, box.h * 0.025)
+        : isOvalManga
+          ? Math.max(3, box.h * 0.08)
+          : bgType === "solid_bubble"
+            ? Math.max(2, box.h * 0.04)
+            : Math.max(2, box.h * 0.025);
       const maxW = Math.max(20, box.w - padX * 2);
       const maxH = Math.max(18, box.h - padY * 2);
 
@@ -1641,7 +2407,9 @@
         imgW,
         isEmphasis,
         isOvalManga,
-        activeMask
+        activeMask,
+        null,
+        pcMinSize
       );
     }
 

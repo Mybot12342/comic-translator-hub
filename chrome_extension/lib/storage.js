@@ -964,7 +964,7 @@ export function updateSeriesMeta(seriesTitle, patch = {}) {
     const existing = seriesLibrary[seriesTitle];
     if (!existing) return seriesLibrary;
 
-    const validTypes = new Set(["manga", "manhwa", "manhua", "comic"]);
+    const validTypes = new Set(["manga", "4koma", "manhwa", "manhua", "comic"]);
     if (patch.comicType && validTypes.has(String(patch.comicType).toLowerCase())) {
       existing.comicType = String(patch.comicType).toLowerCase();
     }

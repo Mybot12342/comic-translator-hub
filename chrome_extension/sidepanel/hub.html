@@ -12,7 +12,7 @@
       <img src="../assets/icons/icon48.png" alt="Logo" />
       <div>
         <h1>COMIC TRANSLATOR HUB</h1>
-        <span class="subtitle">v3.0.6 • Gemma 4 &amp; Gemini miễn phí xoay vòng</span>
+        <span class="subtitle">v3.0.7 • Gemma 4 &amp; Gemini miễn phí xoay vòng</span>
       </div>
     </div>
     <div id="quota-box" class="quota-box">
@@ -38,6 +38,7 @@
         <label style="margin-top:0;">Loại truyện</label>
         <select id="quick-comic-type">
           <option value="manga">Manga (Nhật)</option>
+          <option value="4koma">Manga 4-koma (Yonkoma — phóng to chữ)</option>
           <option value="manhwa">Manhwa (Hàn)</option>
           <option value="manhua">Manhua (Trung)</option>
           <option value="comic">Comic (Âu Mỹ)</option>
@@ -47,7 +48,7 @@
         <label style="margin-top:0;">Thể loại (chọn nhiều, tối đa 5) — <span id="quick-genre-summary" style="color:#93c5fd;"></span></label>
         <div id="quick-genre-chips" class="genre-chip-grid"></div>
       </div>
-      <button id="btn-scan-all" class="btn btn-primary full">⚡ 1. Dịch toàn truyện (3 luồng riêng • 3 AI chính)</button>
+      <button id="btn-scan-all" class="btn btn-primary full">⚡ 1. Dịch toàn truyện (3–4 luồng AI chính • 1-tile siêu tốc)</button>
       <div class="btn-row">
         <button id="btn-scroll-mode" class="btn">⌖ 2. Dịch từng khung</button>
         <button id="btn-toggle" class="btn">Gốc ↔ Dịch (Alt+T)</button>
@@ -60,7 +61,7 @@
     <section id="pipeline-section" class="section pipeline-box" style="display:none;">
       <h2>Sáu bước xử lý</h2>
       <div id="pipeline-steps"></div>
-      <div class="hint" style="margin-top:6px;margin-bottom:0;">Tải &amp; nén ảnh sẵn (5 luồng), sau đó chạy 3 luồng riêng ghim 1-1 trên 3 model chính (26B, 31B, 3.5-flash-lite • ưu tiên trang đang xem trước) — nhanh ~80–105s/chương, giữ nguyên chống 429/503 &amp; tự tiếp tục trang còn thiếu từ cache.</div>
+      <div class="hint" style="margin-top:6px;margin-bottom:0;">Tải &amp; nén ảnh 1-tile Vision (≤ 768px = 258 tok ảnh), sau đó chạy tối đa <b>4 luồng riêng</b> (3 model chính + 3.1-flash-lite nếu bật) với nhịp chống 429 TPM (Gemma 4: 5.2s, Flash Lite: 4.1s) — 30 trang chỉ ~45–70s, không chạm trần 16K TPM.</div>
     </section>
 
     <section class="section">

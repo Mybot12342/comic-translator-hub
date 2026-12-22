@@ -685,7 +685,7 @@
    * Compact & group consecutive Manhwa/Manhua slices (up to 6 slices, <= 1480px tall -> strictly <= 2 Vision tiles!)
    * Cuts token cost by >50% (from ~100k down to ~35k–48k on 161-slice chapters) with exact coordinate remapping.
    */
-  function buildCompactedManhwaBundles(items, { targetWidth = 480, maxCompactH = 1100, maxSlices = 3 } = {}) {
+  function buildCompactedManhwaBundles(items, { targetWidth = 400, maxCompactH = 768, maxSlices = 4 } = {}) {
     const bundles = [];
     let cur = [];
     let curCompactH = 0;
@@ -841,6 +841,222 @@
   }
 
   /**
+   * Conservative detector for smooth no-text Manhwa transition/sky/gradient slices (0 tokens, 0 RPD).
+   * Returns true ONLY when bright bubble pixels < 1.2% AND sharp horizontal contrast edges < 1.5%.
+   */
+  function isLikelyNoTextArtSlice(im) {
+    try {
+      const sw = 96;
+      const natW = Math.max(1, im?.naturalWidth || im?.width || 800);
+      const natH = Math.max(1, im?.naturalHeight || im?.height || 1000);
+      const sh = Math.max(16, Math.min(128, Math.round((natH / natW) * sw)));
+      const c = document.createElement("canvas");
+      c.width = sw;
+      c.height = sh;
+      const ctx = c.getContext("2d", { willReadFrequently: true });
+      ctx.drawImage(im, 0, 0, sw, sh);
+      const data = ctx.getImageData(0, 0, sw, sh).data;
+      const total = sw * sh;
+      let brightCount = 0;
+      let edgeCount = 0;
+      for (let y = 0; y < sh; y++) {
+        let prevL = 0;
+        const rowOff = y * sw * 4;
+        for (let x = 0; x < sw; x++) {
+          const i = rowOff + x * 4;
+          const l = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+          if (l >= 215) brightCount++;
+          if (x > 0 && Math.abs(l - prevL) >= 90) edgeCount++;
+          prevL = l;
+        }
+      }
+      return brightCount / total < 0.012 && edgeCount / total < 0.015;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Detect the white vertical center gutter splitting a 2-column 4-koma (Yonkoma) page.
+   * Returns pixel X on the original image (0 if page is a cover or not 2-column).
+   */
+  function find4KomaCenterGutter(im) {
+    try {
+      const natW = Math.max(1, im?.naturalWidth || im?.width || 0);
+      const natH = Math.max(1, im?.naturalHeight || im?.height || 0);
+      if (!natW || !natH) return 0;
+      const sw = 160;
+      const sh = Math.max(40, Math.min(240, Math.round((natH / natW) * sw)));
+      const c = document.createElement("canvas");
+      c.width = sw;
+      c.height = sh;
+      const ctx = c.getContext("2d", { willReadFrequently: true });
+      ctx.drawImage(im, 0, 0, sw, sh);
+      const data = ctx.getImageData(0, 0, sw, sh).data;
+
+      const xStart = Math.floor(sw * 0.42);
+      const xEnd = Math.ceil(sw * 0.58);
+      const yStart = Math.floor(sh * 0.08);
+      const yEnd = Math.ceil(sh * 0.92);
+      const mid = sw / 2;
+
+      let bestX = 0;
+      let bestRatio = 0;
+      for (let x = xStart; x <= xEnd; x++) {
+        let white = 0;
+        let total = 0;
+        for (let y = yStart; y < yEnd; y++) {
+          const i = (y * sw + x) * 4;
+          const l = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+          total++;
+          if (l >= 235) white++;
+        }
+        const ratio = total ? white / total : 0;
+        if (
+          ratio > bestRatio + 0.01 ||
+          (Math.abs(ratio - bestRatio) <= 0.01 && Math.abs(x - mid) < Math.abs(bestX - mid))
+        ) {
+          bestRatio = ratio;
+          bestX = x;
+        }
+      }
+      return bestRatio >= 0.72 ? Math.round((bestX / sw) * natW) : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * Split a 2-column 4-koma page into Right Column (1->4) and Left Column (1->4),
+   * translate each column separately at 2x horizontal clarity, and remap box_2d back to full-page 0..1000.
+   * Returns null if no clear vertical center gutter is found (cover/non-2-column page).
+   */
+  async function translate4KomaTwoColumns({
+    p,
+    it,
+    pageIndex,
+    totalPages,
+    prevContext,
+    preferredModel,
+    workerSlots
+  }) {
+    const im = it.im;
+    const natW = Math.max(1, im?.naturalWidth || im?.width || 0);
+    const natH = Math.max(1, im?.naturalHeight || im?.height || 0);
+    const splitX = find4KomaCenterGutter(im);
+    if (!splitX) return null;
+
+    const cropColumn = (sx, sw) => {
+      const scale = Math.min(1, 540 / Math.max(1, sw), 1080 / Math.max(1, natH));
+      const dw = Math.max(1, Math.round(sw * scale));
+      const dh = Math.max(1, Math.round(natH * scale));
+      const c = document.createElement("canvas");
+      c.width = dw;
+      c.height = dh;
+      c.getContext("2d").drawImage(im, sx, 0, sw, natH, 0, 0, dw, dh);
+      return c.toDataURL("image/jpeg", 0.65);
+    };
+
+    const cols = [
+      { key: "R", sx: splitX, sw: Math.max(1, natW - splitX) },
+      { key: "L", sx: 0, sw: Math.max(1, splitX) }
+    ];
+
+    const merged = [];
+    let runningCtx = prevContext || "";
+    let latestQuota = state.quota;
+    let lastUsedModel = preferredModel || "";
+    let fastModeUsed = false;
+    let translatedChaptersCount = 0;
+
+    for (let ci = 0; ci < cols.length; ci++) {
+      if (state.cancelRequested) break;
+      const col = cols[ci];
+      const colDataUrl = cropColumn(col.sx, col.sw);
+      const colModel =
+        ci === 0
+          ? preferredModel
+          : (Array.isArray(workerSlots) && workerSlots.length > 1
+              ? workerSlots[(workerSlots.indexOf(preferredModel) + 1) % workerSlots.length]
+              : preferredModel);
+
+      const r = await sendBg({
+        type: "TRANSLATE_PAGE",
+        imageUrl: "",
+        inlineDataUrl: colDataUrl,
+        pageTitle: document.title,
+        pageUrl: window.location.href,
+        pageIndex,
+        totalPages,
+        prevContext: runningCtx,
+        bypassCache: true,
+        preferredModel: colModel
+      });
+
+      if (r.limitReached) {
+        return { limitReached: true, quota: r.quota };
+      }
+
+      latestQuota = r.quota;
+      lastUsedModel = r.usedModel || colModel || lastUsedModel;
+      if (r.fastModeUsed) fastModeUsed = true;
+      if (typeof r.translatedChaptersCount === "number") {
+        translatedChaptersCount = Math.max(translatedChaptersCount, r.translatedChaptersCount);
+      }
+      if (r.context_summary) runningCtx = r.context_summary;
+
+      for (const b of r.bubbles || []) {
+        if (!Array.isArray(b.box_2d) || b.box_2d.length !== 4) continue;
+        const [ymin, xmin, ymax, xmax] = b.box_2d;
+        const fullXmin = Math.max(0, Math.min(1000, Math.round(((col.sx + (xmin / 1000) * col.sw) / natW) * 1000)));
+        const fullXmax = Math.max(0, Math.min(1000, Math.round(((col.sx + (xmax / 1000) * col.sw) / natW) * 1000)));
+        if (fullXmax - fullXmin < 8) continue;
+        merged.push({
+          ...b,
+          id: `${col.key}_${b.id}`,
+          order: merged.length + 1,
+          box_2d: [ymin, fullXmin, ymax, fullXmax]
+        });
+      }
+    }
+
+    // Persist full-page cache (URL + dHash) so revisits load in 0 tokens!
+    if (p.url && !p.url.startsWith("blob:")) {
+      sendBg({
+        type: "SAVE_MANUAL_EDIT",
+        imageUrl: p.url,
+        pageUrl: window.location.href,
+        imageHash: it.imageHash || "",
+        imageAspect: it.imageAspect || 0,
+        bubbles: merged,
+        context_summary: runningCtx
+      }).catch(() => {});
+    } else if (it.imageHash) {
+      sendBg({
+        type: "SAVE_PAGE_HASH",
+        imageHash: it.imageHash,
+        imageAspect: it.imageAspect || 0,
+        pageUrl: window.location.href,
+        bubbles: merged,
+        context_summary: runningCtx
+      }).catch(() => {});
+    }
+
+    return {
+      fromCache: false,
+      bubbles: merged,
+      context_summary: runningCtx,
+      imageDataUrl: it.dataUrl,
+      imageHash: it.imageHash || "",
+      imageAspect: it.imageAspect || 0,
+      quota: latestQuota,
+      usedModel: lastUsedModel,
+      fastModeUsed,
+      translatedChaptersCount
+    };
+  }
+
+  /**
    * Detect whether a comic page is mostly grayscale (B&W manga) or strongly colored (e.g. Ko-fi credit banner).
    */
   function isColorPage(im) {
@@ -943,10 +1159,10 @@
   }
 
   /**
-   * Compress & resize image aligned to Google Vision 768x768 tiles (~258 tok/tile)
-   * while keeping speech-bubble text crisp and full-resolution display untouched.
+   * Compress & resize single pages strictly inside 1 Google Vision 768x768 tile (258 tok instead of 516!)
+   * while keeping double spreads at 840x768 (2 tiles) and full-resolution display untouched.
    */
-  function compressForAI(im, maxWidth = 584, quality = 0.58, maxHeight = 824) {
+  function compressForAI(im, maxWidth = 540, quality = 0.58, maxHeight = 768) {
     const srcW = im.naturalWidth || im.width;
     const srcH = im.naturalHeight || im.height;
     const isDoubleSpread = srcW > srcH * 1.15;
@@ -1145,14 +1361,14 @@
 
     const slicePoolRaw =
       Array.isArray(workerModels) && workerModels.length > 0
-        ? workerModels.slice(0, 3)
+        ? workerModels.slice(0, 4)
         : [preferredModel || state.settings.geminiModel || "gemma-4-26b-a4b-it"];
-    // Order fastest primary (flash-lite) first so Slice 1 appears in ~3-4s, then Gemma 4 models
+    // Order fastest high-quota (flash-lite) models first, then Gemma 4 models (up to 4 parallel workers)
     const sliceSlots = [
       ...slicePoolRaw.filter((m) => m.includes("flash-lite")),
       ...slicePoolRaw.filter((m) => !m.includes("flash-lite"))
-    ].slice(0, 3);
-    const sliceConcurrency = Math.min(3, Math.max(1, sliceSlots.length), totalActive);
+    ].slice(0, 4);
+    const sliceConcurrency = Math.min(4, Math.max(1, sliceSlots.length), totalActive);
     let doneSlices = 0;
     let renderChain = Promise.resolve();
 
@@ -1372,8 +1588,13 @@
       const mq = mqMap[m];
       return !mq || (!mq.isReached && !mq.isDailyLocked);
     });
-    // Use up to 3 healthy top models as the primary parallel pool; #4+ are automatic fallback only
-    const workerModels = (healthyOrdered.length ? healthyOrdered : orderedEnabled).slice(0, 3);
+    // Use top-3 healthy primary models + gemini-3.1-flash-lite (500 RPD, 250K TPM) when enabled & healthy (max 4 workers!)
+    // Never pull 20-RPD fallback models (Helium/Hydrogen/3.x Flash) into parallel workers.
+    const healthyPool = healthyOrdered.length ? healthyOrdered : orderedEnabled;
+    const workerModels = healthyPool.slice(0, 3);
+    if (healthyPool.includes("gemini-3.1-flash-lite") && !workerModels.includes("gemini-3.1-flash-lite")) {
+      workerModels.push("gemini-3.1-flash-lite");
+    }
 
     try {
       // STEP 2: Fetch images in parallel batches of 5
@@ -1388,12 +1609,16 @@
             const dataUrl = await getPageDataUrl(p.img, p.url);
             const im = await loadImageFromDataUrl(dataUrl);
             const isColor = isColorPage(im);
-            const isBlank = isBlankImage(im);
+            const isManhwaInput =
+              state.settings.comicType === "manhwa" || state.settings.comicType === "manhua";
+            const isBlank = isBlankImage(im) || (isManhwaInput && isLikelyNoTextArtSlice(im));
             const { hash: imageHash, aspect: imageAspect } = computeImageDHash(im);
             const aiDataUrl =
               isBlank || (mode === "long_strip" && im.naturalHeight > 2800 && im.naturalHeight / Math.max(1, im.naturalWidth) > 3.0)
                 ? ""
-                : compressForAI(im, 584, 0.58, 824);
+                : state.settings.comicType === "4koma"
+                  ? compressForAI(im, 768, 0.65, 1100)
+                  : compressForAI(im, 540, 0.58, 768);
             loadedItems[idx] = { p, idx, dataUrl, im, isColor, isBlank, aiDataUrl, imageHash, imageAspect };
           } catch (err) {
             logPageError(idx + 1, `Lỗi tải ảnh: ${err?.message || err}`);
@@ -1417,7 +1642,7 @@
 
       const validLoaded = loadedItems.filter(Boolean);
       // STRICTLY restrict B&W credit-skipping to Manga — full-color Manhwa/Manhua/Comic can start with white intro panels!
-      const isMangaComic = (state.settings.comicType || "manga") === "manga";
+      const isMangaComic = (state.settings.comicType || "manga") === "manga" || state.settings.comicType === "4koma";
       if (isMangaComic && state.settings.skipColorCreditInManga !== false && validLoaded.length >= 3) {
         const sampleCount = Math.min(8, validLoaded.length);
         let bwCount = 0;
@@ -1614,11 +1839,11 @@
       stepFilter.detail = `Cần dịch ${toTranslate.length} • Cache ${cachedCount}${hashTag} • Bỏ trang màu ${skippedCount}${blankNote}`;
 
       // STEP 4 & 5: 3 parallel workers pinned 1-to-1 to the 3 primary models (with smart vertical bundling for Manhwa/Manhua!)
-      const useManhwaStitching =
-        (mode === "long_strip" || state.settings.comicType === "manhwa" || state.settings.comicType === "manhua") &&
-        toTranslate.length >= 2;
+      const isManhwaType =
+        state.settings.comicType === "manhwa" || state.settings.comicType === "manhua";
+      const useManhwaStitching = isManhwaType && toTranslate.length >= 2;
       let workQueue = useManhwaStitching
-        ? buildCompactedManhwaBundles(toTranslate, { targetWidth: 480, maxCompactH: 1100, maxSlices: 3 })
+        ? buildCompactedManhwaBundles(toTranslate, { targetWidth: 400, maxCompactH: 768, maxSlices: 4 })
         : toTranslate.map((it) => ({ items: [it], compactedList: [], isBundled: false, isTallSingle: false }));
       const totalBundles = workQueue.length;
       const bundleHint = useManhwaStitching && totalBundles < toTranslate.length
@@ -1645,15 +1870,15 @@
         }
       }
 
-      // Put fastest primary (flash-lite) at Worker 0 so the visible page finishes in ~3-4s, followed by Gemma 4 models
+      // Put fastest high-quota (flash-lite) models first, then Gemma 4 models (up to 4 pinned workers — 0 TPM stalls!)
       const rawSlots = workerModels.length
-        ? workerModels.slice(0, 3)
+        ? workerModels.slice(0, 4)
         : ["gemma-4-26b-a4b-it", "gemma-4-31b-it", "gemini-3.5-flash-lite"];
       const workerSlots = [
         ...rawSlots.filter((m) => m.includes("flash-lite")),
         ...rawSlots.filter((m) => !m.includes("flash-lite"))
-      ].slice(0, 3);
-      const concurrency = Math.min(3, Math.max(1, workerSlots.length), workQueue.length);
+      ].slice(0, 4);
+      const concurrency = Math.min(4, Math.max(1, workerSlots.length), workQueue.length);
 
       const transWorkers = Array.from({ length: concurrency }, async (_, workerIdx) => {
         if (workerIdx > 0) {
@@ -1769,7 +1994,41 @@
                   emitPipeline(pipe);
                 }
                 resp = r;
-              } else if (mode === "long_strip") {
+              } else if (state.settings.comicType === "4koma") {
+                resp = await translate4KomaTwoColumns({
+                  p,
+                  it,
+                  pageIndex: it.idx + 1,
+                  totalPages: pages.length,
+                  prevContext: forwardContext,
+                  preferredModel,
+                  workerSlots
+                });
+                if (!resp) {
+                  const aiDataUrl = it.aiDataUrl || compressForAI(it.im, 768, 0.65, 1100);
+                  const r = await sendBg({
+                    type: "TRANSLATE_PAGE",
+                    imageUrl: p.url.startsWith("blob:") ? "" : p.url,
+                    inlineDataUrl: aiDataUrl,
+                    imageHash: it.imageHash || "",
+                    imageAspect: it.imageAspect || 0,
+                    pageTitle: document.title,
+                    pageUrl: window.location.href,
+                    pageIndex: it.idx + 1,
+                    totalPages: pages.length,
+                    prevContext: forwardContext,
+                    bypassCache,
+                    preferredModel
+                  });
+                  resp = { ...r, imageDataUrl: it.dataUrl };
+                }
+              } else if (
+                isManhwaType &&
+                mode === "long_strip" &&
+                it.im &&
+                it.im.naturalHeight > 2800 &&
+                it.im.naturalHeight / Math.max(1, it.im.naturalWidth) > 2.6
+              ) {
                 resp = await translateTallLongStripImage({
                   p,
                   rec,
@@ -1784,7 +2043,7 @@
                   imageAspect: it.imageAspect || 0
                 });
               } else {
-                const aiDataUrl = it.aiDataUrl || compressForAI(it.im, 584, 0.58, 824);
+                const aiDataUrl = it.aiDataUrl || compressForAI(it.im, 540, 0.58, 768);
                 const r = await sendBg({
                   type: "TRANSLATE_PAGE",
                   imageUrl: p.url.startsWith("blob:") ? "" : p.url,
@@ -2031,8 +2290,8 @@
   function calcVisionTokens(dstW, dstH, isBundle = false) {
     const tiles = Math.max(1, Math.ceil(Math.max(1, dstW) / 768) * Math.ceil(Math.max(1, dstH) / 768));
     const imageTok = tiles * 258;
-    const promptTok = 420; // compact prompt + glossary/context overhead
-    const outTok = isBundle ? 540 : 320;
+    const promptTok = 300; // lean prompt + glossary/context overhead
+    const outTok = isBundle ? 380 : 250;
     return imageTok + promptTok + outTok;
   }
 
@@ -2054,12 +2313,12 @@
     }
     const uncachedPages = uncachedDims.length;
     const isManhwaLong =
-      mode === "long_strip" || settings?.comicType === "manhwa" || settings?.comicType === "manhua";
+      settings?.comicType === "manhwa" || settings?.comicType === "manhua";
 
     if (isManhwaLong && uncachedDims.length >= 2) {
-      // Match buildCompactedManhwaBundles (dstW=480, ~0.62 gutter compaction, maxCompactH=1100 <= 2 Vision tiles, max 3 slices)
-      const targetW = 480;
-      const compactFactor = 0.62;
+      // Match buildCompactedManhwaBundles (dstW=400, ~0.60 gutter compaction, maxCompactH=768 STRICTLY 1 Vision tile, up to 3–4 slices!)
+      const targetW = 400;
+      const compactFactor = 0.60;
       let curCompactH = 0;
       let curCount = 0;
       const flushBundle = () => {
@@ -2085,7 +2344,7 @@
         }
         const scaledH = Math.round((d.h / Math.max(1, d.w)) * Math.min(targetW, d.w));
         const estCompactH = Math.max(12, Math.round(scaledH * compactFactor));
-        if (curCount > 0 && (curCount >= 3 || curCompactH + estCompactH > 1100)) {
+        if (curCount > 0 && (curCount >= 4 || curCompactH + estCompactH > 768)) {
           flushBundle();
         }
         curCompactH += estCompactH;
@@ -2093,10 +2352,16 @@
       }
       flushBundle();
     } else {
+      const is4Koma = settings?.comicType === "4koma";
       for (const d of uncachedDims) {
+        if (is4Koma) {
+          slicesTotal += 2;
+          totalEstTokens += 2 * calcVisionTokens(420, 1080, false);
+          continue;
+        }
         const isDoubleSpread = d.w > d.h * 1.15;
-        const capW = isDoubleSpread ? 840 : 584;
-        const capH = isDoubleSpread ? 768 : 824;
+        const capW = isDoubleSpread ? 840 : 540;
+        const capH = 768;
         const scale = Math.min(1, capW / Math.max(1, d.w), capH / Math.max(1, d.h));
         totalEstTokens += calcVisionTokens(d.w * scale, d.h * scale, false);
         slicesTotal++;
@@ -2179,6 +2444,7 @@
             <div style="margin-bottom:8px;">
               <select id="cth-cfm-type" class="cth-select" style="width:100%;margin-bottom:6px;">
                 <option value="manga">Manga (Nhật)</option>
+                <option value="4koma">Manga 4-koma (Yonkoma — phóng to chữ)</option>
                 <option value="manhwa">Manhwa (Hàn)</option>
                 <option value="manhua">Manhua (Trung)</option>
                 <option value="comic">Comic (Âu Mỹ)</option>
@@ -2236,7 +2502,7 @@
         const comicType = typeEl.value;
         const selectedGenres = chosenGenres.slice(0, 5);
         const defaultGenre = selectedGenres.join(", ");
-        const readingOrder = comicType === "manga" ? "RTL" : "LTR";
+        const readingOrder = comicType === "manga" || comicType === "4koma" ? "RTL" : "LTR";
         state.settings.comicType = comicType;
         state.settings.selectedGenres = selectedGenres;
         state.settings.defaultGenre = defaultGenre;
