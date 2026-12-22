@@ -181,7 +181,7 @@
    * + reverse-BFS hole filling (captures 100% of enclosed dark English letters & jagged scream-bubble corners
    * without touching outer black ink borders or leaking into white page margins).
    */
-  function detectFullWhiteBubbleMask(srcData, imgW, imgH, seedBox) {
+  function detectFullWhiteBubbleMask(srcData, imgW, imgH, seedBox, opts = {}) {
     const padX = Math.max(Math.round(seedBox.w * 1.6), 180);
     const padY = Math.max(Math.round(seedBox.h * 1.6), 200);
     const winX1 = Math.max(0, Math.floor(seedBox.x - padX));
@@ -193,7 +193,8 @@
     if (winW < 12 || winH < 12) return null;
 
     const totalImgArea = Math.max(1, imgW * imgH);
-    const maxAllowedArea = Math.floor(totalImgArea * 0.14);
+    const maxAreaRatio = Math.max(0.08, Number(opts.maxAreaRatio) || 0.14);
+    const maxAllowedArea = Math.floor(totalImgArea * maxAreaRatio);
 
     const rgbAt = (gx, gy) => {
       const idx = (gy * imgW + gx) * 4;
@@ -478,6 +479,7 @@
       const score = (darkInteriorPixels >= 12 ? 1000 : 0) + overlapRatio * 500 + Math.min(darkInteriorPixels, 600) * 0.4;
       if (score > bestScore) {
         bestScore = score;
+        const fillRatio = filledArea / Math.max(1, bw * bh);
         bestMask = {
           x: gx0,
           y: gy0,
@@ -487,6 +489,8 @@
           rowLeft,
           rowRight,
           filledArea,
+          fillRatio,
+          isRectangular: fillRatio >= 0.87,
           darkInteriorPixels,
           fillR,
           fillG,
@@ -1407,8 +1411,108 @@
    * keep the full union mask for Pass 1 erasure, but partition it into disjoint Voronoi
    * sub-masks (1 Lloyd refinement step + 3px gutter) so sibling texts NEVER collide!
    */
+  function findUnclaimedCavityByShape(srcData, imgW, imgH, anchorBox, expectRect, claimedItems) {
+    const cx = anchorBox.x + anchorBox.w / 2;
+    const cy = anchorBox.y + anchorBox.h / 2;
+    const stepX = Math.max(anchorBox.w * 0.95, imgW * 0.22);
+    const stepY = Math.max(anchorBox.h * 0.95, imgH * 0.22);
+    const probeW = Math.max(60, Math.round(anchorBox.w * 0.85));
+    const probeH = Math.max(50, Math.round(anchorBox.h * 0.85));
+    const dirs = [
+      [1, 1],
+      [0, 1],
+      [-1, 1],
+      [1, 0],
+      [-1, 0],
+      [1, -1],
+      [0, -1],
+      [-1, -1]
+    ];
+    let best = null;
+    let bestDist = Infinity;
+    for (const [dx, dy] of dirs) {
+      const px = Math.max(0, Math.min(imgW - probeW, Math.round(cx + dx * stepX - probeW / 2)));
+      const py = Math.max(0, Math.min(imgH - probeH, Math.round(cy + dy * stepY - probeH / 2)));
+      if (whiteRatioInRect(srcData, imgW, imgH, px, py, probeW, probeH) < 0.35) continue;
+      const cand = detectFullWhiteBubbleMask(
+        srcData,
+        imgW,
+        imgH,
+        { x: px, y: py, w: probeW, h: probeH },
+        { maxAreaRatio: expectRect ? 0.42 : 0.18 }
+      );
+      if (!cand) continue;
+      if (Number(cand.fillLuma || 0) < 200 || Number(cand.darkInteriorPixels || 0) < 18) continue;
+      if (Boolean(cand.isRectangular) !== Boolean(expectRect)) continue;
+      const overlapsClaimed = claimedItems.some((o) => o && !o.skipPass2 && o.mask && masksShareRegion(o.mask, cand));
+      if (overlapsClaimed) continue;
+      const dist = Math.hypot(cand.centroidX - cx, cand.centroidY - cy);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = cand;
+      }
+    }
+    return best;
+  }
+
+  function resolveShapeAndDuplicateCollisions(items, srcData, imgW, imgH) {
+    const normTxt = (t) => String(t || "").toLowerCase().replace(/[\s.,!?;:'"“”‘’…\-–—()\[\]]+/g, "");
+    for (let i = 0; i < items.length; i++) {
+      const a = items[i];
+      if (!a || a.skipPass2) continue;
+      for (let j = i + 1; j < items.length; j++) {
+        const b = items[j];
+        if (!b || b.skipPass2) continue;
+
+        const shareMask = a.mask && b.mask && masksShareRegion(a.mask, b.mask);
+        const ox = Math.min(a.box.x + a.box.w, b.box.x + b.box.w) - Math.max(a.box.x, b.box.x);
+        const oy = Math.min(a.box.y + a.box.h, b.box.y + b.box.h) - Math.max(a.box.y, b.box.y);
+        const interArea = Math.max(0, ox) * Math.max(0, oy);
+        const minBoxArea = Math.max(1, Math.min(a.box.w * a.box.h, b.box.w * b.box.h));
+        const heavyOverlap = shareMask || interArea >= minBoxArea * 0.40;
+        if (!heavyOverlap) continue;
+
+        // 1. Suppress duplicate overlapping content with identical normalized text
+        const na = normTxt(a.rawText);
+        const nb = normTxt(b.rawText);
+        if (na && nb && na === nb) {
+          b.skipPass1 = true;
+          b.skipPass2 = true;
+          continue;
+        }
+
+        // 2. Shape mismatch colliding on the same cavity: keep the matching item and snap displaced item to its real cavity
+        const isRectA = a.bgType === "narration_box";
+        const isRectB = b.bgType === "narration_box";
+        if (isRectA !== isRectB && (a.bgType === "solid_bubble" || b.bgType === "solid_bubble")) {
+          const sharedMask = a.mask || b.mask;
+          if (!sharedMask) continue;
+          const cavityIsRect = Boolean(sharedMask.isRectangular);
+          const keeper = isRectA === cavityIsRect ? a : b;
+          const displaced = keeper === a ? b : a;
+          const expectRect = displaced.bgType === "narration_box";
+          const snap = findUnclaimedCavityByShape(
+            srcData,
+            imgW,
+            imgH,
+            keeper.box,
+            expectRect,
+            items.filter((it) => it !== displaced)
+          );
+          if (snap) {
+            displaced.mask = snap;
+            displaced.box = { x: snap.x, y: snap.y, w: snap.w, h: snap.h };
+            displaced.bg = { r: snap.fillR, g: snap.fillG, b: snap.fillB, luma: snap.fillLuma };
+            displaced.useEllipseOverride = !expectRect;
+            displaced.softEdge = false;
+          }
+        }
+      }
+    }
+  }
+
   function partitionSharedMasks(items) {
-    const maskItems = items.filter((it) => it.mask);
+    const maskItems = items.filter((it) => it.mask && !it.skipPass2);
     for (const it of maskItems) {
       it.textMask = it.mask;
       it.eraseMask = it.mask;
@@ -1964,11 +2068,13 @@
   /**
    * Resolve overlapping/touching boxes before rendering so bubbles never eat into each other.
    */
-  function deoverlapBoxes(items) {
+  function deoverlapBoxes(items, imgW = Infinity, imgH = Infinity) {
     const gap = 3;
     for (let pass = 0; pass < 2; pass++) {
       for (let i = 0; i < items.length; i++) {
+        if (items[i].skipPass2) continue;
         for (let j = i + 1; j < items.length; j++) {
+          if (items[j].skipPass2) continue;
           // Independent BFS masks have exact non-rectangular shapes -> never clip their bounding boxes unless they share mask pixels
           const hasMaskI = Boolean(items[i].mask);
           const hasMaskJ = Boolean(items[j].mask);
@@ -1989,15 +2095,36 @@
           const fracY = oy / Math.max(1, Math.min(a.h, b.h));
 
           // When ONLY ONE item has a BFS mask, never mutate the masked item's box (Pass 2C draws using textMask!)
-          // -> push/shrink ONLY the non-mask item outside the masked item's box.
+          // -> place movable cleanly outside fixed (picks closest valid side even when movable starts completely inside fixed).
           if (hasMaskI !== hasMaskJ) {
             const fixed = hasMaskI ? a : b;
             const movable = hasMaskI ? b : a;
-            const fcx = hasMaskI ? acx : bcx;
-            const fcy = hasMaskI ? acy : bcy;
             const mcx = hasMaskI ? bcx : acx;
             const mcy = hasMaskI ? bcy : acy;
-            if (fracX <= fracY) {
+            const maxW = Number.isFinite(imgW) ? imgW : Infinity;
+            const maxH = Number.isFinite(imgH) ? imgH : Infinity;
+            const candPlacements = [
+              { x: fixed.x - gap - movable.w, y: movable.y, w: movable.w, h: movable.h },
+              { x: fixed.x + fixed.w + gap, y: movable.y, w: movable.w, h: movable.h },
+              { x: movable.x, y: fixed.y - gap - movable.h, w: movable.w, h: movable.h },
+              { x: movable.x, y: fixed.y + fixed.h + gap, w: movable.w, h: movable.h }
+            ].filter(
+              (c) => c.x >= 0 && c.y >= 0 && c.x + c.w <= maxW && c.y + c.h <= maxH
+            );
+            if (candPlacements.length > 0) {
+              let bestP = candPlacements[0];
+              let bestD = Infinity;
+              for (const c of candPlacements) {
+                const d = Math.hypot(c.x + c.w / 2 - mcx, c.y + c.h / 2 - mcy);
+                if (d < bestD) {
+                  bestD = d;
+                  bestP = c;
+                }
+              }
+              movable.x = bestP.x;
+              movable.y = bestP.y;
+            } else if (fracX <= fracY) {
+              const fcx = hasMaskI ? acx : bcx;
               if (mcx < fcx) {
                 movable.w = Math.max(24, fixed.x - gap - movable.x);
               } else {
@@ -2006,6 +2133,7 @@
                 movable.x = newX;
               }
             } else {
+              const fcy = hasMaskI ? acy : bcy;
               if (mcy < fcy) {
                 movable.h = Math.max(20, fixed.y - gap - movable.y);
               } else {
@@ -2483,6 +2611,25 @@
             softEdge = Boolean(shoutMask.softEdge);
           }
         }
+      } else if (bgType === "narration_box") {
+        // Expand white narration boxes via full BFS (higher 42% area cap for large webtoon boxes!)
+        useEllipseOverride = false;
+        const roughBg = sampleBorderColor(srcCtx, rawX, rawY, rawW, rawH, imgW, imgH);
+        const seedWhiteRatio = whiteRatioInRect(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH);
+        if (roughBg.luma >= 135 || seedWhiteRatio >= 0.25) {
+          mask = detectFullWhiteBubbleMask(srcImgData, imgW, imgH, seedBox, { maxAreaRatio: 0.42 });
+          if (mask) {
+            box = { x: mask.x, y: mask.y, w: mask.w, h: mask.h };
+          } else if (seedWhiteRatio >= 0.45) {
+            const openBox = detectOpenTextClusterBox(srcImgData, imgW, imgH, seedBox);
+            if (openBox) {
+              box = { x: openBox.x, y: openBox.y, w: openBox.w, h: openBox.h };
+              useEllipseOverride = false;
+              softEdge = false;
+              skipSplit = true;
+            }
+          }
+        }
       }
 
       // Snap left/right-shifted spiky black-aura edge bubbles into their adjacent unclaimed white cavity
@@ -2522,11 +2669,14 @@
       }
     }
 
+    // Resolve shape mismatches (narration_box vs oval solid_bubble) & suppress duplicate overlapping text
+    resolveShapeAndDuplicateCollisions(items, srcImgData, imgW, imgH);
+
     // Split any connected multi-lobe masks into disjoint Voronoi text sub-masks (3px gutter, Lloyd-centered)
     partitionSharedMasks(items);
 
     // Resolve overlapping/touching non-mask boxes before drawing so bubbles never eat into each other
-    deoverlapBoxes(items);
+    deoverlapBoxes(items, imgW, imgH);
 
     // PASS 1: Draw ALL bubble cleanup backgrounds/masks first (skip duplicate union-mask redraws)
     for (const item of items) {
@@ -2534,14 +2684,14 @@
       const { bgType, box, bg, mask, eraseMask } = item;
       if (bgType === "action_overlay") {
         cleanActionOverlay(ctx, srcCanvas, box.x, box.y, box.w, box.h, bg);
+      } else if (eraseMask || mask) {
+        drawMaskSolidBubble(ctx, eraseMask || mask, bg.r, bg.g, bg.b, bg.luma);
       } else if (bgType === "narration_box") {
         ctx.save();
         drawRoundedRect(ctx, box.x, box.y, box.w, box.h, 3);
         ctx.fillStyle = `rgb(${bg.r},${bg.g},${bg.b})`;
         ctx.fill();
         ctx.restore();
-      } else if (eraseMask || mask) {
-        drawMaskSolidBubble(ctx, eraseMask || mask, bg.r, bg.g, bg.b, bg.luma);
       } else {
         const useEllipse =
           typeof item.useEllipseOverride === "boolean" ? item.useEllipseOverride : isManga;
@@ -2557,6 +2707,7 @@
 
     // PASS 2A: Compute initial text fit for every item using its disjoint textMask (if partitioned)
     for (const item of items) {
+      if (item.skipPass2) continue;
       const { b, rawText, bgType, box } = item;
       const activeMask = item.textMask || item.mask || null;
       const spec = { ...pickFontSpec(b, settings) };
@@ -2643,6 +2794,7 @@
 
     // PASS 2C: Render ALL Vietnamese text on top
     for (const item of items) {
+      if (item.skipPass2) continue;
       const { b, rawText, bgType, box, bg, fitted } = item;
       const { spec, isOvalManga, activeMask } = item._renderMeta;
 

@@ -156,6 +156,79 @@ const COMIC_PRONOUN_ANCHORS = {
   comic: "Âu Mỹ: tự nhiên, ngắn gọn, hiện đại"
 };
 
+const MANGA_TRANSLATION_SKILL = `Bạn là biên dịch viên MANGA (truyện tranh Nhật Bản, mọi thể loại, gồm cả 4-koma) sang tiếng Việt tự nhiên, sát nghĩa và vừa khít bóng thoại.
+
+1. THÍCH ỨNG VĂN PHONG THEO THỂ LOẠI (ưu tiên Hồ sơ truyện/[TONE], nếu chưa có thì suy từ nét vẽ & ngữ cảnh trang):
+- Hành động / Shonen / Thể thao: nhiệt huyết, câu gọn giàu nhịp độ, từ ngữ bốc và dứt khoát.
+- Fantasy / Isekai / Cổ trang Nhật: giữ đúng danh xưng, cấp bậc, thuật ngữ thế giới (guild, phép, chiêu thức); cân bằng Hán-Việt hoặc thuần Việt nhất quán theo GLOSSARY.
+- Hài hước / Đời thường (Slice of Life): khẩu ngữ trẻ trung, linh hoạt, giữ đúng nhịp cà khịa/tấu hài.
+- Tình cảm / Shoujo / Học đường: mềm mại, tinh tế, giữ sắc thái ngại ngùng/trêu chọc qua trợ từ tự nhiên.
+- Kinh dị / Trinh thám / Seinen: giọng lạnh, sắc, căng thẳng hoặc lý trí; giữ nguyên sự úp mở, tránh giải thích thừa.
+- Sci-fi / Mecha: gọn, chính xác, thuật ngữ kỹ thuật nhất quán.
+
+2. ĐỌC BỐI CẢNH, VIỀN BÓNG THOẠI & BIỂU CẢM:
+- Bầu dục/tròn trơn: nói bình thường.
+- Bóng nối đôi, ba: giữ nhịp ngắt bằng "..." giữa 2-3 bóng.
+- Đuôi quay vào trong: thoại ngoài khung, giữ trung tính nếu chưa rõ người nói.
+- Viền nét đứt: thì thầm, giọng nhẹ/kín đáo.
+- Đám mây/chấm tròn: suy nghĩ nội tâm hoặc nói vui vẻ.
+- Gợn sóng/tan chảy/méo: sợ hãi, hoảng loạn, u ám, buồn bã hoặc suy yếu.
+- Gai nhỏ: khó chịu/gắt nhẹ; gai dày/bùng nổ: hét, giận dữ hoặc kịch tính.
+- Vuông cứng: nghiêm nghị, lạnh, robot hoặc học thuật.
+- Đuôi ziczac: giọng qua loa/điện thoại/radio.
+- Nền đen chữ trắng: u ám, rùng rợn, tà ác/nguyền rủa.
+- Kết hợp ký hiệu cạnh đầu (!, !?, gân giận #, mồ hôi, vạch đen |||, thở phì) để chốt sắc thái.
+
+3. VĂN PHONG THEO 5 TÌNH HUỐNG:
+- Nói chuyện bình thường: khẩu ngữ Việt tự nhiên, gọn; giữ đúng xưng hô và sắc thái kính ngữ Nhật (-san/-kun/-chan/-sama/-senpai) theo GLOSSARY/Hồ sơ truyện.
+- Đánh nhau / đối đầu: câu cực ngắn, dứt khoát, động từ mạnh (vd: "Né mau!", "Chậm quá!", "Lên đi!").
+- Suy nghĩ / nội tâm: nhịp chậm, độc thoại tự nhiên ("Khoan đã...", "Không thể nào...", "Chẳng lẽ...").
+- Tiếng hét / gào thét: bùng nổ đúng cảm xúc (sợ/giận/đau), viết hoa hoặc kéo nhẹ nguyên âm tối đa 3–4 ký tự, dùng ! hoặc ?! (vd: "KHÔNGGG!", "CHẾT ĐI!", "CÁI GÌ?!").
+- Tung chiêu / tên kỹ năng: oai, súc tích, nhất quán tuyệt đối theo GLOSSARY (ưu tiên Hán-Việt ngắn gọn hoặc tên gốc tùy phong cách bộ truyện).
+
+4. QUY TẮC RIÊNG KHI GẶP TRANG 4-KOMA (4 ô dọc):
+- Đọc cột phải trước → cột trái sau; mỗi cột từ ô trên xuống ô dưới (1→2→3→4), không trộn thoại giữa 2 cột.
+- Câu chốt (punchline) ô 4 phải gọn, bất ngờ, giữ nguyên chất hài; chữ nền/ghi chú nhỏ dịch cực ngắn để vừa khung hẹp.
+
+5. ĐẦU RA:
+- Không tự bịa ý, không thêm giải thích hay markdown ngoài JSON.
+- Giữ nguyên định dạng JSON mà extension yêu cầu.`;
+
+const MANHWA_TRANSLATION_SKILL = `Bạn là biên dịch viên MANHWA (truyện tranh màu Hàn Quốc / webtoon, đọc trái → phải, trên → dưới, mọi thể loại) sang tiếng Việt tự nhiên, sát nghĩa và khớp bóng thoại.
+
+1. QUY TRÌNH ĐỌC 2 BƯỚC (BÓNG THOẠI TRƯỚC → MÔI TRƯỜNG SAU):
+- Bước 1: Định vị chính xác toàn bộ bong bóng thoại, hộp dẫn chuyện, bảng hệ thống (System Window) và chữ nổi/SFX có nghĩa trong ảnh. Tuyệt đối KHÔNG tả cảnh hay trả lời "không có nội dung".
+- Bước 2: Sau khi xác định vùng chữ, đối chiếu biểu cảm khuôn mặt, ánh sáng/màu sắc, hành động, đạo cụ và môi trường xung quanh bóng thoại để chọn từ vựng, giọng điệu và thuật ngữ chuẩn ngữ cảnh (vd: công trình/kiến trúc/điền trang/thuế, hầm ngục/chiến đấu, quý tộc/cung đình, võ lâm/murim, tình cảm/đời thường...).
+
+2. NHẬN DIỆN CẢM XÚC QUA MÀU SẮC & HÌNH DẠNG BÓNG (WEBTOON MÀU):
+- Bóng trắng tròn/bầu dục: thoại thường, khẩu ngữ tự nhiên.
+- Bóng hồng nhạt / màu pastel / viền hoa / nét lung linh: ngại ngùng, rung động, ngọt ngào hoặc trêu chọc tình cảm.
+- Bóng đen / viền đậm / nền đỏ-tối: uy áp, sát ý, ác nhân, ghen tuông, giận dữ hoặc tấu hài biến dạng cực lố.
+- Bóng gai nhọn / nổ: hét, sốc, đánh nhau, tung chiêu (câu cực ngắn, dứt khoát, dùng !/?!).
+- Bóng mờ / viền nét đứt / bán trong suốt / gradient: suy nghĩ nội tâm, thì thầm, hồi ức hoặc nỗi buồn/ngập ngừng.
+- Hộp chữ nhật phát sáng (xanh/vàng/tím/đen): bảng Hệ thống/thông báo/chỉ số — dịch súc tích, chuẩn thuật ngữ game/trạng thái.
+- Chữ nổi không viền trên nền màu: SFX, lẩm bẩm hoặc câu cà khịa nhanh.
+
+3. THÍCH ỨNG THỂ LOẠI & NGỮ KHÍ HÀN:
+- Phân biệt rõ kính ngữ (존댓말: ạ, ngài, tôi, anh/chị, thưa...) và thân mật (반말: tao/mày, cậu/tớ, anh/em, ngươi/ta) theo quan hệ nhân vật & GLOSSARY.
+- Lãng mạn / Tình cảm (Romance / Drama): giọng mềm mại, tinh tế, giàu cảm xúc ngầm; chú trọng bước chuyển xưng hô khi quan hệ thân hơn (tôi/cô → anh/em, cậu/tớ); giữ sự ngập ngừng ("...", trợ từ nhé/đấy/à/đâu), nét trêu ghẹo/ngượng ngùng hoặc đau lòng tự nhiên — tránh sến cứng hay dịch máy móc.
+- Hài hước / Xây dựng / Kinh doanh / Phá cách: khẩu ngữ trẻ trung, lầy lội đúng nhịp cà khịa & biểu cảm lố; thuật ngữ kinh tế/kỹ thuật/lãnh địa tự nhiên, dễ hiểu.
+- Hành động / Hunter / Hồi quy: nhịp nhanh, dứt khoát; tên kỹ năng, hạng/cấp bậc nhất quán theo GLOSSARY.
+- Fantasy / Quý tộc / Rofan: trang nhã, chuẩn danh xưng (Công tước, Bá tước, Lãnh chúa, Tiểu thư...), mềm mại tinh tế trong cảnh tình cảm.
+- Murim / Võ lâm: ưu tiên Hán-Việt chuẩn, sắc sảo (bổn tọa, tiền bối, đại hiệp, nội công, chiêu thức).
+- Đời thường / Học đường / Hiện đại: tự nhiên như khẩu ngữ Việt, lược từ đệm thừa.
+
+4. VĂN PHONG 5 TÌNH HUỐNG:
+- Bình thường: gọn, tự nhiên, vừa bóng thoại.
+- Đánh nhau: câu ngắn, động từ mạnh ("Né mau!", "Chậm quá!", "Chết này!").
+- Suy nghĩ: độc thoại mềm/gọn ("Khoan đã...", "Không ổn rồi...", "Chẳng lẽ...").
+- Tiếng hét: bùng nổ vừa phải (viết hoa/kéo nguyên âm tối đa 3–4 ký tự, vd: "KHÔNGGG!", "CÁI GÌ?!").
+- Tung chiêu / System: oai, súc tích, nhất quán tuyệt đối theo GLOSSARY.
+
+5. ĐẦU RA:
+- Không tự bịa ý, không thêm giải thích hay markdown ngoài JSON.
+- Giữ nguyên định dạng JSON mà extension yêu cầu.`;
+
 function buildAutoScanPrompt({
   comicType,
   genre,
@@ -188,10 +261,11 @@ function buildAutoScanPrompt({
   const cleanWorld = String(worldSummary || "").trim().slice(0, 260);
   const cleanProfile = String(seriesProfile || "").trim().slice(0, 220);
   const orderLabel = readingOrder === "RTL" ? "R→L" : "L→R";
+  const isMangaSkillActive = typeKey === "manga" || typeKey === "4koma";
   const yonkomaRule = singleColumn4Koma
-    ? `\nẢnh này là 1 cột dọc 4-koma gồm 4 khung (đọc từ trên xuống dưới, khung 1 đến khung 4). Dịch ĐẦY ĐỦ mọi bong bóng thoại trong cột; giữ mỗi bong bóng hẹp/kéo dài là 1 phần tử riêng trong "b", tuyệt đối không bỏ sót hoặc gộp 2 bóng thành 1.`
-    : typeKey === "4koma" || (!fastMode && typeKey === "manga")
-      ? `\nNếu trang là manga 4-koma (Yonkoma) gồm 2 cột dọc song song (thường 4 khung bằng nhau mỗi cột): BẮT BUỘC đọc hết toàn bộ 4 khung cột PHẢI từ trên xuống dưới trước (khung 1 đến khung 4), sau đó mới đọc tiếp 4 khung cột TRÁI từ trên xuống dưới. Tuyệt đối KHÔNG đọc ngang qua lại giữa hai cột.\nGiữ mỗi bóng thoại hẹp/kéo dài theo chiều dọc hoặc tràn ra ngoài viền khung tranh là 1 phần tử riêng trong "b", dịch súc tích để vừa gọn bề ngang hẹp.`
+    ? `\nẢnh này là 1 cột dọc 4-koma gồm 4 khung (1→4 từ trên xuống). Dịch đủ mọi bong bóng; giữ mỗi bóng hẹp là 1 phần tử riêng trong "b", không bỏ sót/gộp.`
+    : isMangaSkillActive && typeKey === "4koma"
+      ? `\nÁp dụng mục 4 (4-koma); giữ mỗi bóng thoại hẹp/kéo dài là 1 phần tử riêng trong "b", dịch gọn.`
       : "";
 
   const dedupeProfileParts = (parts) => {
@@ -245,7 +319,7 @@ function buildAutoScanPrompt({
     return `Dịch nhanh ${typeKey} (${orderLabel}, p${pageIndex}/${totalPages}) sang TIẾNG VIỆT sát nghĩa (${pronounHint}; cấm giữ chữ gốc).
 Hồ sơ bộ:${profileLine}. Từ điển:${glossaryLines || "nhất quán"}.${extraBlock}
 Nối từ gạch nối cuối dòng. CHỈ dịch thoại chính trong bong bóng/khung dẫn truyện rõ ràng; BỎ QUA chữ siêu nhỏ ngoài bóng/chibi nền, SFX (HUH?!, SHOCK, yay!, VRRR), dấu câu lẻ, credit/Ko-fi & chữ Nhật rác.
-r=[y1,x1,y2,x2] (0..1000) ôm trọn LÒNG TRẮNG từng bong bóng; KHÔNG bỏ sót bất kỳ bong bóng trắng lớn nào; 2 bong bóng đứng sát nhau (dù chung 1 câu) PHẢI tách thành 2 phần tử riêng đúng tọa độ r, tuyệt đối không dồn 2 bóng vào 1 ô (thứ tự ${orderLabel}).${yonkomaRule}
+r=[y1,x1,y2,x2] (0..1000) ôm trọn LÒNG TRẮNG từng bong bóng; KHÔNG bỏ sót bất kỳ bong bóng trắng lớn nào; 2 bong bóng đứng sát nhau (dù chung 1 câu) PHẢI tách thành 2 phần tử riêng đúng tọa độ r, tuyệt đối không dồn 2 bóng vào 1 ô (thứ tự ${orderLabel}). Hộp chữ nhật (g:"n") và bóng bầu dục (g:"s") là 2 vùng riêng, tuyệt đối không đặt trùng tọa độ r lên nhau.${yonkomaRule}
 s:d|a|k|n. g:s(bóng trắng kín)|o(nền tối không viền)|n(khung vuông).
 ${fastOutputRule}`;
   }
@@ -254,7 +328,7 @@ ${fastOutputRule}`;
   return `Dịch ${typeKey} (${genre}, ${orderLabel}, p${pageIndex}/${totalPages}) sang TIẾNG VIỆT sát nghĩa, súc tích (${pronounHint}; cấm giữ chữ gốc).
 Bối cảnh:${contextBlock}. Từ điển:${glossaryLines || "nhất quán"}.${extraBlock}
 Nối từ gạch nối cuối dòng (SUBTE-RRÁNEOS→SUBTERRÁNEOS). CHỈ dịch thoại chính trong bong bóng/khung dẫn truyện rõ ràng; BỎ QUA chữ siêu nhỏ ngoài bóng/chibi nền, SFX (HUH?!, SHOCK, yay!, VRRR), dấu câu lẻ, credit/Ko-fi & chữ Nhật rác.
-r=[y1,x1,y2,x2] (0..1000) ôm trọn LÒNG TRẮNG từng bong bóng; KHÔNG bỏ sót bất kỳ bong bóng trắng lớn nào; 2 bong bóng đứng sát nhau (dù chung 1 câu) PHẢI tách thành 2 phần tử riêng đúng tọa độ r, tuyệt đối không dồn 2 bóng vào 1 ô (thứ tự ${orderLabel}).${yonkomaRule}
+r=[y1,x1,y2,x2] (0..1000) ôm trọn LÒNG TRẮNG từng bong bóng; KHÔNG bỏ sót bất kỳ bong bóng trắng lớn nào; 2 bong bóng đứng sát nhau (dù chung 1 câu) PHẢI tách thành 2 phần tử riêng đúng tọa độ r, tuyệt đối không dồn 2 bóng vào 1 ô (thứ tự ${orderLabel}). Hộp chữ nhật (g:"n") và bóng bầu dục (g:"s") là 2 vùng riêng, tuyệt đối không đặt trùng tọa độ r lên nhau.${yonkomaRule}
 s:d(thoại)|a(hét)|k(chiêu)|n(dẫn). g:s(bóng trắng kín)|o(nền tối không viền)|n(khung vuông).
 JSON duy nhất (dùng ' trong câu; "u" chỉ ghi tên riêng mới): {"b":[{"r":[y1,x1,y2,x2],"s":"d","g":"s","t":"..."}],"c":"diễn biến ≤12 từ","u":[["Gốc","Việt"]]}`;
 }
@@ -370,11 +444,19 @@ export async function translateComicImage({
         styleExamples
       });
 
+  const effectiveComicType = String(comicType || settings.comicType || "manga").toLowerCase();
+  const systemInstruction =
+    effectiveComicType === "manga" || effectiveComicType === "4koma"
+      ? MANGA_TRANSLATION_SKILL
+      : effectiveComicType === "manhwa" || effectiveComicType === "long_strip"
+        ? MANHWA_TRANSLATION_SKILL
+        : "";
+
   let result;
   if (settings.provider === "openai") {
-    result = await callOpenAI(settings, prompt, mimeType, base64Data, onRawUsage, onRequestAttempt);
+    result = await callOpenAI(settings, prompt, mimeType, base64Data, onRawUsage, onRequestAttempt, systemInstruction);
   } else {
-    result = await callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel, exhaustedModels, singleBubble, onRawUsage, onRequestAttempt, fastMode);
+    result = await callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel, exhaustedModels, singleBubble, onRawUsage, onRequestAttempt, fastMode, systemInstruction);
   }
 
   const parsed = extractJson(result.rawText);
@@ -423,6 +505,18 @@ export async function translateComicImage({
   const finalBubbles = normalizeBubbles(parsed.b || parsed.bubbles).filter(
     (b) => !/^[\s.…!?؟¡¿,\-~—–·•]+$/.test(String(b.text_vi || ""))
   );
+  if (finalBubbles.length > 0 && settings.provider !== "openai") {
+    await repairUntranslatedEnglishBubbles({
+      settings,
+      bubbles: finalBubbles,
+      comicType: effectiveComicType,
+      glossary: glossary || [],
+      pronounRules,
+      exhaustedModels,
+      onRawUsage,
+      onRequestAttempt
+    });
+  }
   console.debug(
     "[CTH] Page",
     pageIndex,
@@ -635,7 +729,7 @@ function parseRetrySeconds(rawText, retryAfterHeader = "") {
   return 65;
 }
 
-async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel = "", exhaustedModels = new Set(), singleBubble = false, onRawUsage = null, onRequestAttempt = null, fastMode = false) {
+async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel = "", exhaustedModels = new Set(), singleBubble = false, onRawUsage = null, onRequestAttempt = null, fastMode = false, systemInstruction = "") {
   await hydrateModelCapabilities();
   const apiKey = (settings.geminiApiKey || "").trim();
   if (!apiKey) {
@@ -677,7 +771,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     try {
       await paceModelRequest(apiKey, model, fastMode);
       recordModelRequest(apiKey, model);
-      const res = await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt, new Set(), fastMode);
+      const res = await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt, new Set(), fastMode, systemInstruction);
       return {
         ...res,
         attemptDurationMs: Date.now() - startedAt,
@@ -753,7 +847,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
       try {
         await paceModelRequest(apiKey, cand, fastMode);
         recordModelRequest(apiKey, cand);
-        const res = await callGeminiSingle(apiKey, cand, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt, new Set(), fastMode);
+        const res = await callGeminiSingle(apiKey, cand, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt, new Set(), fastMode, systemInstruction);
         return {
           ...res,
           attemptDurationMs: Date.now() - startedAt,
@@ -805,6 +899,7 @@ const CAPS_CACHE_VERSION = 3;
 const _modelThinkingMode = new Map();
 const _noMediaResModels = new Set();
 const _noJsonMimeModels = new Set();
+const _noSystemInstructionModels = new Set();
 let _capsHydrated = false;
 
 async function hydrateModelCapabilities() {
@@ -826,6 +921,9 @@ async function hydrateModelCapabilities() {
         if (Array.isArray(modelCapabilitiesCache.noJsonMime)) {
           for (const m of modelCapabilitiesCache.noJsonMime) _noJsonMimeModels.add(m);
         }
+        if (Array.isArray(modelCapabilitiesCache.noSystemInstruction)) {
+          for (const m of modelCapabilitiesCache.noSystemInstruction) _noSystemInstructionModels.add(m);
+        }
       } else {
         persistModelCapabilities();
       }
@@ -843,7 +941,8 @@ function persistModelCapabilities() {
           version: CAPS_CACHE_VERSION,
           thinkingMode: Object.fromEntries(_modelThinkingMode.entries()),
           noMediaRes: Array.from(_noMediaResModels),
-          noJsonMime: Array.from(_noJsonMimeModels)
+          noJsonMime: Array.from(_noJsonMimeModels),
+          noSystemInstruction: Array.from(_noSystemInstructionModels)
         }
       }).catch(() => {});
     }
@@ -862,7 +961,8 @@ async function callGeminiSingle(
   onRawUsage = null,
   onRequestAttempt = null,
   retriedCaps = new Set(),
-  fastMode = false
+  fastMode = false,
+  systemInstruction = ""
 ) {
   if (!base64Data || typeof base64Data !== "string") {
     throw new TranslationError("Dữ liệu ảnh trống, bỏ qua để tránh lỗi 400.");
@@ -875,6 +975,9 @@ async function callGeminiSingle(
   const thinkMode = _modelThinkingMode.get(model) || "level_minimal";
   const useMediaRes = !isGemma && !_noMediaResModels.has(model);
   const useJsonMime = !_noJsonMimeModels.has(model);
+  const hasSystemInst = Boolean(systemInstruction && typeof systemInstruction === "string");
+  const useSystemInstField = hasSystemInst && !_noSystemInstructionModels.has(model);
+  const effectivePrompt = hasSystemInst && !useSystemInstField ? `${systemInstruction}\n\n${prompt}` : prompt;
 
   const generationConfig = {
     temperature: 0.2,
@@ -890,7 +993,12 @@ async function callGeminiSingle(
     generationConfig.thinkingConfig = { thinkingBudget: 0 };
   }
   if (useMediaRes) {
-    generationConfig.mediaResolution = singleBubble || fastMode ? "MEDIA_RESOLUTION_LOW" : "MEDIA_RESOLUTION_MEDIUM";
+    // Keep MEDIA_RESOLUTION_MEDIUM on Manhwa/Long Strip bundles even in Fast Mode so white-gutter bubbles are never skipped
+    const isManhwaSkill = systemInstruction === MANHWA_TRANSLATION_SKILL;
+    generationConfig.mediaResolution =
+      singleBubble || (fastMode && !isManhwaSkill)
+        ? "MEDIA_RESOLUTION_LOW"
+        : "MEDIA_RESOLUTION_MEDIUM";
   }
 
   // Adequate timeout (38s Gemma 4 / 25s Gemini / 16s single bubble) avoids aborting live requests into fake 503s
@@ -918,10 +1026,11 @@ async function callGeminiSingle(
       headers: { "Content-Type": "application/json" },
       signal: controller.signal,
       body: JSON.stringify({
+        ...(useSystemInstField ? { systemInstruction: { parts: [{ text: systemInstruction }] } } : {}),
         contents: [
           {
             parts: [
-              { text: prompt },
+              { text: effectivePrompt },
               { inline_data: { mime_type: safeMime, data: base64Data } }
             ]
           }
@@ -957,12 +1066,23 @@ async function callGeminiSingle(
     }
 
     // 2. Targeted, once-only capability downgrades ONLY when response text explicitly cites that field
+    if (
+      useSystemInstField &&
+      !retriedCaps.has("systemInstruction") &&
+      /systemInstruction|system_instruction|Developer instruction|system role/i.test(text)
+    ) {
+      _noSystemInstructionModels.add(model);
+      persistModelCapabilities();
+      const nextCaps = new Set(retriedCaps);
+      nextCaps.add("systemInstruction");
+      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt, nextCaps, fastMode, systemInstruction);
+    }
     if (useMediaRes && !retriedCaps.has("mediaResolution") && /mediaResolution|media_resolution/i.test(text)) {
       _noMediaResModels.add(model);
       persistModelCapabilities();
       const nextCaps = new Set(retriedCaps);
       nextCaps.add("mediaResolution");
-      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt, nextCaps, fastMode);
+      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt, nextCaps, fastMode, systemInstruction);
     }
     if (
       thinkMode === "level_minimal" &&
@@ -973,7 +1093,7 @@ async function callGeminiSingle(
       persistModelCapabilities();
       const nextCaps = new Set(retriedCaps);
       nextCaps.add("thinkingLevel");
-      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt, nextCaps, fastMode);
+      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt, nextCaps, fastMode, systemInstruction);
     }
     if (
       thinkMode === "budget_zero" &&
@@ -984,7 +1104,7 @@ async function callGeminiSingle(
       persistModelCapabilities();
       const nextCaps = new Set(retriedCaps);
       nextCaps.add("thinkingBudget");
-      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt, nextCaps, fastMode);
+      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt, nextCaps, fastMode, systemInstruction);
     }
     if (
       useJsonMime &&
@@ -995,7 +1115,7 @@ async function callGeminiSingle(
       persistModelCapabilities();
       const nextCaps = new Set(retriedCaps);
       nextCaps.add("responseMimeType");
-      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt, nextCaps, fastMode);
+      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt, nextCaps, fastMode, systemInstruction);
     }
 
     const badReqErr = new TranslationError(`Model ${model} từ chối yêu cầu (${res.status}): ${text.slice(0, 240)}`);
@@ -1126,7 +1246,7 @@ async function callGeminiSingle(
   };
 }
 
-async function callOpenAI(settings, prompt, mimeType, base64Data, onRawUsage = null, onRequestAttempt = null) {
+async function callOpenAI(settings, prompt, mimeType, base64Data, onRawUsage = null, onRequestAttempt = null, systemInstruction = "") {
   const apiKey = (settings.openaiApiKey || "").trim();
   if (!apiKey) {
     throw new TranslationError("Chưa nhập OpenAI API Key trong Cài đặt.");
@@ -1151,6 +1271,7 @@ async function callOpenAI(settings, prompt, mimeType, base64Data, onRawUsage = n
       model,
       temperature: 0.25,
       messages: [
+        ...(systemInstruction ? [{ role: "system", content: systemInstruction }] : []),
         {
           role: "user",
           content: [
@@ -1513,4 +1634,69 @@ CHỈ trả JSON: {"worldSummary":"...","pronounRules":["..."],"styleExamples":[
     tokensUsed: result.tokensUsed || 0,
     usageMeta: result.usageMeta || null
   };
+}
+
+const VI_DIACRITIC_RE = /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i;
+const EN_COMMON_WORD_RE = /\b(the|you|your|you'll|you're|i'm|i've|we|we're|they|this|that|what|want|have|has|had|will|would|could|should|just|but|if|for|from|with|then|now|all|are|is|was|were|not|don't|didn't|can't|won't|take|make|know|think|look|see|go|come|get|like|still|better|responsibility|please|sorry|thank|wait|stop|really|actually|maybe|never|always|nothing|something|everyone|someone|anything|everything|because|before|after|about|again|here|there|where|when|why|how|very|much|more|full|lines|guess|hurt|need|must|only|been|being|doing|going|coming)\b/i;
+
+function isUntranslatedEnglish(text) {
+  const s = String(text || "").trim();
+  if (!s || VI_DIACRITIC_RE.test(s)) return false;
+  const words = s.match(/[A-Za-z]+(?:'[A-Za-z]+)?/g) || [];
+  if (words.length < 2) return false;
+  if (words.length === 2 && s.replace(/[^A-Za-z]/g, "").length < 10) return false;
+  return EN_COMMON_WORD_RE.test(s);
+}
+
+/**
+ * Fast text-only fallback pass (0 image tokens) to translate any bubble where the vision model
+ * accidentally echoed raw English instead of Vietnamese. Zero cost when all bubbles are translated.
+ */
+async function repairUntranslatedEnglishBubbles({
+  settings,
+  bubbles,
+  comicType = "manga",
+  glossary = [],
+  pronounRules = [],
+  exhaustedModels = new Set(),
+  onRawUsage = null,
+  onRequestAttempt = null
+}) {
+  const badIndices = [];
+  for (let i = 0; i < bubbles.length; i++) {
+    if (isUntranslatedEnglish(bubbles[i]?.text_vi)) {
+      badIndices.push(i);
+    }
+  }
+  if (!badIndices.length) return 0;
+
+  const lines = badIndices.map((idx, n) => `${n + 1}. ${String(bubbles[idx].text_vi).trim()}`).join("\n");
+  const terms = selectTopGlossary(glossary, 15).map((g) => `${g.source}=${g.target}`).join(",");
+  const pRules = Array.isArray(pronounRules)
+    ? pronounRules.map((r) => String(r || "").trim()).filter(Boolean).slice(0, 6).join("; ")
+    : "";
+  const prompt = `Dịch các câu thoại ${comicType} tiếng Anh sau sang TIẾNG VIỆT tự nhiên, súc tích, đúng sắc thái (cấm giữ tiếng Anh gốc):
+${pRules ? `Xưng hô: ${pRules}\n` : ""}${terms ? `Từ điển: ${terms}\n` : ""}${lines}
+CHỈ trả JSON đúng ${badIndices.length} phần tử: {"t":["bản dịch 1",...]}`;
+
+  try {
+    const res = await callGeminiTextOnly(settings, prompt, exhaustedModels, onRawUsage, onRequestAttempt);
+    const parsed = extractJson(res.rawText);
+    const arr = Array.isArray(parsed?.t) ? parsed.t : [];
+    let fixed = 0;
+    for (let n = 0; n < badIndices.length; n++) {
+      const nextVi = String(arr[n] || "").trim();
+      if (nextVi && !isUntranslatedEnglish(nextVi)) {
+        bubbles[badIndices[n]].text_vi = nextVi;
+        fixed++;
+      }
+    }
+    if (fixed > 0) {
+      console.debug(`[CTH] Auto-repaired ${fixed}/${badIndices.length} untranslated English bubble(s) via text-only pass.`);
+    }
+    return fixed;
+  } catch (err) {
+    console.warn("[CTH] repairUntranslatedEnglishBubbles skipped:", err?.message || err);
+    return 0;
+  }
 }
