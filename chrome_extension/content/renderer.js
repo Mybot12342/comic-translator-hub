@@ -194,15 +194,19 @@
 
     const totalImgArea = Math.max(1, imgW * imgH);
     const maxAllowedArea = Math.floor(totalImgArea * 0.14);
-    const maxWinEdgeHits = Math.max(40, Math.round((winW + winH) * 0.12));
-    const maxImgEdgeHits = Math.max(25, Math.round(Math.min(imgW, imgH) * 0.06));
 
-    const lumaAt = (gx, gy) => {
+    const rgbAt = (gx, gy) => {
       const idx = (gy * imgW + gx) * 4;
-      return 0.299 * srcData[idx] + 0.587 * srcData[idx + 1] + 0.114 * srcData[idx + 2];
+      const r = srcData[idx];
+      const g = srcData[idx + 1];
+      const b = srcData[idx + 2];
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+      const spread = Math.max(r, g, b) - Math.min(r, g, b);
+      return { r, g, b, luma, spread };
     };
 
     // 1. Sample 7x7 grid inside seedBox (nudged +10% in case AI box sits right on edge)
+    // Accepts both white bubbles (luma >= 210) and uniform grey/tinted solid bubbles (135 <= luma < 210, low chroma spread)
     const expX = seedBox.w * 0.10;
     const expY = seedBox.h * 0.10;
     const sx1 = Math.max(winX1 + 1, Math.floor(seedBox.x - expX));
@@ -217,10 +221,10 @@
       const gy = Math.round(sy1 + ((sy2 - sy1) * (gyi + 0.5)) / 7);
       for (let gxi = 0; gxi < 7; gxi++) {
         const gx = Math.round(sx1 + ((sx2 - sx1) * (gxi + 0.5)) / 7);
-        const l = lumaAt(gx, gy);
-        if (l >= 220) {
+        const px = rgbAt(gx, gy);
+        if (px.luma >= 135 && px.spread <= 32) {
           const dist = Math.hypot(gx - seedCx, gy - seedCy);
-          candidates.push({ gx, gy, l, dist });
+          candidates.push({ gx, gy, l: px.luma, dist });
         }
       }
     }
@@ -239,6 +243,15 @@
       const startIdx = sly * winW + slx;
       if (triedGlobal[startIdx]) continue;
 
+      const isWhiteMode = cand.l >= 210;
+      const matchesTone = (gx, gy) => {
+        const px = rgbAt(gx, gy);
+        if (isWhiteMode) {
+          return px.luma >= 180;
+        }
+        return Math.abs(px.luma - cand.l) <= 26 && px.spread <= 34;
+      };
+
       const compMask = new Uint8Array(winW * winH);
       let head = 0;
       let tail = 0;
@@ -251,8 +264,15 @@
       let maxLx = slx;
       let minLy = sly;
       let maxLy = sly;
-      let winEdgeHits = 0;
-      let imgEdgeHits = 0;
+      // Track edge hits PER SIDE so a bubble clipped cleanly at 1 panel/image edge (e.g. top edge) is NOT rejected as a leak
+      let hitL = 0;
+      let hitR = 0;
+      let hitT = 0;
+      let hitB = 0;
+      let imgHitL = 0;
+      let imgHitR = 0;
+      let imgHitT = 0;
+      let imgHitB = 0;
       let leaked = false;
 
       while (head < tail) {
@@ -267,10 +287,33 @@
         if (ly < minLy) minLy = ly;
         if (ly > maxLy) maxLy = ly;
 
-        if (lx === 0 || lx === winW - 1 || ly === 0 || ly === winH - 1) winEdgeHits++;
-        if (gx === 0 || gx === imgW - 1 || gy === 0 || gy === imgH - 1) imgEdgeHits++;
+        if (lx === 0) hitL++;
+        if (lx === winW - 1) hitR++;
+        if (ly === 0) hitT++;
+        if (ly === winH - 1) hitB++;
+        if (gx === 0) imgHitL++;
+        if (gx === imgW - 1) imgHitR++;
+        if (gy === 0) imgHitT++;
+        if (gy === imgH - 1) imgHitB++;
 
-        if (area > maxAllowedArea || winEdgeHits > maxWinEdgeHits || imgEdgeHits > maxImgEdgeHits) {
+        const winSidesTouched =
+          (hitL > 12 ? 1 : 0) +
+          (hitR > 12 ? 1 : 0) +
+          (hitT > 12 ? 1 : 0) +
+          (hitB > 12 ? 1 : 0);
+
+        if (
+          area > maxAllowedArea ||
+          winSidesTouched >= 2 ||
+          hitL > winH * 0.55 ||
+          hitR > winH * 0.55 ||
+          hitT > winW * 0.55 ||
+          hitB > winW * 0.55 ||
+          imgHitL > imgH * 0.40 ||
+          imgHitR > imgH * 0.40 ||
+          imgHitT > imgW * 0.45 ||
+          imgHitB > imgW * 0.45
+        ) {
           leaked = true;
           break;
         }
@@ -278,7 +321,7 @@
         // 4-way neighbors
         if (lx > 0) {
           const ni = cur - 1;
-          if (!compMask[ni] && lumaAt(gx - 1, gy) >= 180) {
+          if (!compMask[ni] && matchesTone(gx - 1, gy)) {
             compMask[ni] = 1;
             triedGlobal[ni] = 1;
             bfsQueue[tail++] = ni;
@@ -286,7 +329,7 @@
         }
         if (lx + 1 < winW) {
           const ni = cur + 1;
-          if (!compMask[ni] && lumaAt(gx + 1, gy) >= 180) {
+          if (!compMask[ni] && matchesTone(gx + 1, gy)) {
             compMask[ni] = 1;
             triedGlobal[ni] = 1;
             bfsQueue[tail++] = ni;
@@ -294,7 +337,7 @@
         }
         if (ly > 0) {
           const ni = cur - winW;
-          if (!compMask[ni] && lumaAt(gx, gy - 1) >= 180) {
+          if (!compMask[ni] && matchesTone(gx, gy - 1)) {
             compMask[ni] = 1;
             triedGlobal[ni] = 1;
             bfsQueue[tail++] = ni;
@@ -302,7 +345,7 @@
         }
         if (ly + 1 < winH) {
           const ni = cur + winW;
-          if (!compMask[ni] && lumaAt(gx, gy + 1) >= 180) {
+          if (!compMask[ni] && matchesTone(gx, gy + 1)) {
             compMask[ni] = 1;
             triedGlobal[ni] = 1;
             bfsQueue[tail++] = ni;
@@ -426,6 +469,11 @@
       }
 
       const overlapRatio = seedOverlap / Math.max(1, seedBox.w * seedBox.h);
+      const candIdx = (cand.y * imgW + cand.x) * 4;
+      const fillR = srcData[candIdx];
+      const fillG = srcData[candIdx + 1];
+      const fillB = srcData[candIdx + 2];
+      const fillLuma = cand.l;
       // Strongly reward closed bubbles that contain enclosed dark text strokes & overlap the AI box
       const score = (darkInteriorPixels >= 12 ? 1000 : 0) + overlapRatio * 500 + Math.min(darkInteriorPixels, 600) * 0.4;
       if (score > bestScore) {
@@ -440,6 +488,10 @@
           rowRight,
           filledArea,
           darkInteriorPixels,
+          fillR,
+          fillG,
+          fillB,
+          fillLuma,
           centroidX: gx0 + sumX / Math.max(1, filledArea),
           centroidY: gy0 + sumY / Math.max(1, filledArea)
         };
@@ -475,6 +527,264 @@
     }
     octx.putImageData(imgData, 0, 0);
     ctx.drawImage(off, mask.x, mask.y);
+  }
+
+  function masksShareRegion(m1, m2) {
+    if (!m1 || !m2) return false;
+    const x1 = Math.max(m1.x, m2.x);
+    const y1 = Math.max(m1.y, m2.y);
+    const x2 = Math.min(m1.x + m1.w, m2.x + m2.w);
+    const y2 = Math.min(m1.y + m1.h, m2.y + m2.h);
+    if (x2 <= x1 || y2 <= y1) return false;
+    let shared = 0;
+    for (let gy = y1; gy < y2; gy += 2) {
+      const r1 = (gy - m1.y) * m1.w;
+      const r2 = (gy - m2.y) * m2.w;
+      for (let gx = x1; gx < x2; gx += 2) {
+        if (m1.filledMask[r1 + (gx - m1.x)] === 1 && m2.filledMask[r2 + (gx - m2.x)] === 1) {
+          shared++;
+        }
+      }
+    }
+    return shared * 4 >= Math.min(m1.filledArea, m2.filledArea) * 0.30;
+  }
+
+  function buildSubMaskFromPixels(unionMask, memberTest) {
+    const uw = unionMask.w;
+    const uh = unionMask.h;
+    const fm = unionMask.filledMask;
+    let minRx = uw;
+    let maxRx = -1;
+    let minRy = uh;
+    let maxRy = -1;
+
+    for (let ry = 0; ry < uh; ry++) {
+      const gy = unionMask.y + ry;
+      const rowOff = ry * uw;
+      for (let rx = 0; rx < uw; rx++) {
+        if (fm[rowOff + rx] === 1 && memberTest(unionMask.x + rx, gy)) {
+          if (rx < minRx) minRx = rx;
+          if (rx > maxRx) maxRx = rx;
+          if (ry < minRy) minRy = ry;
+          if (ry > maxRy) maxRy = ry;
+        }
+      }
+    }
+    if (maxRx < minRx || maxRy < minRy) return null;
+
+    const bw = maxRx - minRx + 1;
+    const bh = maxRy - minRy + 1;
+    const subMask = new Uint8Array(bw * bh);
+    const rowLeft = new Int32Array(bh);
+    const rowRight = new Int32Array(bh);
+    let filledArea = 0;
+    let sumX = 0;
+    let sumY = 0;
+
+    for (let sy = 0; sy < bh; sy++) {
+      const ry = minRy + sy;
+      const gy = unionMask.y + ry;
+      const rowOff = ry * uw;
+      let bestL = -1;
+      let bestR = -1;
+      let curL = -1;
+      for (let sx = 0; sx < bw; sx++) {
+        const rx = minRx + sx;
+        const inside = fm[rowOff + rx] === 1 && memberTest(unionMask.x + rx, gy);
+        if (inside) {
+          subMask[sy * bw + sx] = 1;
+          filledArea++;
+          sumX += sx;
+          sumY += sy;
+          if (curL === -1) curL = sx;
+        } else if (curL !== -1) {
+          if (sx - 1 - curL > bestR - bestL) {
+            bestL = curL;
+            bestR = sx - 1;
+          }
+          curL = -1;
+        }
+      }
+      if (curL !== -1 && bw - 1 - curL > bestR - bestL) {
+        bestL = curL;
+        bestR = bw - 1;
+      }
+      rowLeft[sy] = bestL;
+      rowRight[sy] = bestR;
+    }
+
+    if (filledArea < 120) return null;
+    const gx0 = unionMask.x + minRx;
+    const gy0 = unionMask.y + minRy;
+    return {
+      x: gx0,
+      y: gy0,
+      w: bw,
+      h: bh,
+      filledMask: subMask,
+      rowLeft,
+      rowRight,
+      filledArea,
+      centroidX: gx0 + sumX / filledArea,
+      centroidY: gy0 + sumY / filledArea
+    };
+  }
+
+  /**
+   * When 2+ dialogue boxes BFS into the SAME connected multi-lobe speech bubble,
+   * keep the full union mask for Pass 1 erasure, but partition it into disjoint Voronoi
+   * sub-masks (1 Lloyd refinement step + 3px gutter) so sibling texts NEVER collide!
+   */
+  function partitionSharedMasks(items) {
+    const maskItems = items.filter((it) => it.mask);
+    for (const it of maskItems) {
+      it.textMask = it.mask;
+      it.eraseMask = it.mask;
+      it.skipPass1 = false;
+      it.groupId = null;
+    }
+    if (maskItems.length < 2) return;
+
+    const visited = new Set();
+    let nextGroupId = 1;
+
+    for (let i = 0; i < maskItems.length; i++) {
+      if (visited.has(i)) continue;
+      const cluster = [i];
+      visited.add(i);
+      let head = 0;
+      while (head < cluster.length) {
+        const cur = cluster[head++];
+        for (let j = 0; j < maskItems.length; j++) {
+          if (visited.has(j)) continue;
+          if (masksShareRegion(maskItems[cur].mask, maskItems[j].mask)) {
+            visited.add(j);
+            cluster.push(j);
+          }
+        }
+      }
+      if (cluster.length < 2) continue;
+
+      const groupId = nextGroupId++;
+      const members = cluster.map((idx) => maskItems[idx]);
+      // Pick the largest mask as the shared erasure mask (drawn once in Pass 1)
+      let unionMask = members[0].mask;
+      for (const m of members) {
+        if (m.mask.filledArea > unionMask.filledArea) unionMask = m.mask;
+      }
+      members.forEach((m, mi) => {
+        m.groupId = groupId;
+        m.eraseMask = unionMask;
+        m.skipPass1 = mi > 0;
+      });
+
+      // Initialize Voronoi anchors at each member's original AI seedBox center
+      const seedCenters = members.map((m) => ({
+        x: m.seedBox.x + m.seedBox.w / 2,
+        y: m.seedBox.y + m.seedBox.h / 2
+      }));
+      const anchors = seedCenters.map((c) => ({ x: c.x, y: c.y }));
+
+      // If two seed centers collapsed nearly on top of each other, nudge them apart along the longer axis
+      const useX = unionMask.w >= unionMask.h;
+      for (let a = 0; a < anchors.length; a++) {
+        for (let b = a + 1; b < anchors.length; b++) {
+          if (Math.hypot(anchors[a].x - anchors[b].x, anchors[a].y - anchors[b].y) < 12) {
+            const delta = (useX ? unionMask.w : unionMask.h) * 0.25;
+            if (useX) {
+              anchors[a].x -= delta;
+              anchors[b].x += delta;
+            } else {
+              anchors[a].y -= delta;
+              anchors[b].y += delta;
+            }
+          }
+        }
+      }
+
+      const uw = unionMask.w;
+      const uh = unionMask.h;
+      const fm = unionMask.filledMask;
+      const kCount = members.length;
+
+      // Pass A: Voronoi assignment + 1 Lloyd relaxation step (blend 70% centroid + 30% original seed)
+      const sumX = new Float64Array(kCount);
+      const sumY = new Float64Array(kCount);
+      const counts = new Int32Array(kCount);
+      for (let ry = 0; ry < uh; ry++) {
+        const gy = unionMask.y + ry;
+        const rowOff = ry * uw;
+        for (let rx = 0; rx < uw; rx++) {
+          if (fm[rowOff + rx] !== 1) continue;
+          const gx = unionMask.x + rx;
+          let bestK = 0;
+          let bestD2 = Infinity;
+          for (let k = 0; k < kCount; k++) {
+            const dx = gx - anchors[k].x;
+            const dy = gy - anchors[k].y;
+            const d2 = dx * dx + dy * dy;
+            if (d2 < bestD2) {
+              bestD2 = d2;
+              bestK = k;
+            }
+          }
+          sumX[bestK] += gx;
+          sumY[bestK] += gy;
+          counts[bestK]++;
+        }
+      }
+      for (let k = 0; k < kCount; k++) {
+        if (counts[k] > 0) {
+          const cx = sumX[k] / counts[k];
+          const cy = sumY[k] / counts[k];
+          anchors[k].x = cx * 0.7 + seedCenters[k].x * 0.3;
+          anchors[k].y = cy * 0.7 + seedCenters[k].y * 0.3;
+        }
+      }
+
+      // Pass B: Final disjoint sub-mask owner map with a 3px neutral gutter between sibling lobes
+      const owner = new Int16Array(uw * uh);
+      owner.fill(-1);
+      for (let ry = 0; ry < uh; ry++) {
+        const gy = unionMask.y + ry;
+        const rowOff = ry * uw;
+        for (let rx = 0; rx < uw; rx++) {
+          const fi = rowOff + rx;
+          if (fm[fi] !== 1) continue;
+          const gx = unionMask.x + rx;
+          let bestK = 0;
+          let d1 = Infinity;
+          let d2 = Infinity;
+          for (let k = 0; k < kCount; k++) {
+            const dx = gx - anchors[k].x;
+            const dy = gy - anchors[k].y;
+            const distSq = dx * dx + dy * dy;
+            if (distSq < d1) {
+              d2 = d1;
+              d1 = distSq;
+              bestK = k;
+            } else if (distSq < d2) {
+              d2 = distSq;
+            }
+          }
+          if (Math.sqrt(d2) - Math.sqrt(d1) >= 3) {
+            owner[fi] = bestK;
+          }
+        }
+      }
+
+      for (let k = 0; k < kCount; k++) {
+        const subMask = buildSubMaskFromPixels(unionMask, (gx, gy) => {
+          const rx = gx - unionMask.x;
+          const ry = gy - unionMask.y;
+          return owner[ry * uw + rx] === k;
+        });
+        if (subMask) {
+          members[k].textMask = subMask;
+          members[k].box = { x: subMask.x, y: subMask.y, w: subMask.w, h: subMask.h };
+        }
+      }
+    }
   }
 
   function drawRoundedRect(ctx, x, y, w, h, radius) {
@@ -1090,7 +1400,8 @@
     imgW = 900,
     isEmphasis = false,
     isOval = false,
-    mask = null
+    mask = null,
+    maxSizeCap = null
   ) {
     // Generous caps (0.045 dialogue / 0.056 action) so full-bubble BFS masks render bold, legible manga lettering
     const capRatio = isEmphasis ? 0.056 : 0.045;
@@ -1129,9 +1440,12 @@
       };
     };
 
-    // Binary search largest font size in [minSize, roundedStart] that cleanly fits
+    // Binary search largest font size in [minSize, hi] that cleanly fits (respecting optional sibling maxSizeCap)
     let lo = minSize;
     let hi = Math.max(minSize, roundedStart);
+    if (maxSizeCap && Number.isFinite(maxSizeCap)) {
+      hi = Math.max(minSize, Math.min(hi, Math.round(maxSizeCap)));
+    }
     let bestFit = null;
 
     while (lo <= hi) {
@@ -1167,7 +1481,7 @@
     };
   }
 
-  async function renderOverlayForPage({ canvas, sourceDataUrl, bubbles, settings }) {
+  async function renderOverlayForPage({ canvas, sourceDataUrl, bubbles, settings, compositeSource = false }) {
     await ensureFontsLoaded(settings);
     const img = await loadHtmlImage(sourceDataUrl);
     const imgW = img.naturalWidth || img.width;
@@ -1181,11 +1495,11 @@
     srcCtx.drawImage(img, 0, 0, imgW, imgH);
     const srcImgData = srcCtx.getImageData(0, 0, imgW, imgH).data;
 
-    // HiDPI crisp canvas scaling (makes Vietnamese text razor-sharp even on low-res scans)
+    // HiDPI crisp canvas scaling for floating overlay; keep exact 1:1 native dimensions when baking directly into <img>
     const dpr = Math.max(1, window.devicePixelRatio || 1);
     const renderScale = imgW < 900 ? Math.min(2.2, Math.max(1.5, dpr)) : Math.min(1.5, dpr);
     const maxDim = 8192;
-    const safeScale = Math.min(renderScale, maxDim / Math.max(imgW, imgH));
+    const safeScale = compositeSource ? 1 : Math.min(renderScale, maxDim / Math.max(imgW, imgH));
 
     canvas.width = Math.round(imgW * safeScale);
     canvas.height = Math.round(imgH * safeScale);
@@ -1194,6 +1508,9 @@
     ctx.clearRect(0, 0, imgW, imgH);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
+    if (compositeSource) {
+      ctx.drawImage(img, 0, 0, imgW, imgH);
+    }
 
     const globalScale = Number(settings.fontScale || 1.0);
     const isManga = (settings.comicType || "manga") === "manga";
@@ -1211,6 +1528,7 @@
       const rawH = Math.max(18, ((ymax - ymin) / 1000) * imgH);
 
       let bgType = b.bg_type || "solid_bubble";
+      const seedBox = { x: rawX, y: rawY, w: rawW, h: rawH };
       let box = { x: rawX, y: rawY, w: rawW, h: rawH };
       let mask = null;
 
@@ -1219,15 +1537,14 @@
         const seedWhiteRatio = whiteRatioInRect(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH);
 
         // Keep dark-background floating thoughts in place as action_overlay
-        if (seedWhiteRatio < 0.18 && roughBg.luma < 180) {
+        if (roughBg.luma < 125 && seedWhiteRatio < 0.18) {
           bgType = "action_overlay";
-        } else if (roughBg.luma >= 200 || seedWhiteRatio >= 0.25) {
-          // Primary path: BFS flood-fill + reverse-BFS hole fill to capture 100% of enclosed white bubble & text!
-          mask = detectFullWhiteBubbleMask(srcImgData, imgW, imgH, box);
+        } else if (roughBg.luma >= 135 || seedWhiteRatio >= 0.25) {
+          // Primary path: BFS flood-fill + reverse-BFS hole fill (supports white AND uniform grey/tinted solid bubbles!)
+          mask = detectFullWhiteBubbleMask(srcImgData, imgW, imgH, seedBox);
           if (mask) {
             box = { x: mask.x, y: mask.y, w: mask.w, h: mask.h };
           } else {
-            // Fallback when bubble is open-bordered or gradient/grey: snap + dark-outline bounded expansion
             const snapped = snapBoxToWhiteBubble(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH);
             box = snapped;
             if (snapped.forceOverlay) {
@@ -1237,9 +1554,23 @@
             }
           }
         }
+      } else if (bgType === "action_overlay") {
+        // Fix spiky/burst white shout bubbles misclassified by AI as action_overlay (avoids blurred English text bleed-through!)
+        const seedWhiteRatio = whiteRatioInRect(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH);
+        if (seedWhiteRatio >= 0.42) {
+          const shoutMask = detectFullWhiteBubbleMask(srcImgData, imgW, imgH, seedBox);
+          if (shoutMask) {
+            bgType = "solid_bubble";
+            mask = shoutMask;
+            box = { x: shoutMask.x, y: shoutMask.y, w: shoutMask.w, h: shoutMask.h };
+          }
+        }
       }
 
-      const bg = sampleBorderColor(srcCtx, box.x, box.y, box.w, box.h, imgW, imgH);
+      const bg =
+        mask && typeof mask.fillLuma === "number"
+          ? { r: mask.fillR, g: mask.fillG, b: mask.fillB, luma: mask.fillLuma }
+          : sampleBorderColor(srcCtx, box.x, box.y, box.w, box.h, imgW, imgH);
       // Never split a bubble that already resolved to 1 clean closed BFS mask
       const parts = mask
         ? [{ box, text: rawText, mask }]
@@ -1248,15 +1579,20 @@
             mask: null
           }));
       for (const part of parts) {
-        items.push({ b, rawText: part.text, bgType, box: part.box, bg, mask: part.mask || null });
+        items.push({ b, rawText: part.text, bgType, seedBox, box: part.box, bg, mask: part.mask || null });
       }
     }
+
+    // Split any connected multi-lobe masks into disjoint Voronoi text sub-masks (3px gutter, Lloyd-centered)
+    partitionSharedMasks(items);
 
     // Resolve overlapping/touching non-mask boxes before drawing so bubbles never eat into each other
     deoverlapBoxes(items);
 
-    // PASS 1: Draw ALL bubble cleanup backgrounds/masks first (preserves black jagged/oval outlines)
-    for (const { bgType, box, bg, mask } of items) {
+    // PASS 1: Draw ALL bubble cleanup backgrounds/masks first (skip duplicate union-mask redraws)
+    for (const item of items) {
+      if (item.skipPass1) continue;
+      const { bgType, box, bg, mask, eraseMask } = item;
       if (bgType === "action_overlay") {
         cleanActionOverlay(ctx, srcCanvas, box.x, box.y, box.w, box.h, bg);
       } else if (bgType === "narration_box") {
@@ -1265,22 +1601,21 @@
         ctx.fillStyle = `rgb(${bg.r},${bg.g},${bg.b})`;
         ctx.fill();
         ctx.restore();
-      } else if (mask) {
-        drawMaskSolidBubble(ctx, mask, bg.r, bg.g, bg.b, bg.luma);
+      } else if (eraseMask || mask) {
+        drawMaskSolidBubble(ctx, eraseMask || mask, bg.r, bg.g, bg.b, bg.luma);
       } else {
         drawCleanSolidBubble(ctx, box.x, box.y, box.w, box.h, bg.r, bg.g, bg.b, bg.luma, isManga);
       }
     }
 
-    const overflowBubbles = [];
-
-    // PASS 2: Render ALL Vietnamese text on top (fitted directly into exact BFS mask spans when available!)
-    for (const { b, rawText, bgType, box, bg, mask } of items) {
+    // PASS 2A: Compute initial text fit for every item using its disjoint textMask (if partitioned)
+    for (const item of items) {
+      const { b, rawText, bgType, box } = item;
+      const activeMask = item.textMask || item.mask || null;
       const spec = pickFontSpec(b, settings);
       const displayText = spec.uppercase || b.uppercase ? rawText.toLocaleUpperCase("vi-VN") : rawText;
-
       const isEmphasis = b.style === "skill" || b.style === "action" || bgType === "action_overlay";
-      const isOvalManga = isManga && bgType === "solid_bubble" && !mask;
+      const isOvalManga = isManga && bgType === "solid_bubble" && !activeMask;
       const padX = isOvalManga
         ? Math.max(3, box.w * 0.07)
         : bgType === "solid_bubble"
@@ -1294,7 +1629,8 @@
       const maxW = Math.max(20, box.w - padX * 2);
       const maxH = Math.max(18, box.h - padY * 2);
 
-      const fitted = fitTextToBox(
+      item._renderMeta = { spec, displayText, isEmphasis, isOvalManga, maxW, maxH, activeMask };
+      item.fitted = fitTextToBox(
         ctx,
         displayText,
         spec,
@@ -1305,8 +1641,50 @@
         imgW,
         isEmphasis,
         isOvalManga,
-        mask
+        activeMask
       );
+    }
+
+    // PASS 2B: Harmonize font sizes across sibling lobes inside each multi-lobe group (max 1.20x ratio)
+    const groups = new Map();
+    for (const item of items) {
+      if (item.groupId !== null && item.groupId !== undefined) {
+        const key = `${item.groupId}::${item.b.style || "dialogue"}`;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(item);
+      }
+    }
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      const minSize = Math.min(...group.map((it) => it.fitted.size));
+      const capSize = Math.max(minSize, Math.round(minSize * 1.20));
+      for (const item of group) {
+        if (item.fitted.size > capSize) {
+          const m = item._renderMeta;
+          item.fitted = fitTextToBox(
+            ctx,
+            m.displayText,
+            m.spec,
+            m.maxW,
+            m.maxH,
+            globalScale,
+            Number(item.b.font_scale || 1.0),
+            imgW,
+            m.isEmphasis,
+            m.isOvalManga,
+            m.activeMask,
+            capSize
+          );
+        }
+      }
+    }
+
+    const overflowBubbles = [];
+
+    // PASS 2C: Render ALL Vietnamese text on top
+    for (const item of items) {
+      const { b, rawText, bgType, box, bg, fitted } = item;
+      const { spec, isOvalManga, activeMask } = item._renderMeta;
 
       if (fitted.overflow) {
         overflowBubbles.push({
@@ -1335,7 +1713,7 @@
       ctx.miterLimit = 2;
 
       const isLightBg = bg.luma >= 120;
-      const isPureWhiteSolid = bgType === "solid_bubble" && bg.luma >= 205;
+      const isCleanUniformSolid = bgType === "solid_bubble" && bg.luma >= 165;
       const fillColor = isLightBg ? "#0A0A0A" : "#FFFFFF";
       const strokeColor = isLightBg ? "#FFFFFF" : "#0A0D14";
 
@@ -1344,15 +1722,15 @@
         fitted.startY !== null && fitted.startY !== undefined
           ? fitted.startY
           : box.y + (box.h - totalH) / 2 + fitted.lineH / 2;
-      const defaultCx = Math.round(mask ? mask.centroidX : box.x + box.w / 2);
+      const defaultCx = Math.round(activeMask ? activeMask.centroidX : box.x + box.w / 2);
 
       for (let li = 0; li < fitted.lines.length; li++) {
         const line = fitted.lines[li];
         const ly = Math.round(curY);
         const cx = Math.round(fitted.lineCxs?.[li] ?? defaultCx);
 
-        if (isPureWhiteSolid) {
-          // On pure white #FFFFFF solid bubbles, skip heavy stroke so Vietnamese diacritics stay crisp & unblurred
+        if (isCleanUniformSolid) {
+          // On clean white/grey solid bubbles, skip heavy stroke so Vietnamese diacritics stay crisp & unblurred
           if (b.style === "action" || b.style === "skill") {
             ctx.lineWidth = Math.max(1.2, fitted.size * 0.06);
             ctx.strokeStyle = strokeColor;
@@ -1378,8 +1756,29 @@
     return { overflowBubbles };
   }
 
+  async function bakeTranslatedImage({ sourceDataUrl, bubbles, settings }) {
+    const offscreen = document.createElement("canvas");
+    const renderRes = await renderOverlayForPage({
+      canvas: offscreen,
+      sourceDataUrl,
+      bubbles,
+      settings,
+      compositeSource: true
+    });
+    const blob = await new Promise((resolve) => {
+      try {
+        offscreen.toBlob((b) => resolve(b), "image/jpeg", 0.92);
+      } catch {
+        resolve(null);
+      }
+    });
+    const bakedUrl = blob ? URL.createObjectURL(blob) : offscreen.toDataURL("image/jpeg", 0.92);
+    return { overflowBubbles: renderRes?.overflowBubbles || [], bakedUrl };
+  }
+
   window.CTHRenderer = {
     ensureFontsLoaded,
-    renderOverlayForPage
+    renderOverlayForPage,
+    bakeTranslatedImage
   };
 })();

@@ -141,7 +141,18 @@ const COMIC_PRONOUN_ANCHORS = {
   comic: "Âu Mỹ: tự nhiên, ngắn gọn, hiện đại"
 };
 
-function buildAutoScanPrompt({ comicType, genre, readingOrder, sourceLang, glossary, prevContext, pageIndex, totalPages }) {
+function buildAutoScanPrompt({
+  comicType,
+  genre,
+  readingOrder,
+  sourceLang,
+  glossary,
+  prevContext,
+  pageIndex,
+  totalPages,
+  fastMode = false,
+  seriesProfile = ""
+}) {
   const glossaryLines = (glossary || [])
     .filter((g) => g.source && g.target)
     .slice(-30)
@@ -151,10 +162,22 @@ function buildAutoScanPrompt({ comicType, genre, readingOrder, sourceLang, gloss
   const typeKey = comicType || "manga";
   const pronounHint = COMIC_PRONOUN_ANCHORS[typeKey] || COMIC_PRONOUN_ANCHORS.manga;
   const shortCtx = String(prevContext || "").slice(0, 220);
+  const cleanProfile = String(seriesProfile || "").trim().slice(0, 220);
   const orderLabel = readingOrder === "RTL" ? "R→L" : "L→R";
 
+  if (fastMode) {
+    const profileLine = cleanProfile || shortCtx || "theo bộ";
+    return `Dịch nhanh ${typeKey} (${orderLabel}, p${pageIndex}/${totalPages}) sang TIẾNG VIỆT sát nghĩa (${pronounHint}; cấm giữ chữ gốc).
+Hồ sơ bộ:${profileLine}. Từ điển:${glossaryLines || "nhất quán"}.
+Nối từ gạch nối cuối dòng. Bỏ SFX, dấu câu lẻ, credit/Ko-fi & chữ Nhật rác nếu thoại chính là Latinh.
+r=[y1,x1,y2,x2] (0..1000) ôm trọn LÒNG TRẮNG từng bong bóng; mỗi bóng = 1 phần tử riêng, tách khung nối 2 nhánh theo ${orderLabel}.
+s:d|a|k|n. g:s(bóng trắng kín)|o(nền tối không viền)|n(khung vuông).
+CHỈ JSON (không trả tóm tắt/từ điển): {"b":[{"r":[y1,x1,y2,x2],"s":"d","g":"s","t":"..."}]}`;
+  }
+
+  const contextBlock = [cleanProfile, shortCtx].filter(Boolean).join(" | ") || "đầu";
   return `Dịch thoại ${typeKey} (${genre}, ${sourceLang}, đọc ${orderLabel}, p${pageIndex}/${totalPages}) sang TIẾNG VIỆT sát nghĩa, súc tích đúng nhịp thoại manga (${pronounHint}; cấm giữ chữ gốc).
-Bối cảnh:${shortCtx || "đầu"}. Từ điển tên:${glossaryLines || "nhất quán"}.
+Bối cảnh:${contextBlock}. Từ điển tên:${glossaryLines || "nhất quán"}.
 Nối liền từ bị gạch nối ngắt dòng (vd SUBTE-RRÁNEOS→SUBTERRÁNEOS, DEVO-RAHOMBRES→DEVORAHOMBRES) trước khi dịch.
 Nếu lời thoại chính là tiếng Anh/Latinh, chỉ dịch thoại và dẫn truyện tiếng Anh/Latinh; BỎ QUA tiêu đề tiếng Nhật, số chương tiếng Nhật, tên tác giả/credits, banner quảng cáo tập mới (話, 巻, 発売, 原作, 漫画, キャラクター原案, Manga:, Story:, Art:).
 Bỏ qua bóng chỉ có dấu câu (..., !?, ?, !), SFX (boom,clank,ドン,んっ,두근...), watermark, credit/Ko-fi.
@@ -229,6 +252,8 @@ export async function translateComicImage({
   preferredModel = "",
   exhaustedModels = new Set(),
   singleBubble = false,
+  fastMode = false,
+  seriesProfile = "",
   onRawUsage = null,
   onRequestAttempt = null
 }) {
@@ -247,7 +272,9 @@ export async function translateComicImage({
         glossary: glossary || [],
         prevContext: prevContext || "",
         pageIndex,
-        totalPages
+        totalPages,
+        fastMode,
+        seriesProfile
       });
 
   let result;
@@ -299,6 +326,7 @@ export async function translateComicImage({
     bubbles: finalBubbles,
     context_summary: String(parsed.c ?? parsed.context_summary ?? prevContext ?? "").trim(),
     glossary_updates: rawGlossary,
+    fastModeUsed: Boolean(fastMode),
     tokensUsed: result.tokensUsed || 0,
     usageMeta: result.usageMeta || { totalTokens: result.tokensUsed || 0, promptTokens: 0, candidatesTokens: 0, thoughtsTokens: 0, requests: 1 },
     usedModel: result.usedModel || ""

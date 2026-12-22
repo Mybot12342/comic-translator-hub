@@ -50,6 +50,21 @@ export const DEFAULT_MODEL_RPD_LIMITS = {
   "gpt-4o-mini": 1000
 };
 
+export const GENRE_OPTIONS = [
+  "Hành động",
+  "Fantasy",
+  "Hệ thống / Thợ săn",
+  "Hồi quy / Trọng sinh",
+  "Tu tiên / Tiên hiệp",
+  "Võ lâm / Murim",
+  "Isekai / Chuyển sinh",
+  "Đô thị",
+  "Học đường / Đời thường",
+  "Hài hước",
+  "Lãng mạn / Ngôn tình",
+  "Kinh dị / Trinh thám"
+];
+
 export const DEFAULT_SETTINGS = {
   provider: "gemini", // "gemini" | "openai"
   geminiApiKey: "",
@@ -70,7 +85,8 @@ export const DEFAULT_SETTINGS = {
   comicType: "manga", // "manga" | "manhwa" | "manhua" | "comic"
   readingOrder: "RTL", // "RTL" | "LTR"
   layoutMode: "auto", // "auto" | "single" | "double" | "wide_strip" | "long_strip"
-  defaultGenre: "Hành động / Fantasy",
+  selectedGenres: ["Hành động", "Fantasy"],
+  defaultGenre: "Hành động, Fantasy",
   sourceLang: "Tự động",
   showFab: true,
   skipColorCreditInManga: true,
@@ -140,6 +156,26 @@ export async function getSettings() {
   if (!merged.geminiFallbackModel || DEPRECATED_MODELS.has(merged.geminiFallbackModel)) {
     merged.geminiFallbackModel = DEFAULT_SETTINGS.geminiFallbackModel;
     migrated = true;
+  }
+  if (!Array.isArray(merged.selectedGenres) || merged.selectedGenres.length === 0) {
+    const rawStr = String(merged.defaultGenre || "").toLowerCase();
+    const tokens = rawStr
+      .split(/[,/]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const matched = GENRE_OPTIONS.filter((opt) => {
+      const lo = opt.toLowerCase();
+      return tokens.some((t) => lo.includes(t) || t.includes(lo));
+    });
+    merged.selectedGenres = matched.length ? matched.slice(0, 5) : [...DEFAULT_SETTINGS.selectedGenres];
+    merged.defaultGenre = merged.selectedGenres.join(", ");
+    migrated = true;
+  } else {
+    merged.selectedGenres = merged.selectedGenres
+      .map((g) => String(g || "").trim())
+      .filter(Boolean)
+      .slice(0, 5);
+    merged.defaultGenre = merged.selectedGenres.join(", ");
   }
   if (!Array.isArray(merged.googleAccounts)) {
     merged.googleAccounts = [];
@@ -689,7 +725,157 @@ export function normalizeSeriesKey(pageTitle, pageUrl) {
   return cleanTitle.slice(0, 80);
 }
 
+export function normalizeChapterUrl(pageUrl) {
+  const raw = String(pageUrl || "").trim();
+  if (!raw) return "";
+  try {
+    const u = new URL(raw);
+    u.hash = "";
+    u.searchParams.delete("page");
+    u.searchParams.delete("p");
+    u.searchParams.delete("pg");
+    // Strip trailing SPA page segment, e.g. MangaDex /chapter/<uuid>/4 -> /chapter/<uuid>
+    let path = u.pathname.replace(
+      /(\/(?:chapter|chapters|chap|ch|read|episode|ep|c)\/[^/]+)\/\d+\/?$/i,
+      "$1"
+    );
+    if (path.length > 1) path = path.replace(/\/+$/, "");
+    u.pathname = path;
+    return u.toString();
+  } catch {
+    return raw;
+  }
+}
+
+export function cleanChapterTitle(chapterTitle) {
+  return String(chapterTitle || "")
+    .trim()
+    .replace(/^\s*(?:(?:page|p\.?|trang)\s*)?\d+\s*[|\-–—:]\s*/i, "")
+    .trim();
+}
+
+function parseViTime(s) {
+  const m = String(s || "").match(/(\d{1,2}):(\d{2})(?::(\d{2}))?\s+(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  if (!m) return 0;
+  return new Date(
+    Number(m[6]),
+    Number(m[5]) - 1,
+    Number(m[4]),
+    Number(m[1]),
+    Number(m[2]),
+    Number(m[3] || 0)
+  ).getTime();
+}
+
+function mergeDuplicateChaptersInSeries(series) {
+  const rawChapters = series?.chapters && typeof series.chapters === "object" ? series.chapters : {};
+  const merged = {};
+  let changed = false;
+
+  for (const [rawKey, chap] of Object.entries(rawChapters)) {
+    if (!chap || typeof chap !== "object") continue;
+    const rawUrl = String(chap.url || rawKey || "").trim();
+    const normUrl = normalizeChapterUrl(rawUrl);
+    const cleanedTitle = cleanChapterTitle(chap.title || normUrl || "Chapter") || "Chapter";
+    const key = normUrl || cleanedTitle || rawKey;
+
+    if (key !== rawKey || cleanedTitle !== String(chap.title || "") || normUrl !== rawUrl) {
+      changed = true;
+    }
+
+    if (!merged[key]) {
+      merged[key] = {
+        ...chap,
+        title: cleanedTitle,
+        url: normUrl || rawUrl,
+        translatedPages: Number(chap.translatedPages || 0),
+        updatedAt: String(chap.updatedAt || "")
+      };
+    } else {
+      changed = true;
+      const cur = merged[key];
+      cur.translatedPages = Number(cur.translatedPages || 0) + Number(chap.translatedPages || 0);
+      if (parseViTime(chap.updatedAt) >= parseViTime(cur.updatedAt)) {
+        cur.updatedAt = String(chap.updatedAt || cur.updatedAt || "");
+        if (cleanedTitle) cur.title = cleanedTitle;
+      }
+      if (!cur.url && (normUrl || rawUrl)) cur.url = normUrl || rawUrl;
+    }
+  }
+
+  return { chapters: merged, changed };
+}
+
+const CHAPTER_DEDUPE_MIGRATION_KEY = "chapterDedupeMigratedV1";
+let _chapterDedupeMigrationPromise = null;
+
+function ensureChapterDedupeMigration() {
+  if (_chapterDedupeMigrationPromise) return _chapterDedupeMigrationPromise;
+  _chapterDedupeMigrationPromise = (async () => {
+    try {
+      const raw = await chrome.storage.local.get([
+        CHAPTER_DEDUPE_MIGRATION_KEY,
+        "seriesLibrary",
+        "history"
+      ]);
+      if (raw[CHAPTER_DEDUPE_MIGRATION_KEY]) return;
+
+      const seriesLibrary = raw.seriesLibrary && typeof raw.seriesLibrary === "object" ? raw.seriesLibrary : {};
+      let changed = false;
+      for (const s of Object.values(seriesLibrary)) {
+        if (!s || typeof s !== "object") continue;
+        const res = mergeDuplicateChaptersInSeries(s);
+        if (res.changed) {
+          s.chapters = res.chapters;
+          changed = true;
+        }
+      }
+
+      const rawHistory = Array.isArray(raw.history) ? raw.history : [];
+      const hMap = new Map();
+      const nextHistory = [];
+      for (const h of rawHistory) {
+        if (!h || typeof h !== "object") continue;
+        const normUrl = normalizeChapterUrl(h.url);
+        const cleanedTitle = cleanChapterTitle(h.chapterTitle || h.seriesTitle || "");
+        const key = normUrl || `${h.seriesTitle || ""}::${cleanedTitle}`;
+        if (normUrl !== String(h.url || "") || cleanedTitle !== String(h.chapterTitle || "")) {
+          changed = true;
+        }
+        if (!hMap.has(key)) {
+          const item = {
+            ...h,
+            url: normUrl || String(h.url || ""),
+            chapterTitle: cleanedTitle || h.seriesTitle || "Chapter",
+            translatedPages: Number(h.translatedPages || 0)
+          };
+          hMap.set(key, item);
+          nextHistory.push(item);
+        } else {
+          changed = true;
+          const prev = hMap.get(key);
+          prev.translatedPages = Number(prev.translatedPages || 0) + Number(h.translatedPages || 0);
+          if (parseViTime(h.updatedAt) > parseViTime(prev.updatedAt)) {
+            prev.updatedAt = h.updatedAt;
+          }
+        }
+      }
+
+      const patch = { [CHAPTER_DEDUPE_MIGRATION_KEY]: true };
+      if (changed) {
+        patch.seriesLibrary = seriesLibrary;
+        patch.history = nextHistory;
+      }
+      await chrome.storage.local.set(patch);
+    } catch {
+      // non-fatal
+    }
+  })();
+  return _chapterDedupeMigrationPromise;
+}
+
 export async function getSeriesLibrary() {
+  await ensureChapterDedupeMigration();
   const { seriesLibrary = {} } = await chrome.storage.local.get("seriesLibrary");
   return seriesLibrary;
 }
@@ -699,11 +885,130 @@ export async function getSeriesGlossary(seriesTitle) {
   return lib[seriesTitle]?.glossary || [];
 }
 
+export const SERIES_FAST_MODE_CHAPTERS = 10;
+
+export function normalizeSeriesGroup(comicType) {
+  const t = String(comicType || "").toLowerCase();
+  if (t === "manhwa" || t === "manhua") return "manhwa_manhua";
+  return "manga";
+}
+
+export function computeSeriesBibleState(series) {
+  const chapVals = Object.values(series?.chapters || {});
+  const withPages = chapVals.filter((c) => Number(c?.translatedPages || 0) > 0).length;
+  const translatedChaptersCount = withPages > 0 ? withPages : chapVals.length;
+  const rawBible = series?.bible && typeof series.bible === "object" ? series.bible : {};
+  const protagonist = String(rawBible.protagonist || "").trim();
+  const setting = String(rawBible.setting || "").trim();
+  const worldNotes = Array.isArray(rawBible.worldNotes)
+    ? rawBible.worldNotes.map((n) => String(n || "").trim()).filter(Boolean)
+    : [];
+  const glossaryCount = Array.isArray(series?.glossary) ? series.glossary.length : 0;
+  const hasUsableMemory = Boolean(
+    protagonist || setting || worldNotes.length >= 3 || glossaryCount >= 3
+  );
+  const fastModeOverride =
+    rawBible.fastModeOverride === true
+      ? true
+      : rawBible.fastModeOverride === false
+        ? false
+        : null;
+  const fastModeActive =
+    hasUsableMemory &&
+    (fastModeOverride === true ||
+      (fastModeOverride !== false && translatedChaptersCount >= SERIES_FAST_MODE_CHAPTERS));
+  const progressPct = Math.min(
+    100,
+    Math.round((translatedChaptersCount / SERIES_FAST_MODE_CHAPTERS) * 100)
+  );
+
+  const settingEffective = setting || worldNotes.slice(-3).join("; ");
+  const profileParts = [];
+  if (protagonist) profileParts.push(`NV: ${protagonist}`);
+  if (settingEffective) profileParts.push(`Bối cảnh: ${settingEffective}`);
+  const compactProfile = profileParts.join(" | ").slice(0, 220);
+
+  return {
+    group: normalizeSeriesGroup(series?.comicType),
+    translatedChaptersCount,
+    hasUsableMemory,
+    fastModeActive,
+    fastModeOverride,
+    progressPct,
+    targetChapters: SERIES_FAST_MODE_CHAPTERS,
+    compactProfile,
+    bible: {
+      protagonist,
+      setting,
+      worldNotes,
+      fastModeOverride
+    }
+  };
+}
+
+export async function getSeriesMemory(seriesTitle) {
+  const lib = await getSeriesLibrary();
+  const series = lib[seriesTitle] || null;
+  const bibleState = computeSeriesBibleState(series);
+  return {
+    glossary: series?.glossary || [],
+    lastContext: String(series?.lastContext || ""),
+    comicType: series?.comicType || "",
+    ...bibleState
+  };
+}
+
+export function updateSeriesMeta(seriesTitle, patch = {}) {
+  return withStorageLock(async () => {
+    const { seriesLibrary = {} } = await chrome.storage.local.get("seriesLibrary");
+    const existing = seriesLibrary[seriesTitle];
+    if (!existing) return seriesLibrary;
+
+    const validTypes = new Set(["manga", "manhwa", "manhua", "comic"]);
+    if (patch.comicType && validTypes.has(String(patch.comicType).toLowerCase())) {
+      existing.comicType = String(patch.comicType).toLowerCase();
+    }
+
+    const prevBible = existing.bible && typeof existing.bible === "object" ? existing.bible : {};
+    const nextBible = {
+      protagonist: String(prevBible.protagonist || ""),
+      setting: String(prevBible.setting || ""),
+      worldNotes: Array.isArray(prevBible.worldNotes) ? [...prevBible.worldNotes] : [],
+      fastModeOverride:
+        prevBible.fastModeOverride === true
+          ? true
+          : prevBible.fastModeOverride === false
+            ? false
+            : null
+    };
+    if (patch.protagonist !== undefined) {
+      nextBible.protagonist = String(patch.protagonist || "").trim().slice(0, 180);
+    }
+    if (patch.setting !== undefined) {
+      nextBible.setting = String(patch.setting || "").trim().slice(0, 220);
+    }
+    if (patch.fastModeOverride !== undefined) {
+      nextBible.fastModeOverride =
+        patch.fastModeOverride === true
+          ? true
+          : patch.fastModeOverride === false
+            ? false
+            : null;
+    }
+    existing.bible = nextBible;
+    existing.updatedAt = new Date().toLocaleString("vi-VN");
+    seriesLibrary[seriesTitle] = existing;
+    await chrome.storage.local.set({ seriesLibrary });
+    return seriesLibrary;
+  });
+}
+
 export function upsertSeriesProgress({
   seriesTitle,
   chapterTitle,
   pageUrl,
   coverUrl,
+  comicType = "",
   pagesTranslatedDelta = 0,
   glossaryUpdates = [],
   contextSummary = ""
@@ -716,18 +1021,54 @@ export function upsertSeriesProgress({
     const now = new Date().toLocaleString("vi-VN");
     const existing = seriesLibrary[seriesTitle] || {
       title: seriesTitle,
+      comicType: comicType || "manga",
       coverUrl: coverUrl || "",
       chapters: {},
       glossary: [],
       lastContext: "",
+      bible: {
+        protagonist: "",
+        setting: "",
+        worldNotes: [],
+        fastModeOverride: null
+      },
       updatedAt: now
     };
 
+    if (!existing.comicType && comicType) {
+      existing.comicType = comicType;
+    }
+    if (!existing.bible || typeof existing.bible !== "object") {
+      existing.bible = {
+        protagonist: "",
+        setting: "",
+        worldNotes: [],
+        fastModeOverride: null
+      };
+    }
+    if (!Array.isArray(existing.bible.worldNotes)) {
+      existing.bible.worldNotes = [];
+    }
     if (!existing.coverUrl && coverUrl) {
       existing.coverUrl = coverUrl;
     }
     if (contextSummary) {
-      existing.lastContext = contextSummary;
+      const cleanCtx = String(contextSummary).trim();
+      existing.lastContext = cleanCtx;
+      const snippet = cleanCtx.slice(0, 110);
+      if (snippet.length >= 4) {
+        const lowerSnip = snippet.toLowerCase();
+        const exists = existing.bible.worldNotes.some((n) => {
+          const ln = String(n || "").toLowerCase();
+          return ln.includes(lowerSnip) || lowerSnip.includes(ln);
+        });
+        if (!exists) {
+          existing.bible.worldNotes.push(snippet);
+          if (existing.bible.worldNotes.length > 12) {
+            existing.bible.worldNotes = existing.bible.worldNotes.slice(-12);
+          }
+        }
+      }
     }
     if (Array.isArray(glossaryUpdates) && glossaryUpdates.length > 0) {
       const map = new Map(existing.glossary.map((g) => [String(g.source || "").toLowerCase(), g]));
@@ -743,25 +1084,29 @@ export function upsertSeriesProgress({
       existing.glossary = Array.from(map.values()).slice(-60);
     }
 
-    const chapKey = pageUrl || chapterTitle || "default";
+    const normPageUrl = normalizeChapterUrl(pageUrl);
+    const cleanChapTitle = cleanChapterTitle(chapterTitle || seriesTitle) || chapterTitle || seriesTitle || "Chapter";
+    const chapKey = normPageUrl || cleanChapTitle || "default";
     const chap = existing.chapters[chapKey] || {
-      title: chapterTitle || pageUrl || "Chapter",
-      url: pageUrl || "",
+      title: cleanChapTitle,
+      url: normPageUrl || pageUrl || "",
       translatedPages: 0,
       updatedAt: now
     };
+    chap.title = cleanChapTitle;
+    chap.url = normPageUrl || pageUrl || chap.url || "";
     chap.translatedPages += pagesTranslatedDelta;
     chap.updatedAt = now;
     existing.chapters[chapKey] = chap;
     existing.updatedAt = now;
     seriesLibrary[seriesTitle] = existing;
 
-    // Update history (deduplicate consecutive same URL)
-    const filteredHistory = history.filter((h) => h.url !== pageUrl);
+    // Update history (deduplicate by normalized chapter URL)
+    const filteredHistory = history.filter((h) => normalizeChapterUrl(h.url) !== normPageUrl);
     filteredHistory.unshift({
       seriesTitle,
-      chapterTitle: chapterTitle || seriesTitle,
-      url: pageUrl || "",
+      chapterTitle: cleanChapTitle,
+      url: normPageUrl || pageUrl || "",
       coverUrl: existing.coverUrl || "",
       translatedPages: chap.translatedPages,
       updatedAt: now
@@ -801,18 +1146,24 @@ export async function getCachedPage(imageUrl) {
 
 export async function getChapterCache(pageUrl) {
   if (!pageUrl) return null;
+  const normUrl = normalizeChapterUrl(pageUrl);
   const { chapterCache = {} } = await chrome.storage.local.get("chapterCache");
-  return chapterCache[pageUrl] || null;
+  return chapterCache[normUrl] || chapterCache[pageUrl] || null;
 }
 
 export function setChapterCache(pageUrl, entry) {
   if (!pageUrl) return Promise.resolve();
+  const normUrl = normalizeChapterUrl(pageUrl);
   return withStorageLock(async () => {
     const { chapterCache = {} } = await chrome.storage.local.get("chapterCache");
-    chapterCache[pageUrl] = {
+    chapterCache[normUrl] = {
       ...entry,
+      title: cleanChapterTitle(entry?.title || "") || entry?.title || "",
       cachedAt: Date.now()
     };
+    if (normUrl !== pageUrl && chapterCache[pageUrl]) {
+      delete chapterCache[pageUrl];
+    }
     // Keep up to 160 recent chapters cached
     const entries = Object.entries(chapterCache);
     if (entries.length > 160) {
@@ -842,74 +1193,385 @@ export function setCachedPage(imageUrl, data) {
   });
 }
 
+const PAGE_HASH_CACHE_MAX = 3000;
+const HEX16_RE = /^[0-9a-f]{16}$/i;
+
+function popcount32(x) {
+  let v = x >>> 0;
+  v = v - ((v >>> 1) & 0x55555555);
+  v = (v & 0x33333333) + ((v >>> 2) & 0x33333333);
+  return (((v + (v >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
+}
+
+export function hammingHex64(h1, h2) {
+  const a = String(h1 || "").toLowerCase();
+  const b = String(h2 || "").toLowerCase();
+  if (!HEX16_RE.test(a) || !HEX16_RE.test(b)) return 64;
+  const hi = (parseInt(a.slice(0, 8), 16) >>> 0) ^ (parseInt(b.slice(0, 8), 16) >>> 0);
+  const lo = (parseInt(a.slice(8, 16), 16) >>> 0) ^ (parseInt(b.slice(8, 16), 16) >>> 0);
+  return popcount32(hi) + popcount32(lo);
+}
+
+export async function getCachedPagesByHashes(queries = [], maxDistance = 3) {
+  const hits = {};
+  if (!Array.isArray(queries) || !queries.length) return hits;
+  const { pageHashCache = {} } = await chrome.storage.local.get("pageHashCache");
+  const entries = Object.entries(pageHashCache);
+  const maxDist = Math.max(0, Number(maxDistance) || 0);
+
+  for (const q of queries) {
+    const key = q?.key;
+    const hash = String(q?.hash || "").toLowerCase();
+    const aspect = Number(q?.aspect || 0);
+    if (key === undefined || !HEX16_RE.test(hash)) continue;
+
+    const exact = pageHashCache[hash];
+    if (
+      exact &&
+      Array.isArray(exact.bubbles) &&
+      (!aspect || !exact.aspect || Math.abs(Number(exact.aspect) - aspect) <= 12)
+    ) {
+      hits[key] = { ...exact, matchedHash: hash, distance: 0 };
+      continue;
+    }
+
+    if (maxDist <= 0 || !entries.length) continue;
+    let bestKey = "";
+    let bestEntry = null;
+    let bestDist = maxDist + 1;
+    let bestCachedAt = -1;
+
+    for (const [k, entry] of entries) {
+      if (!entry || !Array.isArray(entry.bubbles)) continue;
+      if (aspect && entry.aspect && Math.abs(Number(entry.aspect) - aspect) > 8) continue;
+      const d = hammingHex64(hash, k);
+      if (d <= maxDist) {
+        const ts = Number(entry.cachedAt || 0);
+        if (d < bestDist || (d === bestDist && ts > bestCachedAt)) {
+          bestDist = d;
+          bestKey = k;
+          bestEntry = entry;
+          bestCachedAt = ts;
+        }
+      }
+    }
+
+    if (bestEntry) {
+      hits[key] = { ...bestEntry, matchedHash: bestKey, distance: bestDist };
+    }
+  }
+  return hits;
+}
+
+export function setCachedPageHash(hash, data) {
+  const cleanHash = String(hash || "").toLowerCase();
+  if (!HEX16_RE.test(cleanHash)) return Promise.resolve();
+  return withStorageLock(async () => {
+    const { pageHashCache = {} } = await chrome.storage.local.get("pageHashCache");
+    pageHashCache[cleanHash] = {
+      bubbles: Array.isArray(data?.bubbles) ? data.bubbles : [],
+      context_summary: String(data?.context_summary || ""),
+      aspect: Number(data?.aspect || 0),
+      pageUrl: String(data?.pageUrl || ""),
+      cachedAt: Date.now()
+    };
+    const entries = Object.entries(pageHashCache);
+    if (entries.length > PAGE_HASH_CACHE_MAX) {
+      entries.sort((a, b) => (a[1]?.cachedAt || 0) - (b[1]?.cachedAt || 0));
+      const trimmed = Object.fromEntries(entries.slice(entries.length - PAGE_HASH_CACHE_MAX));
+      await chrome.storage.local.set({ pageHashCache: trimmed });
+    } else {
+      await chrome.storage.local.set({ pageHashCache });
+    }
+  });
+}
+
+export async function getMemoryStats() {
+  const {
+    pageHashCache = {},
+    pageCache = {},
+    chapterCache = {},
+    seriesLibrary = {}
+  } = await chrome.storage.local.get(["pageHashCache", "pageCache", "chapterCache", "seriesLibrary"]);
+  const seriesVals = Object.values(seriesLibrary || {});
+  const glossaryTerms = seriesVals.reduce(
+    (sum, s) => sum + (Array.isArray(s?.glossary) ? s.glossary.length : 0),
+    0
+  );
+  return {
+    hashPages: Object.keys(pageHashCache || {}).length,
+    urlPages: Object.keys(pageCache || {}).length,
+    chapters: Object.keys(chapterCache || {}).length,
+    seriesCount: seriesVals.length,
+    glossaryTerms,
+    maxHashPages: PAGE_HASH_CACHE_MAX
+  };
+}
+
+export async function exportTranslationMemory() {
+  const { pageHashCache = {}, seriesLibrary = {} } = await chrome.storage.local.get([
+    "pageHashCache",
+    "seriesLibrary"
+  ]);
+  return {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    pageHashCache,
+    seriesLibrary
+  };
+}
+
+export function importTranslationMemory(payload) {
+  if (!payload || typeof payload !== "object") {
+    throw new Error("File JSON bộ nhớ dịch không hợp lệ.");
+  }
+  return withStorageLock(async () => {
+    const { pageHashCache = {}, seriesLibrary = {} } = await chrome.storage.local.get([
+      "pageHashCache",
+      "seriesLibrary"
+    ]);
+    let importedHashPages = 0;
+    const incomingHashes =
+      payload.pageHashCache && typeof payload.pageHashCache === "object"
+        ? payload.pageHashCache
+        : {};
+    for (const [rawKey, val] of Object.entries(incomingHashes)) {
+      const k = String(rawKey || "").toLowerCase();
+      if (!HEX16_RE.test(k) || !val || !Array.isArray(val.bubbles)) continue;
+      const incomingTs = Number(val.cachedAt || 0);
+      const localTs = Number(pageHashCache[k]?.cachedAt || 0);
+      if (!pageHashCache[k] || incomingTs >= localTs) {
+        pageHashCache[k] = {
+          bubbles: val.bubbles,
+          context_summary: String(val.context_summary || ""),
+          aspect: Number(val.aspect || 0),
+          pageUrl: String(val.pageUrl || ""),
+          cachedAt: incomingTs || Date.now()
+        };
+        importedHashPages++;
+      }
+    }
+    const hashEntries = Object.entries(pageHashCache);
+    let nextHashCache = pageHashCache;
+    if (hashEntries.length > PAGE_HASH_CACHE_MAX) {
+      hashEntries.sort((a, b) => (a[1]?.cachedAt || 0) - (b[1]?.cachedAt || 0));
+      nextHashCache = Object.fromEntries(hashEntries.slice(hashEntries.length - PAGE_HASH_CACHE_MAX));
+    }
+
+    let importedSeries = 0;
+    let importedGlossaryTerms = 0;
+    const incomingSeries =
+      payload.seriesLibrary && typeof payload.seriesLibrary === "object"
+        ? payload.seriesLibrary
+        : {};
+    for (const [title, s] of Object.entries(incomingSeries)) {
+      if (!title || !s || typeof s !== "object") continue;
+      const local = seriesLibrary[title] || {
+        title: String(s.title || title),
+        comicType: String(s.comicType || "manga"),
+        coverUrl: String(s.coverUrl || ""),
+        chapters: {},
+        glossary: [],
+        lastContext: "",
+        bible: {
+          protagonist: "",
+          setting: "",
+          worldNotes: [],
+          fastModeOverride: null
+        },
+        updatedAt: String(s.updatedAt || new Date().toLocaleString("vi-VN"))
+      };
+      if (!local.comicType && s.comicType) local.comicType = String(s.comicType);
+      if (!local.coverUrl && s.coverUrl) local.coverUrl = String(s.coverUrl);
+      if (!local.lastContext && s.lastContext) local.lastContext = String(s.lastContext);
+
+      if (!local.bible || typeof local.bible !== "object") {
+        local.bible = { protagonist: "", setting: "", worldNotes: [], fastModeOverride: null };
+      }
+      if (s.bible && typeof s.bible === "object") {
+        if (!local.bible.protagonist && s.bible.protagonist) {
+          local.bible.protagonist = String(s.bible.protagonist).trim().slice(0, 180);
+        }
+        if (!local.bible.setting && s.bible.setting) {
+          local.bible.setting = String(s.bible.setting).trim().slice(0, 220);
+        }
+        if (local.bible.fastModeOverride == null && typeof s.bible.fastModeOverride === "boolean") {
+          local.bible.fastModeOverride = s.bible.fastModeOverride;
+        }
+        if (Array.isArray(s.bible.worldNotes)) {
+          const mergedNotes = Array.isArray(local.bible.worldNotes) ? [...local.bible.worldNotes] : [];
+          for (const n of s.bible.worldNotes) {
+            const cn = String(n || "").trim().slice(0, 110);
+            if (!cn) continue;
+            if (!mergedNotes.some((x) => String(x || "").toLowerCase() === cn.toLowerCase())) {
+              mergedNotes.push(cn);
+            }
+          }
+          local.bible.worldNotes = mergedNotes.slice(-12);
+        }
+      }
+
+      const gMap = new Map(
+        (Array.isArray(local.glossary) ? local.glossary : []).map((g) => [
+          String(g?.source || "").toLowerCase(),
+          g
+        ])
+      );
+      if (Array.isArray(s.glossary)) {
+        for (const item of s.glossary) {
+          if (item && item.source && item.target) {
+            const lk = String(item.source).toLowerCase();
+            if (!gMap.has(lk)) importedGlossaryTerms++;
+            gMap.set(lk, {
+              source: String(item.source).trim(),
+              target: String(item.target).trim(),
+              note: String(item.note || "").trim()
+            });
+          }
+        }
+      }
+      local.glossary = Array.from(gMap.values()).slice(-60);
+
+      if (s.chapters && typeof s.chapters === "object") {
+        local.chapters = { ...(s.chapters || {}), ...(local.chapters || {}) };
+      }
+      seriesLibrary[title] = local;
+      importedSeries++;
+    }
+
+    await chrome.storage.local.set({ pageHashCache: nextHashCache, seriesLibrary });
+    const stats = await getMemoryStats();
+    return {
+      importedHashPages,
+      importedSeries,
+      importedGlossaryTerms,
+      stats,
+      seriesLibrary
+    };
+  });
+}
+
 export function clearTranslationCache() {
   return withStorageLock(async () => {
-    await chrome.storage.local.set({ pageCache: {}, chapterCache: {} });
+    await chrome.storage.local.set({ pageCache: {}, chapterCache: {}, pageHashCache: {} });
   });
 }
 
 export function deleteHistoryItem(pageUrl, deleteChapterCache = false) {
   return withStorageLock(async () => {
-    const { history = [], pageCache = {}, chapterCache = {}, seriesLibrary = {} } = await chrome.storage.local.get([
+    const {
+      history = [],
+      pageCache = {},
+      chapterCache = {},
+      pageHashCache = {},
+      seriesLibrary = {}
+    } = await chrome.storage.local.get([
       "history",
       "pageCache",
       "chapterCache",
+      "pageHashCache",
       "seriesLibrary"
     ]);
 
-    const nextHistory = history.filter((h) => h.url !== pageUrl);
+    const normUrl = normalizeChapterUrl(pageUrl);
+    const matchUrl = (u) => {
+      if (!u) return false;
+      return u === pageUrl || (normUrl && normalizeChapterUrl(u) === normUrl);
+    };
+    const nextHistory = history.filter((h) => !matchUrl(h.url));
 
     let removedCacheCount = 0;
     if (deleteChapterCache && pageUrl) {
-      if (chapterCache[pageUrl]) {
-        delete chapterCache[pageUrl];
-        removedCacheCount++;
+      for (const k of Object.keys(chapterCache)) {
+        if (matchUrl(k)) {
+          delete chapterCache[k];
+          removedCacheCount++;
+        }
       }
       for (const [imgUrl, entry] of Object.entries(pageCache)) {
-        if (entry && entry.pageUrl === pageUrl) {
+        if (entry && matchUrl(entry.pageUrl)) {
           delete pageCache[imgUrl];
+          removedCacheCount++;
+        }
+      }
+      for (const [h, entry] of Object.entries(pageHashCache)) {
+        if (entry && matchUrl(entry.pageUrl)) {
+          delete pageHashCache[h];
           removedCacheCount++;
         }
       }
       // Also reset chapter translatedPages count if present
       for (const s of Object.values(seriesLibrary)) {
-        if (s?.chapters && s.chapters[pageUrl]) {
-          s.chapters[pageUrl].translatedPages = 0;
+        if (s?.chapters) {
+          for (const [k, c] of Object.entries(s.chapters)) {
+            if (matchUrl(k) || matchUrl(c?.url)) {
+              c.translatedPages = 0;
+            }
+          }
         }
       }
     }
 
-    await chrome.storage.local.set({ history: nextHistory, pageCache, chapterCache, seriesLibrary });
+    await chrome.storage.local.set({
+      history: nextHistory,
+      pageCache,
+      chapterCache,
+      pageHashCache,
+      seriesLibrary
+    });
     return { history: nextHistory, seriesLibrary, removedCacheCount };
   });
 }
 
 export function deleteChapterTranslationCache(pageUrl) {
   return withStorageLock(async () => {
-    const { pageCache = {}, chapterCache = {}, seriesLibrary = {} } = await chrome.storage.local.get([
+    const {
+      pageCache = {},
+      chapterCache = {},
+      pageHashCache = {},
+      seriesLibrary = {}
+    } = await chrome.storage.local.get([
       "pageCache",
       "chapterCache",
+      "pageHashCache",
       "seriesLibrary"
     ]);
     let removedCacheCount = 0;
     if (pageUrl) {
-      if (chapterCache[pageUrl]) {
-        delete chapterCache[pageUrl];
-        removedCacheCount++;
+      const normUrl = normalizeChapterUrl(pageUrl);
+      const matchUrl = (u) => {
+        if (!u) return false;
+        return u === pageUrl || (normUrl && normalizeChapterUrl(u) === normUrl);
+      };
+      for (const k of Object.keys(chapterCache)) {
+        if (matchUrl(k)) {
+          delete chapterCache[k];
+          removedCacheCount++;
+        }
       }
       for (const [imgUrl, entry] of Object.entries(pageCache)) {
-        if (entry && entry.pageUrl === pageUrl) {
+        if (entry && matchUrl(entry.pageUrl)) {
           delete pageCache[imgUrl];
           removedCacheCount++;
         }
       }
+      for (const [h, entry] of Object.entries(pageHashCache)) {
+        if (entry && matchUrl(entry.pageUrl)) {
+          delete pageHashCache[h];
+          removedCacheCount++;
+        }
+      }
       for (const s of Object.values(seriesLibrary)) {
-        if (s?.chapters && s.chapters[pageUrl]) {
-          s.chapters[pageUrl].translatedPages = 0;
+        if (s?.chapters) {
+          for (const [k, c] of Object.entries(s.chapters)) {
+            if (matchUrl(k) || matchUrl(c?.url)) {
+              c.translatedPages = 0;
+            }
+          }
         }
       }
     }
-    await chrome.storage.local.set({ pageCache, chapterCache, seriesLibrary });
+    await chrome.storage.local.set({ pageCache, chapterCache, pageHashCache, seriesLibrary });
     return { removedCacheCount, seriesLibrary };
   });
 }
@@ -920,6 +1582,7 @@ export function clearAllHistory(deleteAllCache = false) {
     if (deleteAllCache) {
       payload.pageCache = {};
       payload.chapterCache = {};
+      payload.pageHashCache = {};
     }
     await chrome.storage.local.set(payload);
     return { cleared: true };
@@ -927,6 +1590,7 @@ export function clearAllHistory(deleteAllCache = false) {
 }
 
 export async function getHistory() {
+  await ensureChapterDedupeMigration();
   const { history = [] } = await chrome.storage.local.get("history");
   return history;
 }

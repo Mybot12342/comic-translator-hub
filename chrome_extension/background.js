@@ -9,24 +9,31 @@ import {
   deleteGoogleAccount,
   deleteHistoryItem,
   deleteSeries,
+  exportTranslationMemory,
   getCachedPage,
+  getCachedPagesByHashes,
   getChapterCache,
   getDiscoveredModels,
   getErrorLogs,
   getHistory,
+  getMemoryStats,
   getQuotaStatus,
   getSeriesGlossary,
   getSeriesLibrary,
+  getSeriesMemory,
   getSettings,
+  importTranslationMemory,
   isUsableTranslationModel,
   markModelDailyExhausted,
   normalizeSeriesKey,
   saveDiscoveredModels,
   saveSettings,
   setCachedPage,
+  setCachedPageHash,
   setChapterCache,
   setModelUsageOverride,
   switchGoogleAccount,
+  updateSeriesMeta,
   upsertGoogleAccount,
   upsertSeriesProgress
 } from "./lib/storage.js";
@@ -228,7 +235,8 @@ async function handleMessage(msg, sender) {
       const history = await getHistory();
       const errorLogs = await getErrorLogs();
       const discoveredModels = await getDiscoveredModels();
-      return { settings, quota, seriesLibrary, history, errorLogs, discoveredModels };
+      const memoryStats = await getMemoryStats();
+      return { settings, quota, seriesLibrary, history, errorLogs, discoveredModels, memoryStats };
     }
 
     case "SET_MODEL_USAGE_OVERRIDE": {
@@ -407,6 +415,11 @@ async function handleMessage(msg, sender) {
       };
     }
 
+    case "UPDATE_SERIES_META": {
+      const seriesLibrary = await updateSeriesMeta(msg.seriesTitle, msg.patch || {});
+      return { seriesLibrary };
+    }
+
     case "CLEAR_ALL_SERIES": {
       await clearAllSeries();
       return {
@@ -417,7 +430,7 @@ async function handleMessage(msg, sender) {
 
     case "CLEAR_CACHE": {
       await clearTranslationCache();
-      return { cleared: true };
+      return { cleared: true, memoryStats: await getMemoryStats() };
     }
 
     case "DELETE_HISTORY_ITEM": {
@@ -429,7 +442,8 @@ async function handleMessage(msg, sender) {
       const res = await deleteChapterTranslationCache(msg.pageUrl);
       return {
         ...res,
-        history: await getHistory()
+        history: await getHistory(),
+        memoryStats: await getMemoryStats()
       };
     }
 
@@ -437,8 +451,32 @@ async function handleMessage(msg, sender) {
       await clearAllHistory(Boolean(msg.deleteAllCache));
       return {
         history: await getHistory(),
-        seriesLibrary: await getSeriesLibrary()
+        seriesLibrary: await getSeriesLibrary(),
+        memoryStats: await getMemoryStats()
       };
+    }
+
+    case "GET_CACHED_BY_HASH": {
+      const hits = await getCachedPagesByHashes(msg.queries, msg.maxDistance ?? 3);
+      return { hits };
+    }
+
+    case "SAVE_PAGE_HASH": {
+      await setCachedPageHash(msg.imageHash, {
+        bubbles: msg.bubbles,
+        context_summary: msg.context_summary,
+        aspect: msg.imageAspect,
+        pageUrl: msg.pageUrl || sender?.tab?.url || ""
+      });
+      return { saved: true };
+    }
+
+    case "EXPORT_MEMORY": {
+      return { data: await exportTranslationMemory() };
+    }
+
+    case "IMPORT_MEMORY": {
+      return await importTranslationMemory(msg.data);
     }
 
     case "OPEN_SIDEPANEL": {
@@ -480,14 +518,26 @@ async function handleMessage(msg, sender) {
     }
 
     case "SAVE_MANUAL_EDIT": {
-      const { imageUrl, bubbles, context_summary, pageUrl } = msg;
-      const existing = (await getCachedPage(imageUrl)) || {};
-      await setCachedPage(imageUrl, {
-        ...existing,
-        bubbles,
-        context_summary: context_summary ?? existing.context_summary ?? "",
-        pageUrl: pageUrl || existing.pageUrl || sender?.tab?.url || ""
-      });
+      const { imageUrl, bubbles, context_summary, pageUrl, imageHash, imageAspect } = msg;
+      const existing = imageUrl ? (await getCachedPage(imageUrl)) || {} : {};
+      const resolvedPageUrl = pageUrl || existing.pageUrl || sender?.tab?.url || "";
+      const resolvedContext = context_summary ?? existing.context_summary ?? "";
+      if (imageUrl) {
+        await setCachedPage(imageUrl, {
+          ...existing,
+          bubbles,
+          context_summary: resolvedContext,
+          pageUrl: resolvedPageUrl
+        });
+      }
+      if (imageHash) {
+        await setCachedPageHash(imageHash, {
+          bubbles,
+          context_summary: resolvedContext,
+          aspect: imageAspect || 0,
+          pageUrl: resolvedPageUrl
+        });
+      }
       return { saved: true };
     }
 
@@ -534,6 +584,8 @@ async function handleMessage(msg, sender) {
       const {
         imageUrl,
         inlineDataUrl,
+        imageHash = "",
+        imageAspect = 0,
         pageTitle,
         pageUrl,
         pageIndex = 1,
@@ -549,7 +601,7 @@ async function handleMessage(msg, sender) {
 
       const refUrl = pageUrl || sender?.tab?.url || "";
 
-      // 1. Check cache first (0 API cost!)
+      // 1. Check cache first (URL cache, then visual dHash cache — 0 API cost!)
       if (!bypassCache && imageUrl) {
         const cached = await getCachedPage(imageUrl);
         if (cached && Array.isArray(cached.bubbles)) {
@@ -558,8 +610,31 @@ async function handleMessage(msg, sender) {
             : await fetchImageAsBase64(imageUrl, refUrl).catch(() => null);
           return {
             fromCache: true,
+            cacheSource: "url",
             bubbles: cached.bubbles,
             context_summary: cached.context_summary || prevContext,
+            imageDataUrl: img?.dataUrl || null,
+            quota: await getQuotaStatus(settings, getTpmSnapshot())
+          };
+        }
+      }
+      if (!bypassCache && imageHash) {
+        const hashHits = await getCachedPagesByHashes(
+          [{ key: "q", hash: imageHash, aspect: imageAspect }],
+          3
+        );
+        const cachedByHash = hashHits.q;
+        if (cachedByHash && Array.isArray(cachedByHash.bubbles)) {
+          const img = inlineDataUrl
+            ? await fetchImageAsBase64(inlineDataUrl)
+            : imageUrl
+              ? await fetchImageAsBase64(imageUrl, refUrl).catch(() => null)
+              : null;
+          return {
+            fromCache: true,
+            cacheSource: "dhash",
+            bubbles: cachedByHash.bubbles,
+            context_summary: cachedByHash.context_summary || prevContext,
             imageDataUrl: img?.dataUrl || null,
             quota: await getQuotaStatus(settings, getTpmSnapshot())
           };
@@ -639,7 +714,9 @@ async function handleMessage(msg, sender) {
           }
         }
       }
-      const glossary = await getSeriesGlossary(seriesTitle);
+      const seriesMem = await getSeriesMemory(seriesTitle);
+      const glossary = seriesMem.glossary;
+      const effectivePrevContext = prevContext || seriesMem.lastContext || "";
       let recordedViaCallback = false;
       let result;
       try {
@@ -652,12 +729,14 @@ async function handleMessage(msg, sender) {
           readingOrder: settings.readingOrder,
           sourceLang: settings.sourceLang,
           glossary,
-          prevContext,
+          prevContext: effectivePrevContext,
           pageIndex,
           totalPages,
           preferredModel,
           exhaustedModels,
           singleBubble,
+          fastMode: Boolean(seriesMem.fastModeActive),
+          seriesProfile: seriesMem.compactProfile || "",
           onRequestAttempt: async ({ model }) => {
             recordedViaCallback = true;
             await addTokenUsage({ totalTokens: 0, requests: 1 }, model);
@@ -677,11 +756,19 @@ async function handleMessage(msg, sender) {
         throw err;
       }
 
-      // 5. Save cache, per-model exact usageMetadata counter (only if callback didn't already fire), and series/history Hub
+      // 5. Save cache (URL + visual dHash), per-model exact usageMetadata counter (only if callback didn't already fire), and series/history Hub
       if (imageUrl) {
         await setCachedPage(imageUrl, {
           bubbles: result.bubbles,
           context_summary: result.context_summary,
+          pageUrl: refUrl
+        });
+      }
+      if (imageHash) {
+        await setCachedPageHash(imageHash, {
+          bubbles: result.bubbles,
+          context_summary: result.context_summary,
+          aspect: imageAspect,
           pageUrl: refUrl
         });
       }
@@ -695,6 +782,7 @@ async function handleMessage(msg, sender) {
         chapterTitle: pageTitle || seriesTitle,
         pageUrl,
         coverUrl: imageUrl,
+        comicType: settings.comicType || "manga",
         pagesTranslatedDelta: 1,
         glossaryUpdates: result.glossary_updates,
         contextSummary: result.context_summary
@@ -707,6 +795,8 @@ async function handleMessage(msg, sender) {
         imageDataUrl: img.dataUrl,
         tokensUsed: result.tokensUsed,
         usedModel: result.usedModel,
+        fastModeUsed: Boolean(result.fastModeUsed),
+        translatedChaptersCount: seriesMem.translatedChaptersCount,
         quota: quotaAfter
       };
     }

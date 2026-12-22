@@ -75,41 +75,245 @@ function attachInlineConfirm(btn, defaultLabel, confirmLabel, onConfirm) {
   });
 }
 
-function renderSeries(seriesLibrary) {
-  const list = document.getElementById("series-list");
-  const entries = Object.values(seriesLibrary || {});
-  list.innerHTML = "";
+let activeSeriesFilter = "all"; // "all" | "manga" | "manhwa_manhua"
+const expandedSeriesSet = new Set();
+let latestSeriesLibrary = {};
 
+function getSeriesGroup(comicType) {
+  const t = String(comicType || "").toLowerCase();
+  return t === "manhwa" || t === "manhua" ? "manhwa_manhua" : "manga";
+}
+
+function updateSeriesFilterButtons(mangaCount, manhwaCount) {
+  const total = mangaCount + manhwaCount;
+  const bAll = document.getElementById("series-filter-all");
+  const bManga = document.getElementById("series-filter-manga");
+  const bManhwa = document.getElementById("series-filter-manhwa");
+  if (bAll) {
+    bAll.textContent = `Tất cả (${total})`;
+    bAll.classList.toggle("active", activeSeriesFilter === "all");
+  }
+  if (bManga) {
+    bManga.textContent = `1. Manga (${mangaCount})`;
+    bManga.classList.toggle("active", activeSeriesFilter === "manga");
+  }
+  if (bManhwa) {
+    bManhwa.textContent = `2. Manhwa/Manhua (${manhwaCount})`;
+    bManhwa.classList.toggle("active", activeSeriesFilter === "manhwa_manhua");
+  }
+}
+
+function buildSeriesCard(s) {
+  const chaps = Object.values(s.chapters || {});
+  const withPages = chaps.filter((c) => Number(c?.translatedPages || 0) > 0).length;
+  const translatedChaps = withPages > 0 ? withPages : chaps.length;
+  const latestChap = chaps[chaps.length - 1];
+  const totalPages = chaps.reduce((sum, c) => sum + (c.translatedPages || 0), 0);
+  const group = getSeriesGroup(s.comicType);
+  const bible = s.bible && typeof s.bible === "object" ? s.bible : {};
+  const fastModeOverride =
+    bible.fastModeOverride === true
+      ? true
+      : bible.fastModeOverride === false
+        ? false
+        : null;
+  const notes = Array.isArray(bible.worldNotes) ? bible.worldNotes.filter(Boolean) : [];
+  const hasUsableMemory = Boolean(
+    String(bible.protagonist || "").trim() ||
+      String(bible.setting || "").trim() ||
+      notes.length >= 3 ||
+      (s.glossary || []).length >= 3
+  );
+  const fastModeActive =
+    hasUsableMemory &&
+    (fastModeOverride === true || (fastModeOverride !== false && translatedChaps >= 10));
+  const progressPct = Math.min(100, Math.round((translatedChaps / 10) * 100));
+  const remaining = Math.max(0, 10 - translatedChaps);
+  const isExpanded = expandedSeriesSet.has(s.title);
+
+  const card = document.createElement("div");
+  card.className = "card";
+  card.innerHTML = `
+    <div class="card-title"></div>
+    <div class="series-card-badges">
+      <span class="series-badge ${group === "manhwa_manhua" ? "manhwa" : "manga"}">${group === "manhwa_manhua" ? "Manhwa / Manhua" : "Manga"}</span>
+      <span class="series-badge ${fastModeActive ? "fast" : "learn"}">${fastModeActive ? "⚡ Dịch Nhanh" : `🧠 Học ngữ cảnh ${translatedChaps}/10 chap`}</span>
+    </div>
+    <div class="card-meta">Tổng: <b>${translatedChaps} chap</b> • ${totalPages} lượt dịch • ${(s.glossary || []).length} thuật ngữ xưng hô<br/>Cập nhật: ${s.updatedAt || ""}</div>
+    ${fastModeActive ? "" : `
+      <div class="series-prog-wrap">
+        <div class="series-prog-top">
+          <span>Ngữ cảnh nhân vật &amp; môi trường</span>
+          <span>Còn ${remaining} chap → Dịch Nhanh</span>
+        </div>
+        <div class="series-prog-bar"><div class="series-prog-fill" style="width:${progressPct}%;"></div></div>
+      </div>
+    `}
+    <div class="card-actions" style="flex-wrap:wrap;">
+      <button type="button" class="btn btn-primary btn-small open-btn">Đọc tiếp</button>
+      <button type="button" class="btn btn-small toggle-drawer-btn">${isExpanded ? "Thu gọn" : `Chap & Hồ sơ (${translatedChaps})`}</button>
+      <button type="button" class="btn btn-small move-group-btn">${group === "manhwa_manhua" ? "→ Manga" : "→ Manhwa/Manhua"}</button>
+      <button type="button" class="btn btn-small del-btn">Xóa</button>
+    </div>
+    <div class="series-drawer${isExpanded ? " open" : ""}">
+      <div class="series-bible-box">
+        <div style="font-size:11px;font-weight:700;color:#93c5fd;margin-bottom:3px;">Hồ sơ bộ truyện (tiết kiệm token khi Dịch Nhanh)</div>
+        <label style="margin-top:2px;">Nhân vật chính &amp; xưng hô</label>
+        <input type="text" class="bible-protagonist" placeholder="vd: Sung Jin-Woo (anh/em với Cha Hae-In, gọi Hệ thống)" />
+        <label>Môi trường / Bối cảnh</label>
+        <input type="text" class="bible-setting" placeholder="vd: Thế giới thợ săn hiện đại, hầm ngục quái vật" />
+        <div class="series-notes-preview"></div>
+        <div style="display:flex;gap:5px;margin-top:7px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-primary btn-small bible-save-btn">Lưu hồ sơ</button>
+          <button type="button" class="btn btn-small bible-mode-btn" ${!fastModeActive && !hasUsableMemory ? 'disabled title="Cần dịch ít nhất 1 chap để có bộ nhớ ngữ cảnh trước"' : ""}>${fastModeActive ? "🔄 Học thêm ngữ cảnh" : "⚡ Bật Dịch Nhanh sớm"}</button>
+        </div>
+        <div class="hint bible-msg" style="margin:4px 0 0;font-size:10.5px;"></div>
+      </div>
+      <div style="font-size:11px;font-weight:700;color:#cbd5e1;margin-bottom:4px;">Danh sách chap đã dịch (${chaps.length})</div>
+      <div class="series-chap-list"></div>
+    </div>
+  `;
+
+  card.querySelector(".card-title").textContent = s.title;
+  const protInput = card.querySelector(".bible-protagonist");
+  const setInput = card.querySelector(".bible-setting");
+  protInput.value = String(bible.protagonist || "");
+  setInput.value = String(bible.setting || "");
+  const notesEl = card.querySelector(".series-notes-preview");
+  notesEl.textContent = notes.length
+    ? `AI đã ghi nhớ (${notes.length}): ${notes.slice(-3).join(" • ")}`
+    : "Chưa có ghi chú tự động — hãy dịch thêm vài chap để AI tự tổng hợp.";
+
+  const chapListEl = card.querySelector(".series-chap-list");
+  if (!chaps.length) {
+    chapListEl.innerHTML = `<div class="hint" style="margin:0;">Chưa có chap nào.</div>`;
+  } else {
+    for (const c of [...chaps].reverse()) {
+      const row = document.createElement("div");
+      row.className = "series-chap-item";
+      row.innerHTML = `
+        <div class="series-chap-info">
+          <div class="series-chap-title"></div>
+          <div class="series-chap-meta"></div>
+        </div>
+        <button type="button" class="btn btn-small chap-open-btn">Mở</button>
+      `;
+      row.querySelector(".series-chap-title").textContent = c.title || "Chapter";
+      row.querySelector(".series-chap-meta").textContent = `${c.translatedPages || 0} lượt dịch • ${c.updatedAt || ""}`;
+      row.querySelector(".chap-open-btn").addEventListener("click", () => {
+        if (c.url) chrome.tabs.create({ url: c.url });
+      });
+      chapListEl.appendChild(row);
+    }
+  }
+
+  card.querySelector(".open-btn").addEventListener("click", () => {
+    if (latestChap?.url) chrome.tabs.create({ url: latestChap.url });
+  });
+
+  const drawer = card.querySelector(".series-drawer");
+  const toggleBtn = card.querySelector(".toggle-drawer-btn");
+  toggleBtn.addEventListener("click", () => {
+    const open = drawer.classList.toggle("open");
+    if (open) expandedSeriesSet.add(s.title);
+    else expandedSeriesSet.delete(s.title);
+    toggleBtn.textContent = open ? "Thu gọn" : `Chap & Hồ sơ (${translatedChaps})`;
+  });
+
+  card.querySelector(".move-group-btn").addEventListener("click", async () => {
+    const nextType = group === "manhwa_manhua" ? "manga" : "manhwa";
+    const resp = await sendBg({
+      type: "UPDATE_SERIES_META",
+      seriesTitle: s.title,
+      patch: { comicType: nextType }
+    });
+    renderSeries(resp.seriesLibrary);
+  });
+
+  card.querySelector(".bible-save-btn").addEventListener("click", async () => {
+    const msg = card.querySelector(".bible-msg");
+    try {
+      const resp = await sendBg({
+        type: "UPDATE_SERIES_META",
+        seriesTitle: s.title,
+        patch: {
+          protagonist: protInput.value.trim(),
+          setting: setInput.value.trim()
+        }
+      });
+      latestSeriesLibrary = resp.seriesLibrary || latestSeriesLibrary;
+      if (msg) {
+        msg.style.color = "#86efac";
+        msg.textContent = "✓ Đã lưu hồ sơ bộ truyện!";
+      }
+    } catch (err) {
+      if (msg) {
+        msg.style.color = "#fca5a5";
+        msg.textContent = `⚠ ${err.message}`;
+      }
+    }
+  });
+
+  card.querySelector(".bible-mode-btn").addEventListener("click", async () => {
+    const nextOverride = fastModeActive ? false : true;
+    const resp = await sendBg({
+      type: "UPDATE_SERIES_META",
+      seriesTitle: s.title,
+      patch: { fastModeOverride: nextOverride }
+    });
+    renderSeries(resp.seriesLibrary);
+  });
+
+  attachInlineConfirm(card.querySelector(".del-btn"), "Xóa", "Xác nhận xóa?", async () => {
+    expandedSeriesSet.delete(s.title);
+    const resp = await sendBg({ type: "DELETE_SERIES", seriesTitle: s.title });
+    renderSeries(resp.seriesLibrary);
+    renderHistory(resp.history);
+  });
+
+  return card;
+}
+
+function renderSeries(seriesLibrary) {
+  latestSeriesLibrary = seriesLibrary || {};
+  const list = document.getElementById("series-list");
+  if (!list) return;
+  const entries = Object.values(latestSeriesLibrary);
+  const mangaEntries = entries.filter((s) => getSeriesGroup(s.comicType) === "manga");
+  const manhwaEntries = entries.filter((s) => getSeriesGroup(s.comicType) === "manhwa_manhua");
+  updateSeriesFilterButtons(mangaEntries.length, manhwaEntries.length);
+
+  list.innerHTML = "";
   if (!entries.length) {
     list.innerHTML = `<div class="hint">Chưa có bộ truyện nào. Mở một trang web truyện và bấm <b>1. Dịch toàn truyện</b> để bắt đầu!</div>`;
     return;
   }
 
-  for (const s of entries) {
-    const chaps = Object.values(s.chapters || {});
-    const latestChap = chaps[chaps.length - 1];
-    const totalPages = chaps.reduce((sum, c) => sum + (c.translatedPages || 0), 0);
+  const appendGroup = (title, items) => {
+    const head = document.createElement("div");
+    head.className = "series-group-head";
+    head.innerHTML = `<span>${title}</span><span>${items.length} bộ</span>`;
+    list.appendChild(head);
+    if (!items.length) {
+      const empty = document.createElement("div");
+      empty.className = "hint";
+      empty.style.margin = "2px 0 8px";
+      empty.textContent = "Chưa có bộ truyện nào trong nhóm này.";
+      list.appendChild(empty);
+      return;
+    }
+    for (const s of items) {
+      list.appendChild(buildSeriesCard(s));
+    }
+  };
 
-    const card = document.createElement("div");
-    card.className = "card";
-    card.innerHTML = `
-      <div class="card-title"></div>
-      <div class="card-meta">${chaps.length} chap • ${totalPages} lượt dịch • ${(s.glossary || []).length} thuật ngữ xưng hô<br/>Cập nhật: ${s.updatedAt || ""}</div>
-      <div class="card-actions">
-        <button class="btn btn-primary btn-small open-btn">Đọc tiếp</button>
-        <button class="btn btn-small del-btn">Xóa</button>
-      </div>
-    `;
-    card.querySelector(".card-title").textContent = s.title;
-    card.querySelector(".open-btn").addEventListener("click", () => {
-      if (latestChap?.url) chrome.tabs.create({ url: latestChap.url });
-    });
-    attachInlineConfirm(card.querySelector(".del-btn"), "Xóa", "Xác nhận xóa?", async () => {
-      const resp = await sendBg({ type: "DELETE_SERIES", seriesTitle: s.title });
-      renderSeries(resp.seriesLibrary);
-      renderHistory(resp.history);
-    });
-    list.appendChild(card);
+  if (activeSeriesFilter === "manga") {
+    appendGroup("📖 1. Manga (Nhật)", mangaEntries);
+  } else if (activeSeriesFilter === "manhwa_manhua") {
+    appendGroup("🎨 2. Manhwa / Manhua", manhwaEntries);
+  } else {
+    appendGroup("📖 1. Manga (Nhật)", mangaEntries);
+    appendGroup("🎨 2. Manhwa / Manhua", manhwaEntries);
   }
 }
 
@@ -146,6 +350,7 @@ function renderHistory(history) {
       async () => {
         const resp = await sendBg({ type: "DELETE_CHAPTER_CACHE", pageUrl: h.url });
         renderSeries(resp.seriesLibrary);
+        if (resp.memoryStats) renderMemoryStats(resp.memoryStats);
         const btn = card.querySelector(".del-cache-btn");
         if (btn) btn.textContent = `Đã xóa (${resp.removedCacheCount || 0})`;
       }
@@ -191,6 +396,78 @@ function renderErrorLogs(errorLogs) {
   }
 }
 
+const GENRE_OPTIONS = [
+  "Hành động",
+  "Fantasy",
+  "Hệ thống / Thợ săn",
+  "Hồi quy / Trọng sinh",
+  "Tu tiên / Tiên hiệp",
+  "Võ lâm / Murim",
+  "Isekai / Chuyển sinh",
+  "Đô thị",
+  "Học đường / Đời thường",
+  "Hài hước",
+  "Lãng mạn / Ngôn tình",
+  "Kinh dị / Trinh thám"
+];
+
+function getActiveSelectedGenres(s = currentSettings) {
+  if (Array.isArray(s?.selectedGenres) && s.selectedGenres.length > 0) {
+    return s.selectedGenres.slice(0, 5);
+  }
+  const raw = String(s?.defaultGenre || "").toLowerCase();
+  const matched = GENRE_OPTIONS.filter((opt) =>
+    raw
+      .split(/[,/]+/)
+      .map((t) => t.trim())
+      .filter(Boolean)
+      .some((t) => opt.toLowerCase().includes(t) || t.includes(opt.toLowerCase()))
+  );
+  return matched.length ? matched.slice(0, 5) : ["Hành động", "Fantasy"];
+}
+
+function renderQuickGenreChips(selectedGenres) {
+  const wrap = document.getElementById("quick-genre-chips");
+  const summary = document.getElementById("quick-genre-summary");
+  const selected = Array.isArray(selectedGenres) && selectedGenres.length
+    ? selectedGenres.slice(0, 5)
+    : ["Hành động", "Fantasy"];
+  if (summary) summary.textContent = `${selected.length}/5`;
+  if (!wrap) return;
+  wrap.innerHTML = "";
+
+  for (const genre of GENRE_OPTIONS) {
+    const isOn = selected.includes(genre);
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = `genre-chip${isOn ? " active" : ""}`;
+    chip.textContent = isOn ? `✓ ${genre}` : genre;
+    chip.addEventListener("click", async () => {
+      const cur = getActiveSelectedGenres(currentSettings);
+      let next;
+      if (cur.includes(genre)) {
+        if (cur.length <= 1) {
+          const msg = document.getElementById("action-msg");
+          if (msg) msg.textContent = "Cần giữ lại ít nhất 1 thể loại.";
+          return;
+        }
+        next = cur.filter((g) => g !== genre);
+      } else {
+        if (cur.length >= 5) {
+          const msg = document.getElementById("action-msg");
+          if (msg) msg.textContent = "Tối đa 5 thể loại cùng lúc — hãy bỏ bớt 1 thẻ trước.";
+          return;
+        }
+        next = [...cur, genre];
+      }
+      currentSettings.selectedGenres = next;
+      currentSettings.defaultGenre = next.join(", ");
+      await onQuickComicOptionChange();
+    });
+    wrap.appendChild(chip);
+  }
+}
+
 function populateSettings(s) {
   currentSettings = { ...s };
   document.getElementById("set-provider").value = s.provider || "gemini";
@@ -200,9 +477,8 @@ function populateSettings(s) {
   document.getElementById("set-limit").value = s.dailyTokenLimit || 250000;
   document.getElementById("set-warn").value = s.warnThresholdPercent || 80;
   const qType = document.getElementById("quick-comic-type");
-  const qGenre = document.getElementById("quick-genre");
   if (qType) qType.value = s.comicType || "manga";
-  if (qGenre) qGenre.value = s.defaultGenre || "Hành động / Fantasy";
+  renderQuickGenreChips(getActiveSelectedGenres(s));
   document.getElementById("set-font-scale").value = s.fontScale || 1.0;
   document.getElementById("font-scale-val").textContent = `${Math.round((s.fontScale || 1) * 100)}%`;
   document.getElementById("set-show-fab").checked = s.showFab !== false;
@@ -605,12 +881,24 @@ function renderGoogleAccounts(settings) {
   }
 }
 
+function renderMemoryStats(stats) {
+  const bar = document.getElementById("memory-stats-bar");
+  if (!bar) return;
+  const fmt = (n) => Number(n || 0).toLocaleString("vi-VN");
+  const hashPages = Number(stats?.hashPages || 0);
+  const maxHash = Number(stats?.maxHashPages || 3000);
+  const glossaryTerms = Number(stats?.glossaryTerms || 0);
+  bar.innerHTML =
+    `Bộ nhớ vân tay ảnh (dHash): <b>${fmt(hashPages)} / ${fmt(maxHash)}</b> trang • Thuật ngữ: <b>${fmt(glossaryTerms)}</b> từ`;
+}
+
 async function refreshAll() {
   const data = await sendBg({ type: "GET_BOOTSTRAP" });
   discoveredModelsCache = data.discoveredModels || [];
   renderQuota(data.quota);
   renderSeries(data.seriesLibrary);
   renderHistory(data.history);
+  renderMemoryStats(data.memoryStats);
   renderErrorLogs(data.errorLogs);
   populateSettings(data.settings);
   renderGoogleAccounts(data.settings);
@@ -760,12 +1048,13 @@ document.getElementById("btn-save-ai").addEventListener("click", async () => {
 
 async function onQuickComicOptionChange() {
   const comicType = document.getElementById("quick-comic-type")?.value || "manga";
-  const defaultGenre = document.getElementById("quick-genre")?.value || "Hành động / Fantasy";
+  const selectedGenres = getActiveSelectedGenres(currentSettings);
+  const defaultGenre = selectedGenres.join(", ");
   const readingOrder = comicType === "manga" ? "RTL" : "LTR";
   const layoutMode = comicType === "manhwa" || comicType === "manhua" ? "long_strip" : currentSettings.layoutMode || "auto";
   const resp = await sendBg({
     type: "SAVE_SETTINGS",
-    settings: { comicType, defaultGenre, readingOrder, layoutMode }
+    settings: { comicType, selectedGenres, defaultGenre, readingOrder, layoutMode }
   });
   currentSettings = { ...resp.settings };
   populateSettings(resp.settings);
@@ -775,7 +1064,19 @@ async function onQuickComicOptionChange() {
 }
 
 document.getElementById("quick-comic-type")?.addEventListener("change", onQuickComicOptionChange);
-document.getElementById("quick-genre")?.addEventListener("change", onQuickComicOptionChange);
+
+document.getElementById("series-filter-all")?.addEventListener("click", () => {
+  activeSeriesFilter = "all";
+  renderSeries(latestSeriesLibrary);
+});
+document.getElementById("series-filter-manga")?.addEventListener("click", () => {
+  activeSeriesFilter = "manga";
+  renderSeries(latestSeriesLibrary);
+});
+document.getElementById("series-filter-manhwa")?.addEventListener("click", () => {
+  activeSeriesFilter = "manhwa_manhua";
+  renderSeries(latestSeriesLibrary);
+});
 
 document.getElementById("btn-save-settings").addEventListener("click", async () => {
   const next = {
@@ -792,7 +1093,8 @@ document.getElementById("btn-save-settings").addEventListener("click", async () 
     comicType: currentSettings.comicType || "manga",
     readingOrder: currentSettings.readingOrder || "RTL",
     layoutMode: currentSettings.layoutMode || "auto",
-    defaultGenre: currentSettings.defaultGenre || "Hành động / Fantasy",
+    selectedGenres: getActiveSelectedGenres(currentSettings),
+    defaultGenre: getActiveSelectedGenres(currentSettings).join(", "),
     fontScale: parseFloat(document.getElementById("set-font-scale").value) || 1.0,
     showFab: document.getElementById("set-show-fab").checked,
     skipColorCreditInManga: document.getElementById("set-skip-color").checked,
@@ -829,10 +1131,14 @@ document.getElementById("btn-estimate")?.addEventListener("click", async () => {
       : readyModels === 0
         ? `<span style="color:#fca5a5;font-weight:700;">⛔ Các model đã hết RPD hôm nay</span>`
         : `<span style="color:#fde68a;font-weight:700;">⚠ Thiếu RPD (dịch được ~${r.maxPagesFit}/${r.uncachedPages} trang)</span>`;
+    const bundleNote =
+      Number(r.bundleCount || 0) > 0 && Number(r.bundleCount) < Number(r.uncachedPages || 0)
+        ? ` → <b>${fmt(r.bundleCount)} lô ghép</b>`
+        : "";
     box.innerHTML = `
       <div style="font-size:11.5px;line-height:1.5;">
         <div><b>1 trang:</b> ~${r.avgRpdPerPage || 1} RPD • ~${fmt(r.avgPerPage)} token</div>
-        <div><b>Toàn chap (${r.totalPages} trang, ${r.cachedCount} cache = 0):</b> ~<b>${fmt(estRpd)} RPD</b> • ~${fmt(r.totalEstTokens)} token</div>
+        <div><b>Toàn chap (${r.totalPages} trang, ${r.cachedCount} cache = 0${bundleNote}):</b> ~<b>${fmt(estRpd)} RPD</b> • ~<b>${fmt(r.totalEstTokens)}</b> token</div>
         <div><b>Còn lại hôm nay (PT):</b> <b>${fmt(remainingRpd)} RPD</b> (${fmt(r.remainingQuota)} tok)</div>
         <div>${statusLine}</div>
       </div>
@@ -898,6 +1204,7 @@ attachInlineConfirm(
     const resp = await sendBg({ type: "CLEAR_ALL_HISTORY", deleteAllCache: true });
     renderHistory(resp.history);
     renderSeries(resp.seriesLibrary);
+    if (resp.memoryStats) renderMemoryStats(resp.memoryStats);
   }
 );
 
@@ -906,9 +1213,80 @@ attachInlineConfirm(
   "Xóa tất cả cache",
   "Xác nhận xóa cache?",
   async () => {
-    await sendBg({ type: "CLEAR_CACHE" });
+    const resp = await sendBg({ type: "CLEAR_CACHE" });
+    if (resp.memoryStats) renderMemoryStats(resp.memoryStats);
   }
 );
+
+document.getElementById("btn-export-memory")?.addEventListener("click", async () => {
+  const msg = document.getElementById("memory-io-msg");
+  try {
+    const resp = await sendBg({ type: "EXPORT_MEMORY" });
+    const json = JSON.stringify(resp.data || {}, null, 2);
+    const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const day = new Date().toISOString().slice(0, 10);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `comic-translator-memory-${day}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const hashCount = Object.keys(resp.data?.pageHashCache || {}).length;
+    const seriesCount = Object.keys(resp.data?.seriesLibrary || {}).length;
+    if (msg) {
+      msg.style.color = "#86efac";
+      msg.textContent = `✓ Đã xuất ${hashCount.toLocaleString("vi-VN")} trang dHash & ${seriesCount} bộ truyện (không kèm API Key).`;
+    }
+  } catch (err) {
+    if (msg) {
+      msg.style.color = "#fca5a5";
+      msg.textContent = `⚠ Lỗi xuất bộ nhớ: ${err.message}`;
+    }
+  }
+});
+
+document.getElementById("btn-import-memory")?.addEventListener("click", () => {
+  document.getElementById("input-import-memory")?.click();
+});
+
+document.getElementById("input-import-memory")?.addEventListener("change", (e) => {
+  const input = e.target;
+  const file = input?.files?.[0];
+  if (!file) return;
+  const msg = document.getElementById("memory-io-msg");
+  const reader = new FileReader();
+  reader.onload = async () => {
+    try {
+      const parsed = JSON.parse(String(reader.result || "{}"));
+      const resp = await sendBg({ type: "IMPORT_MEMORY", data: parsed });
+      if (resp.seriesLibrary) renderSeries(resp.seriesLibrary);
+      if (resp.stats) renderMemoryStats(resp.stats);
+      if (msg) {
+        msg.style.color = "#86efac";
+        msg.textContent =
+          `✓ Đã nhập ${Number(resp.importedHashPages || 0).toLocaleString("vi-VN")} trang dHash, ` +
+          `${Number(resp.importedSeries || 0)} bộ truyện (+${Number(resp.importedGlossaryTerms || 0)} thuật ngữ mới).`;
+      }
+    } catch (err) {
+      if (msg) {
+        msg.style.color = "#fca5a5";
+        msg.textContent = `⚠ Lỗi nhập JSON: ${err.message}`;
+      }
+    } finally {
+      input.value = "";
+    }
+  };
+  reader.onerror = () => {
+    if (msg) {
+      msg.style.color = "#fca5a5";
+      msg.textContent = "⚠ Không đọc được file JSON đã chọn.";
+    }
+    input.value = "";
+  };
+  reader.readAsText(file, "utf-8");
+});
 
 attachInlineConfirm(
   document.getElementById("btn-clear-logs"),
@@ -928,7 +1306,8 @@ chrome.storage.onChanged.addListener((changes) => {
   }
   const hasOpenEditor =
     Boolean(document.querySelector("#ai-model-list .ai-sync-box.open")) ||
-    Boolean(document.activeElement && document.activeElement.closest("#tab-ai") && document.activeElement.tagName === "INPUT");
+    Boolean(document.activeElement && document.activeElement.closest("#tab-ai") && document.activeElement.tagName === "INPUT") ||
+    Boolean(document.activeElement && document.activeElement.closest("#series-list") && document.activeElement.tagName === "INPUT");
   if (hasOpenEditor) {
     sendBg({ type: "GET_BOOTSTRAP" })
       .then((data) => {

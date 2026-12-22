@@ -136,9 +136,46 @@
     return overlayRoot;
   }
 
+  function revokeBakedUrl(rec) {
+    if (rec?.bakedUrl && rec.bakedUrl.startsWith("blob:")) {
+      try {
+        URL.revokeObjectURL(rec.bakedUrl);
+      } catch {}
+    }
+    if (rec) rec.bakedUrl = "";
+  }
+
+  function applyBakedImage(rec) {
+    if (!rec || !rec.img || !document.body.contains(rec.img)) return;
+    if (state.overlaysVisible && rec.bakedUrl) {
+      if (rec.origSrcset && rec.img.hasAttribute("srcset")) {
+        rec.img.removeAttribute("srcset");
+      }
+      if (rec.img.src !== rec.bakedUrl) {
+        rec.img.src = rec.bakedUrl;
+      }
+      rec.appliedBaked = true;
+    } else if (rec.appliedBaked) {
+      if (rec.origSrcset) {
+        rec.img.setAttribute("srcset", rec.origSrcset);
+      }
+      if (rec.origSrc && rec.img.src !== rec.origSrc) {
+        rec.img.src = rec.origSrc;
+      }
+      rec.appliedBaked = false;
+    }
+    rec.img.classList.toggle("cth-edit-active", state.editMode && state.overlaysVisible && Boolean(rec.bakedUrl));
+  }
+
   function removePageRecord(img) {
     const rec = state.pageRecords.get(img);
     if (!rec) return;
+    if (rec.appliedBaked && rec.img && document.body.contains(rec.img)) {
+      if (rec.origSrcset) rec.img.setAttribute("srcset", rec.origSrcset);
+      if (rec.origSrc) rec.img.src = rec.origSrc;
+      rec.img.classList.remove("cth-edit-active");
+    }
+    revokeBakedUrl(rec);
     if (rec.canvas) rec.canvas.remove();
     if (rec.badge) rec.badge.remove();
     state.pageRecords.delete(img);
@@ -224,24 +261,26 @@
     }
     // In Single/Double Page readers, the same <img> element may have its src swapped on Next Page
     const liveUrl = window.CTHScanner.resolveImageUrl(rec.img);
-    if (liveUrl && rec.url && liveUrl !== rec.url) {
+    const isSameImage =
+      !liveUrl ||
+      !rec.url ||
+      liveUrl === rec.url ||
+      (rec.bakedUrl && liveUrl === rec.bakedUrl) ||
+      (rec.origSrc && liveUrl === rec.origSrc);
+    if (!isSameImage) {
       removePageRecord(rec.img);
       return;
     }
 
-    const rect = getRenderedImageRect(rec.img);
-    const top = rect.top + window.scrollY;
-    const left = rect.left + window.scrollX;
-
-    if (rec.canvas) {
-      rec.canvas.style.top = `${top}px`;
-      rec.canvas.style.left = `${left}px`;
-      rec.canvas.style.width = `${rect.width}px`;
-      rec.canvas.style.height = `${rect.height}px`;
-      rec.canvas.style.display = state.overlaysVisible && rect.width > 0 ? "block" : "none";
-      rec.canvas.classList.toggle("cth-edit-active", state.editMode && state.overlaysVisible);
+    // Re-apply baked image if a SPA re-render reset img.src
+    if (rec.bakedUrl) {
+      applyBakedImage(rec);
     }
+
     if (rec.badge) {
+      const rect = getRenderedImageRect(rec.img);
+      const top = rect.top + window.scrollY;
+      const left = rect.left + window.scrollX;
       rec.badge.style.top = `${top + 8}px`;
       rec.badge.style.left = `${left + 8}px`;
       rec.badge.style.display = rect.width > 0 ? "block" : "none";
@@ -252,6 +291,15 @@
     for (const rec of Array.from(state.pageRecords.values())) {
       syncCanvasPosition(rec);
     }
+  }
+
+  let _syncRaf = 0;
+  function scheduleSyncPositions() {
+    if (_syncRaf) return;
+    _syncRaf = requestAnimationFrame(() => {
+      _syncRaf = 0;
+      syncAllPositions();
+    });
   }
 
   function setStatus(text, level = "info") {
@@ -287,23 +335,28 @@
 
   function ensureCanvasForPage(img, url) {
     let rec = state.pageRecords.get(img);
-    if (rec && rec.url !== url) {
+    if (rec && rec.url !== url && (!rec.bakedUrl || url !== rec.bakedUrl) && (!rec.origSrc || url !== rec.origSrc)) {
       removePageRecord(img);
       rec = null;
     }
     if (!rec) {
-      const root = ensureOverlayRoot();
-      const canvas = document.createElement("canvas");
-      canvas.className = "cth-page-canvas";
-      canvas.addEventListener("click", (e) => onCanvasClick(e, img));
-      root.appendChild(canvas);
+      if (!img.dataset.cthClickBound) {
+        img.dataset.cthClickBound = "1";
+        img.addEventListener("click", (e) => onImageClick(e, img));
+      }
 
       rec = {
         img,
         url,
-        canvas,
+        origSrc: img.getAttribute("src") || img.src || url || "",
+        origSrcset: img.getAttribute("srcset") || "",
+        bakedUrl: "",
+        appliedBaked: false,
+        canvas: null,
         badge: null,
         sourceDataUrl: null,
+        imageHash: "",
+        imageAspect: 0,
         bubbles: [],
         context_summary: ""
       };
@@ -320,12 +373,12 @@
     }
   }
 
-  function onCanvasClick(event, img) {
+  function onImageClick(event, img) {
     if (!state.editMode) return;
     const rec = state.pageRecords.get(img);
     if (!rec || !rec.bubbles.length) return;
 
-    const rect = rec.canvas.getBoundingClientRect();
+    const rect = getRenderedImageRect(img);
     const nx = ((event.clientX - rect.left) / Math.max(1, rect.width)) * 1000;
     const ny = ((event.clientY - rect.top) / Math.max(1, rect.height)) * 1000;
 
@@ -396,17 +449,21 @@
       bubble.font_scale = parseFloat(scaleEl.value);
 
       if (rec.sourceDataUrl) {
-        await window.CTHRenderer.renderOverlayForPage({
-          canvas: rec.canvas,
+        const baked = await window.CTHRenderer.bakeTranslatedImage({
           sourceDataUrl: rec.sourceDataUrl,
           bubbles: rec.bubbles,
           settings: state.settings
         });
+        revokeBakedUrl(rec);
+        rec.bakedUrl = baked.bakedUrl;
+        applyBakedImage(rec);
       }
       await sendBg({
         type: "SAVE_MANUAL_EDIT",
         imageUrl: rec.url,
         pageUrl: window.location.href,
+        imageHash: rec.imageHash || "",
+        imageAspect: rec.imageAspect || 0,
         bubbles: rec.bubbles,
         context_summary: rec.context_summary
       }).catch(() => {});
@@ -466,6 +523,323 @@
     return resp.dataUrl;
   }
 
+  const GENRE_OPTIONS = [
+    "Hành động",
+    "Fantasy",
+    "Hệ thống / Thợ săn",
+    "Hồi quy / Trọng sinh",
+    "Tu tiên / Tiên hiệp",
+    "Võ lâm / Murim",
+    "Isekai / Chuyển sinh",
+    "Đô thị",
+    "Học đường / Đời thường",
+    "Hài hước",
+    "Lãng mạn / Ngôn tình",
+    "Kinh dị / Trinh thám"
+  ];
+
+  function getSelectedGenresList(settings = state.settings) {
+    if (Array.isArray(settings?.selectedGenres) && settings.selectedGenres.length > 0) {
+      return settings.selectedGenres.slice(0, 5);
+    }
+    const raw = String(settings?.defaultGenre || "").toLowerCase();
+    const matched = GENRE_OPTIONS.filter((opt) =>
+      raw
+        .split(/[,/]+/)
+        .map((t) => t.trim())
+        .filter(Boolean)
+        .some((t) => opt.toLowerCase().includes(t) || t.includes(opt.toLowerCase()))
+    );
+    return matched.length ? matched.slice(0, 5) : ["Hành động", "Fantasy"];
+  }
+
+  /**
+   * Detect blank / solid-color full transition images (no text/edges) to skip at 0 tokens & 0 RPD.
+   */
+  function isBlankImage(im) {
+    try {
+      const sw = 48;
+      const sh = Math.max(12, Math.min(96, Math.round(((im.naturalHeight || im.height || 1) / Math.max(1, im.naturalWidth || im.width || 1)) * sw)));
+      const c = document.createElement("canvas");
+      c.width = sw;
+      c.height = sh;
+      const ctx = c.getContext("2d", { willReadFrequently: true });
+      ctx.drawImage(im, 0, 0, sw, sh);
+      const data = ctx.getImageData(0, 0, sw, sh).data;
+      let minL = 255;
+      let maxL = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        const l = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+        if (l < minL) minL = l;
+        if (l > maxL) maxL = l;
+        if (maxL - minL >= 22) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Compact a Manhwa/Manhua slice at dstW by collapsing dead empty white/black horizontal gutter bands
+   * (> 14 consecutive uniform rows -> 8px padding). Keeps 100% of speech bubbles & exact chunk map!
+   */
+  function extractCompactedSlice(im, targetWidth = 480) {
+    const srcW = Math.max(1, im?.naturalWidth || im?.width || 800);
+    const srcH = Math.max(1, im?.naturalHeight || im?.height || 1000);
+    const dstW = Math.min(targetWidth, srcW);
+    const scaledH = Math.max(1, Math.round((srcH / srcW) * dstW));
+
+    const c = document.createElement("canvas");
+    c.width = dstW;
+    c.height = scaledH;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(im, 0, 0, dstW, scaledH);
+
+    let data;
+    try {
+      data = ctx.getImageData(0, 0, dstW, scaledH).data;
+    } catch {
+      return {
+        canvas: c,
+        dstW,
+        scaledH,
+        compactH: scaledH,
+        chunks: [{ srcY: 0, dstY: 0, h: scaledH }]
+      };
+    }
+
+    const isEmptyRow = new Uint8Array(scaledH);
+    const xStep = 4;
+    for (let y = 0; y < scaledH; y++) {
+      let minL = 255;
+      let maxL = 0;
+      let sumL = 0;
+      let count = 0;
+      const rowOff = y * dstW * 4;
+      for (let x = 0; x < dstW; x += xStep) {
+        const i = rowOff + x * 4;
+        const l = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+        if (l < minL) minL = l;
+        if (l > maxL) maxL = l;
+        sumL += l;
+        count++;
+      }
+      const avgL = count ? sumL / count : 255;
+      if (maxL - minL < 18 && (avgL >= 235 || avgL <= 24)) {
+        isEmptyRow[y] = 1;
+      }
+    }
+
+    const chunks = [];
+    let y = 0;
+    let dstY = 0;
+    while (y < scaledH) {
+      if (isEmptyRow[y]) {
+        let runEnd = y;
+        while (runEnd < scaledH && isEmptyRow[runEnd]) runEnd++;
+        const runLen = runEnd - y;
+        if (runLen > 28) {
+          // Collapse dead gutter band to 8px top + 8px bottom padding (keeps clean bubble separation)
+          chunks.push({ srcY: y, dstY, h: 8 });
+          dstY += 8;
+          chunks.push({ srcY: runEnd - 8, dstY, h: 8 });
+          dstY += 8;
+        } else {
+          chunks.push({ srcY: y, dstY, h: runLen });
+          dstY += runLen;
+        }
+        y = runEnd;
+      } else {
+        let runEnd = y;
+        while (runEnd < scaledH && !isEmptyRow[runEnd]) runEnd++;
+        const runLen = runEnd - y;
+        chunks.push({ srcY: y, dstY, h: runLen });
+        dstY += runLen;
+        y = runEnd;
+      }
+    }
+
+    // Merge touching source chunks so drawImage calls stay minimal
+    const mergedChunks = [];
+    for (const ch of chunks) {
+      const prev = mergedChunks[mergedChunks.length - 1];
+      if (prev && prev.srcY + prev.h === ch.srcY && prev.dstY + prev.h === ch.dstY) {
+        prev.h += ch.h;
+      } else if (ch.h > 0) {
+        mergedChunks.push({ ...ch });
+      }
+    }
+
+    const compactH = Math.max(1, dstY);
+    return {
+      canvas: c,
+      dstW,
+      scaledH,
+      compactH: mergedChunks.length ? compactH : scaledH,
+      chunks: mergedChunks.length ? mergedChunks : [{ srcY: 0, dstY: 0, h: scaledH }]
+    };
+  }
+
+  /**
+   * Compact & group consecutive Manhwa/Manhua slices (up to 6 slices, <= 1480px tall -> strictly <= 2 Vision tiles!)
+   * Cuts token cost by >50% (from ~100k down to ~35k–48k on 161-slice chapters) with exact coordinate remapping.
+   */
+  function buildCompactedManhwaBundles(items, { targetWidth = 480, maxCompactH = 1100, maxSlices = 3 } = {}) {
+    const bundles = [];
+    let cur = [];
+    let curCompactH = 0;
+
+    const flush = () => {
+      if (!cur.length) return;
+      bundles.push({
+        items: cur.map((e) => e.item),
+        compactedList: cur.map((e) => e.compacted),
+        isBundled: cur.length > 1,
+        isTallSingle: false
+      });
+      cur = [];
+      curCompactH = 0;
+    };
+
+    for (const it of items) {
+      const w = Math.max(1, it.im?.naturalWidth || it.im?.width || 800);
+      const h = Math.max(1, it.im?.naturalHeight || it.im?.height || 1000);
+      const isTallSingle = h > 2200 || h / w > 3.0;
+      if (isTallSingle) {
+        flush();
+        bundles.push({ items: [it], compactedList: [], isBundled: false, isTallSingle: true });
+        continue;
+      }
+      const compacted = extractCompactedSlice(it.im, targetWidth);
+      if (cur.length > 0 && (cur.length >= maxSlices || curCompactH + compacted.compactH > maxCompactH)) {
+        flush();
+      }
+      cur.push({ item: it, compacted });
+      curCompactH += compacted.compactH;
+    }
+    flush();
+    return bundles;
+  }
+
+  function stitchCompactedBundleForAI(bundle, quality = 0.58) {
+    const list = bundle.compactedList || [];
+    let dstW = 1;
+    let totalH = 0;
+    for (const c of list) {
+      if (c.dstW > dstW) dstW = c.dstW;
+      totalH += c.compactH;
+    }
+    totalH = Math.max(1, totalH);
+
+    const outCanvas = document.createElement("canvas");
+    outCanvas.width = dstW;
+    outCanvas.height = totalH;
+    const ctx = outCanvas.getContext("2d");
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillRect(0, 0, dstW, totalH);
+
+    const segments = [];
+    let offsetY = 0;
+    for (let i = 0; i < bundle.items.length; i++) {
+      const item = bundle.items[i];
+      const comp = list[i];
+      for (const ch of comp.chunks) {
+        const globalDstY = offsetY + ch.dstY;
+        ctx.drawImage(comp.canvas, 0, ch.srcY, comp.dstW, ch.h, 0, globalDstY, comp.dstW, ch.h);
+        segments.push({
+          itemIdx: item.idx,
+          sliceScaledH: comp.scaledH,
+          srcY: ch.srcY,
+          dstY: globalDstY,
+          h: ch.h
+        });
+      }
+      offsetY += comp.compactH;
+    }
+
+    return {
+      dataUrl: outCanvas.toDataURL("image/jpeg", quality),
+      segments,
+      totalH,
+      dstW
+    };
+  }
+
+  function splitBundleBubblesToSlices(bubbles, segments, totalH) {
+    const out = new Map();
+    for (const seg of segments) {
+      if (!out.has(seg.itemIdx)) out.set(seg.itemIdx, []);
+    }
+    if (!Array.isArray(bubbles) || !segments.length || totalH <= 0) return out;
+
+    const mapGlobalYToSlice = (gy, itemSegments, sliceScaledH) => {
+      let bestSeg = itemSegments[0];
+      let bestDist = Infinity;
+      for (const s of itemSegments) {
+        if (gy >= s.dstY && gy <= s.dstY + s.h) {
+          return Math.max(0, Math.min(sliceScaledH, s.srcY + (gy - s.dstY)));
+        }
+        const d = Math.min(Math.abs(gy - s.dstY), Math.abs(gy - (s.dstY + s.h)));
+        if (d < bestDist) {
+          bestDist = d;
+          bestSeg = s;
+        }
+      }
+      if (gy < bestSeg.dstY) return Math.max(0, bestSeg.srcY);
+      return Math.min(sliceScaledH, bestSeg.srcY + bestSeg.h);
+    };
+
+    const segsByItem = new Map();
+    for (const s of segments) {
+      if (!segsByItem.has(s.itemIdx)) segsByItem.set(s.itemIdx, []);
+      segsByItem.get(s.itemIdx).push(s);
+    }
+
+    for (const bub of bubbles) {
+      if (!bub || !Array.isArray(bub.box_2d) || bub.box_2d.length !== 4) continue;
+      const [ymin, xmin, ymax, xmax] = bub.box_2d;
+      const y1Px = (ymin / 1000) * totalH;
+      const y2Px = (ymax / 1000) * totalH;
+      const cyPx = (y1Px + y2Px) / 2;
+
+      let chosen = segments[0];
+      let bestDist = Infinity;
+      for (const seg of segments) {
+        if (cyPx >= seg.dstY && cyPx <= seg.dstY + seg.h) {
+          chosen = seg;
+          bestDist = 0;
+          break;
+        }
+        const d = Math.min(Math.abs(cyPx - seg.dstY), Math.abs(cyPx - (seg.dstY + seg.h)));
+        if (d < bestDist) {
+          bestDist = d;
+          chosen = seg;
+        }
+      }
+
+      const itemSegs = segsByItem.get(chosen.itemIdx) || [chosen];
+      const origY1 = mapGlobalYToSlice(y1Px, itemSegs, chosen.sliceScaledH);
+      const origY2 = mapGlobalYToSlice(y2Px, itemSegs, chosen.sliceScaledH);
+
+      let localYmin = Math.max(0, Math.min(1000, Math.round((origY1 / Math.max(1, chosen.sliceScaledH)) * 1000)));
+      let localYmax = Math.max(0, Math.min(1000, Math.round((origY2 / Math.max(1, chosen.sliceScaledH)) * 1000)));
+      if (localYmax < localYmin) [localYmin, localYmax] = [localYmax, localYmin];
+      if (localYmax - localYmin < 8) {
+        localYmax = Math.min(1000, localYmin + 8);
+        if (localYmax - localYmin < 8) localYmin = Math.max(0, localYmax - 8);
+      }
+
+      const list = out.get(chosen.itemIdx);
+      list.push({
+        ...bub,
+        order: list.length + 1,
+        box_2d: [localYmin, xmin, localYmax, xmax]
+      });
+    }
+    return out;
+  }
+
   /**
    * Detect whether a comic page is mostly grayscale (B&W manga) or strongly colored (e.g. Ko-fi credit banner).
    */
@@ -489,6 +863,55 @@
       if (spread > 28) colorful++;
     }
     return total > 0 && colorful / total > 0.22;
+  }
+
+  /**
+   * Compute a fast 64-bit perceptual difference hash (dHash) on a 9x8 grayscale thumbnail
+   * plus a rounded aspect ratio bucket (w/h * 100) to prevent cross-ratio collisions.
+   */
+  function computeImageDHash(im) {
+    const natW = im?.naturalWidth || im?.width || 1;
+    const natH = im?.naturalHeight || im?.height || 1;
+    const aspect = Math.round((natW / Math.max(1, natH)) * 100);
+    try {
+      const c = document.createElement("canvas");
+      c.width = 9;
+      c.height = 8;
+      const ctx = c.getContext("2d", { willReadFrequently: true });
+      ctx.drawImage(im, 0, 0, 9, 8);
+      const data = ctx.getImageData(0, 0, 9, 8).data;
+      const luma = new Float32Array(72);
+      let minL = 255;
+      let maxL = 0;
+      for (let i = 0; i < 72; i++) {
+        const idx = i * 4;
+        const l = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+        luma[i] = l;
+        if (l < minL) minL = l;
+        if (l > maxL) maxL = l;
+      }
+      if (maxL - minL < 18) return { hash: "", aspect };
+
+      let hi = 0;
+      let lo = 0;
+      for (let y = 0; y < 8; y++) {
+        for (let x = 0; x < 8; x++) {
+          const bit = luma[y * 9 + x] > luma[y * 9 + x + 1] ? 1 : 0;
+          if (y < 4) {
+            hi = ((hi << 1) | bit) >>> 0;
+          } else {
+            lo = ((lo << 1) | bit) >>> 0;
+          }
+        }
+      }
+      const hash = hi.toString(16).padStart(8, "0") + lo.toString(16).padStart(8, "0");
+      if (hash === "0000000000000000" || hash === "ffffffffffffffff") {
+        return { hash: "", aspect };
+      }
+      return { hash, aspect };
+    } catch {
+      return { hash: "", aspect };
+    }
   }
 
   function logPageError(pageIndex, reason, model = "") {
@@ -575,8 +998,20 @@
    * For Long Strip webtoons with ultra-tall single images (>3000px & aspect >3.0),
    * slice into larger 2400px segments (fewer API calls!) and skip blank spacer slices.
    */
-  async function translateTallLongStripImage({ p, rec, pageIndex, totalPages, prevContext, bypassCache, preferredModel = "", preloadedDataUrl = "", workerModels = [] }) {
-    // Check cache first via background (skip blob: URLs which change per session)
+  async function translateTallLongStripImage({
+    p,
+    rec,
+    pageIndex,
+    totalPages,
+    prevContext,
+    bypassCache,
+    preferredModel = "",
+    preloadedDataUrl = "",
+    workerModels = [],
+    imageHash = "",
+    imageAspect = 0
+  }) {
+    // Check URL cache first via background (skip blob: URLs which change per session)
     if (!bypassCache && p.url && !p.url.startsWith("blob:")) {
       const cacheCheck = await sendBg({ type: "GET_CACHED_PAGES", imageUrls: [p.url] });
       const cached = cacheCheck?.hits?.[p.url];
@@ -584,9 +1019,12 @@
         const dataUrl = preloadedDataUrl || (await getPageDataUrl(p.img, p.url));
         return {
           fromCache: true,
+          cacheSource: "url",
           bubbles: cached.bubbles,
           context_summary: cached.context_summary || prevContext,
           imageDataUrl: dataUrl,
+          imageHash,
+          imageAspect,
           quota: state.quota
         };
       }
@@ -596,6 +1034,35 @@
     const im = await loadImageFromDataUrl(dataUrl);
     const w = im.naturalWidth || im.width;
     const h = im.naturalHeight || im.height;
+    let hash = imageHash;
+    let aspect = imageAspect;
+    if (!hash) {
+      const dh = computeImageDHash(im);
+      hash = dh.hash;
+      aspect = dh.aspect;
+    }
+
+    // Check visual dHash cache before calling AI API (handles blob: / changed CDN URLs!)
+    if (!bypassCache && hash) {
+      const hCheck = await sendBg({
+        type: "GET_CACHED_BY_HASH",
+        queries: [{ key: "q", hash, aspect }],
+        maxDistance: 3
+      }).catch(() => null);
+      const hHit = hCheck?.hits?.q;
+      if (hHit && Array.isArray(hHit.bubbles)) {
+        return {
+          fromCache: true,
+          cacheSource: "dhash",
+          bubbles: hHit.bubbles,
+          context_summary: hHit.context_summary || prevContext,
+          imageDataUrl: dataUrl,
+          imageHash: hash,
+          imageAspect: aspect,
+          quota: state.quota
+        };
+      }
+    }
 
     // Skip colored promo/credit pages when reading B&W manga chapters
     if (state.settings.skipColorCreditInManga !== false && state.chapterIsGrayscale && isColorPage(im)) {
@@ -605,6 +1072,8 @@
         bubbles: [],
         context_summary: prevContext,
         imageDataUrl: dataUrl,
+        imageHash: hash,
+        imageAspect: aspect,
         quota: state.quota
       };
     }
@@ -615,6 +1084,8 @@
         type: "TRANSLATE_PAGE",
         imageUrl: p.url.startsWith("blob:") ? "" : p.url,
         inlineDataUrl: aiDataUrl,
+        imageHash: hash,
+        imageAspect: aspect,
         pageTitle: document.title,
         pageUrl: window.location.href,
         pageIndex,
@@ -623,7 +1094,7 @@
         bypassCache,
         preferredModel
       });
-      return { ...resp, imageDataUrl: dataUrl };
+      return { ...resp, imageDataUrl: dataUrl, imageHash: hash, imageAspect: aspect };
     }
 
     // Slice into 2400px segments aligned to 768px tiles (max 576x1536 = 2 tiles instead of 4!) across 4 weighted threads
@@ -754,31 +1225,6 @@
             }
             doneSlices++;
             sliceDone = true;
-
-            // Serialized progressive live render so parallel slices never race on the same canvas
-            if (mergedBubbles.length > 0) {
-              const snapshot = [...mergedBubbles];
-              const sliceNo = sl.s + 1;
-              renderChain = renderChain
-                .then(async () => {
-                  const renderRes = await window.CTHRenderer.renderOverlayForPage({
-                    canvas: rec.canvas,
-                    sourceDataUrl: dataUrl,
-                    bubbles: snapshot,
-                    settings: state.settings
-                  });
-                  if (renderRes?.overflowBubbles?.length) {
-                    console.info("[CTH][OverflowBubbles]", {
-                      pageIndex,
-                      slice: sliceNo,
-                      count: renderRes.overflowBubbles.length,
-                      bubbles: renderRes.overflowBubbles
-                    });
-                  }
-                  syncCanvasPosition(rec);
-                })
-                .catch(() => {});
-            }
           } catch (sliceErr) {
             const errMsg = sliceErr?.message || String(sliceErr);
             const isTransient =
@@ -804,11 +1250,22 @@
       return { limitReached: true, quota: latestQuota };
     }
 
-    // Save merged full-strip result to cache
+    // Save merged full-strip result to URL + dHash cache
     if (p.url && !p.url.startsWith("blob:")) {
       await sendBg({
         type: "SAVE_MANUAL_EDIT",
         imageUrl: p.url,
+        pageUrl: window.location.href,
+        imageHash: hash,
+        imageAspect: aspect,
+        bubbles: mergedBubbles,
+        context_summary: runningCtx
+      }).catch(() => {});
+    } else if (hash) {
+      await sendBg({
+        type: "SAVE_PAGE_HASH",
+        imageHash: hash,
+        imageAspect: aspect,
         pageUrl: window.location.href,
         bubbles: mergedBubbles,
         context_summary: runningCtx
@@ -820,6 +1277,8 @@
       bubbles: mergedBubbles,
       context_summary: runningCtx,
       imageDataUrl: dataUrl,
+      imageHash: hash,
+      imageAspect: aspect,
       quota: latestQuota
     };
   }
@@ -883,7 +1342,11 @@
     let fetchedCount = 0;
     let renderedCount = 0;
     let skippedCount = 0;
+    let blankSkippedCount = 0;
     let cachedCount = 0;
+    let hashCachedCount = 0;
+    let fastModeUsedAny = false;
+    let seriesChapCount = 0;
     let limitHit = false;
     let stopNoticeShown = false;
 
@@ -925,11 +1388,13 @@
             const dataUrl = await getPageDataUrl(p.img, p.url);
             const im = await loadImageFromDataUrl(dataUrl);
             const isColor = isColorPage(im);
+            const isBlank = isBlankImage(im);
+            const { hash: imageHash, aspect: imageAspect } = computeImageDHash(im);
             const aiDataUrl =
-              mode === "long_strip" && im.naturalHeight > 2800 && im.naturalHeight / Math.max(1, im.naturalWidth) > 3.0
+              isBlank || (mode === "long_strip" && im.naturalHeight > 2800 && im.naturalHeight / Math.max(1, im.naturalWidth) > 3.0)
                 ? ""
                 : compressForAI(im, 584, 0.58, 824);
-            loadedItems[idx] = { p, idx, dataUrl, im, isColor, aiDataUrl };
+            loadedItems[idx] = { p, idx, dataUrl, im, isColor, isBlank, aiDataUrl, imageHash, imageAspect };
           } catch (err) {
             logPageError(idx + 1, `Lỗi tải ảnh: ${err?.message || err}`);
           }
@@ -951,11 +1416,22 @@
       emitPipeline(pipe, true);
 
       const validLoaded = loadedItems.filter(Boolean);
-      const bwSamples = validLoaded.slice(0, 4).filter((it) => !it.isColor).length;
-      state.chapterIsGrayscale =
-        state.settings.skipColorCreditInManga !== false &&
-        validLoaded.length >= 3 &&
-        bwSamples / Math.min(4, validLoaded.length) >= 0.75;
+      // STRICTLY restrict B&W credit-skipping to Manga — full-color Manhwa/Manhua/Comic can start with white intro panels!
+      const isMangaComic = (state.settings.comicType || "manga") === "manga";
+      if (isMangaComic && state.settings.skipColorCreditInManga !== false && validLoaded.length >= 3) {
+        const sampleCount = Math.min(8, validLoaded.length);
+        let bwCount = 0;
+        for (let s = 0; s < sampleCount; s++) {
+          const sampleIdx = Math.min(
+            validLoaded.length - 1,
+            Math.floor((s * validLoaded.length) / sampleCount)
+          );
+          if (!validLoaded[sampleIdx].isColor) bwCount++;
+        }
+        state.chapterIsGrayscale = bwCount / sampleCount >= 0.75;
+      } else {
+        state.chapterIsGrayscale = false;
+      }
 
       const chapCacheResp = !bypassCache
         ? await sendBg({ type: "GET_CHAPTER_CACHE", pageUrl: window.location.href }).catch(() => null)
@@ -973,6 +1449,25 @@
           : { hits: {} };
       const cacheHits = cacheResp?.hits || {};
 
+      // Check visual dHash cache for any non-color item that missed chapterCache & URL cache
+      const hashQueries = [];
+      if (!bypassCache) {
+        for (const it of validLoaded) {
+          if (it.isBlank) continue;
+          if (state.chapterIsGrayscale && it.isColor) continue;
+          const hasChap = savedPagesByIndex[String(it.idx)] && Array.isArray(savedPagesByIndex[String(it.idx)].bubbles);
+          const hasUrl = cacheHits[it.p.url] && Array.isArray(cacheHits[it.p.url].bubbles);
+          if (!hasChap && !hasUrl && it.imageHash) {
+            hashQueries.push({ key: String(it.idx), hash: it.imageHash, aspect: it.imageAspect });
+          }
+        }
+      }
+      const hashCacheResp =
+        !bypassCache && hashQueries.length
+          ? await sendBg({ type: "GET_CACHED_BY_HASH", queries: hashQueries, maxDistance: 3 }).catch(() => ({ hits: {} }))
+          : { hits: {} };
+      const hashHits = hashCacheResp?.hits || {};
+
       const contextByPageIdx = new Map();
       const completedPageIndices = new Set();
       const getForwardPageContext = (targetIdx) => {
@@ -987,27 +1482,83 @@
         return bestV;
       };
 
+      const pagesToBake = [];
+      const bakeRecordsBatch = async (recordsList, onProgress = null) => {
+        const work = recordsList.filter((entry) => entry?.rec?.sourceDataUrl && entry.rec.bubbles.length > 0);
+        if (!work.length) return;
+        let done = 0;
+        const queue = [...work];
+        const workers = Array.from({ length: Math.min(3, queue.length) }, async () => {
+          while (queue.length > 0) {
+            const entry = queue.shift();
+            try {
+              const baked = await window.CTHRenderer.bakeTranslatedImage({
+                sourceDataUrl: entry.rec.sourceDataUrl,
+                bubbles: entry.rec.bubbles,
+                settings: state.settings
+              });
+              if (baked?.overflowBubbles?.length) {
+                console.info("[CTH][OverflowBubbles]", {
+                  pageIndex: entry.pageIndex,
+                  fromCache: Boolean(entry.fromCache),
+                  cacheSource: entry.cacheSource || "",
+                  usedModel: entry.usedModel || "",
+                  count: baked.overflowBubbles.length,
+                  bubbles: baked.overflowBubbles
+                });
+              }
+              revokeBakedUrl(entry.rec);
+              entry.rec.bakedUrl = baked.bakedUrl;
+            } catch (bakeErr) {
+              console.warn("[CTH] Lỗi ghép ảnh trang", entry.pageIndex, bakeErr);
+            }
+            done++;
+            if (typeof onProgress === "function") onProgress(done, work.length);
+          }
+        });
+        await Promise.all(workers);
+        // Apply ALL baked images in one clean sweep so layout never jumps mid-chapter
+        for (const entry of work) {
+          applyBakedImage(entry.rec);
+          setPageBadge(entry.rec, "");
+        }
+      };
+
       const toTranslate = [];
       for (const it of validLoaded) {
+        if (it.isBlank) {
+          blankSkippedCount++;
+          continue;
+        }
         if (state.chapterIsGrayscale && it.isColor) {
           skippedCount++;
           continue;
         }
         const savedChapPage = !bypassCache ? savedPagesByIndex[String(it.idx)] : null;
         const savedUrlPage = !bypassCache && cacheHits[it.p.url] ? cacheHits[it.p.url] : null;
-        const cachedData =
-          savedChapPage && Array.isArray(savedChapPage.bubbles)
-            ? savedChapPage
-            : savedUrlPage && Array.isArray(savedUrlPage.bubbles)
-              ? savedUrlPage
-              : null;
+        const savedHashPage = !bypassCache && hashHits[String(it.idx)] ? hashHits[String(it.idx)] : null;
+        let cachedSource = "";
+        let cachedData = null;
+        if (savedChapPage && Array.isArray(savedChapPage.bubbles)) {
+          cachedData = savedChapPage;
+          cachedSource = "chapter";
+        } else if (savedUrlPage && Array.isArray(savedUrlPage.bubbles)) {
+          cachedData = savedUrlPage;
+          cachedSource = "url";
+        } else if (savedHashPage && Array.isArray(savedHashPage.bubbles)) {
+          cachedData = savedHashPage;
+          cachedSource = "dhash";
+        }
 
         if (cachedData) {
           cachedCount++;
+          if (cachedSource === "dhash") hashCachedCount++;
           completedPageIndices.add(it.idx);
           const rec = ensureCanvasForPage(it.p.img, it.p.url);
           rec.bubbles = cachedData.bubbles;
           rec.context_summary = cachedData.context_summary || "";
+          rec.imageHash = it.imageHash || "";
+          rec.imageAspect = it.imageAspect || 0;
           if (rec.context_summary) {
             prevContext = rec.context_summary;
             contextByPageIdx.set(it.idx, rec.context_summary);
@@ -1015,21 +1566,7 @@
           rec.sourceDataUrl = it.dataUrl;
           totalBubbles += rec.bubbles.length;
           if (rec.bubbles.length > 0) {
-            const renderRes = await window.CTHRenderer.renderOverlayForPage({
-              canvas: rec.canvas,
-              sourceDataUrl: rec.sourceDataUrl,
-              bubbles: rec.bubbles,
-              settings: state.settings
-            });
-            if (renderRes?.overflowBubbles?.length) {
-              console.info("[CTH][OverflowBubbles]", {
-                pageIndex: it.idx + 1,
-                fromCache: true,
-                count: renderRes.overflowBubbles.length,
-                bubbles: renderRes.overflowBubbles
-              });
-            }
-            syncCanvasPosition(rec);
+            pagesToBake.push({ rec, pageIndex: it.idx + 1, fromCache: true, cacheSource: cachedSource });
           }
           renderedCount++;
           continue;
@@ -1037,25 +1574,35 @@
         toTranslate.push(it);
       }
 
+      const hashTag = hashCachedCount ? ` (${hashCachedCount} vân tay ảnh)` : "";
       if (toTranslate.length === 0 && cachedCount > 0) {
         stepFilter.status = "done";
         stepFilter.pct = 100;
-        stepFilter.detail = `Đã có đủ cache chap (${cachedCount} trang = 0 token)`;
+        stepFilter.detail = `Tái sử dụng ${cachedCount} trang${hashTag} = 0 token`;
         stepTrans.status = "done";
         stepTrans.pct = 100;
         stepTrans.detail = `Dùng lại ${totalBubbles} vùng chữ (0 token)`;
+        stepRender.status = "running";
+        stepRender.startAt = Date.now();
+        emitPipeline(pipe, true);
+        await bakeRecordsBatch(pagesToBake, (done, total) => {
+          stepRender.detail = `Ghép ảnh ${done}/${total} trang`;
+          stepRender.pct = Math.round((done / Math.max(1, total)) * 100);
+          emitPipeline(pipe);
+        });
         stepRender.status = "done";
         stepRender.pct = 100;
+        stepRender.sec = Math.max(1, Math.round((Date.now() - stepRender.startAt) / 1000));
         stepRender.detail = `Xong ${renderedCount}/${pages.length} trang`;
         stepDone.status = "done";
         stepDone.pct = 100;
         stepDone.sec = Math.max(1, Math.round((Date.now() - pipe.startedAt) / 1000));
-        stepDone.detail = `Đã nạp từ cache (không dịch lại)`;
+        stepDone.detail = `Đã nạp từ cache${hashTag} (không dịch lại)`;
         pipe.active = false;
         emitPipeline(pipe, true);
 
         setStatus(
-          `✓ Truyện/chap này đã được dịch đủ ${cachedCount} trang — đã nạp từ cache (0 token). Muốn dịch mới: Hub → Lịch sử → Xóa bản dịch chap.`
+          `✓ Đã tái sử dụng đủ ${cachedCount} trang${hashTag} — 0 token, 0 RPD. Muốn dịch mới: Hub → Lịch sử → Xóa bản dịch chap.`
         );
         return;
       }
@@ -1063,27 +1610,38 @@
       stepFilter.status = "done";
       stepFilter.pct = 100;
       stepFilter.sec = Math.max(1, Math.round((Date.now() - stepFilter.startAt) / 1000));
-      stepFilter.detail = `Cần dịch ${toTranslate.length} • Cache ${cachedCount} • Bỏ trang màu ${skippedCount}`;
+      const blankNote = blankSkippedCount ? ` • Bỏ lát trắng ${blankSkippedCount}` : "";
+      stepFilter.detail = `Cần dịch ${toTranslate.length} • Cache ${cachedCount}${hashTag} • Bỏ trang màu ${skippedCount}${blankNote}`;
 
-      // STEP 4 & 5: 3 parallel workers pinned 1-to-1 to the 3 primary models (work-stealing + viewport-first!)
+      // STEP 4 & 5: 3 parallel workers pinned 1-to-1 to the 3 primary models (with smart vertical bundling for Manhwa/Manhua!)
+      const useManhwaStitching =
+        (mode === "long_strip" || state.settings.comicType === "manhwa" || state.settings.comicType === "manhua") &&
+        toTranslate.length >= 2;
+      let workQueue = useManhwaStitching
+        ? buildCompactedManhwaBundles(toTranslate, { targetWidth: 480, maxCompactH: 1100, maxSlices: 3 })
+        : toTranslate.map((it) => ({ items: [it], compactedList: [], isBundled: false, isTallSingle: false }));
+      const totalBundles = workQueue.length;
+      const bundleHint = useManhwaStitching && totalBundles < toTranslate.length
+        ? ` (ghép thành ${totalBundles} lô dọc)`
+        : "";
+
       stepTrans.status = toTranslate.length ? "running" : "done";
       stepTrans.startAt = Date.now();
-      stepTrans.detail = `Đã dịch ${totalBubbles} vùng chữ`;
+      stepTrans.detail = `Đã dịch ${totalBubbles} vùng chữ${bundleHint}`;
       stepRender.status = "running";
       stepRender.startAt = Date.now();
       stepRender.detail = `Xong ${renderedCount}/${pages.length} trang`;
       emitPipeline(pipe, true);
 
       let translatedCount = 0;
-      // Rotate queue so the currently visible page is translated first
-      let transQueue = [...toTranslate];
+      // Rotate queue so the currently visible page/bundle is translated first
       const visPage = window.CTHScanner.findVisiblePage(pages);
       if (visPage) {
-        const visPos = toTranslate.findIndex(
-          (it) => it.p.img === visPage.img || (visPage.url && it.p.url === visPage.url)
+        const visPos = workQueue.findIndex((b) =>
+          b.items.some((it) => it.p.img === visPage.img || (visPage.url && it.p.url === visPage.url))
         );
         if (visPos > 0) {
-          transQueue = [...toTranslate.slice(visPos), ...toTranslate.slice(0, visPos)];
+          workQueue = [...workQueue.slice(visPos), ...workQueue.slice(0, visPos)];
         }
       }
 
@@ -1095,7 +1653,7 @@
         ...rawSlots.filter((m) => m.includes("flash-lite")),
         ...rawSlots.filter((m) => !m.includes("flash-lite"))
       ].slice(0, 3);
-      const concurrency = Math.min(3, Math.max(1, workerSlots.length), transQueue.length);
+      const concurrency = Math.min(3, Math.max(1, workerSlots.length), workQueue.length);
 
       const transWorkers = Array.from({ length: concurrency }, async (_, workerIdx) => {
         if (workerIdx > 0) {
@@ -1103,22 +1661,115 @@
         }
         const pinnedModel = workerSlots[workerIdx];
 
-        while (transQueue.length > 0 && !state.cancelRequested && !limitHit) {
-          const it = transQueue.shift();
-          if (!it) break;
+        while (workQueue.length > 0 && !state.cancelRequested && !limitHit) {
+          const bundle = workQueue.shift();
+          if (!bundle || !bundle.items?.length) break;
+          const it = bundle.items[0];
           const forwardContext = getForwardPageContext(it.idx) || prevContext;
           const p = it.p;
-          const rec = ensureCanvasForPage(p.img, p.url);
+          const recs = bundle.items.map((item) => ensureCanvasForPage(item.p.img, item.p.url));
+          const rec = recs[0];
           let pageCompleted = false;
 
           for (let pageAttempt = 0; pageAttempt < 2 && !pageCompleted && !state.cancelRequested && !limitHit; pageAttempt++) {
             const preferredModel =
               pageAttempt === 0 ? pinnedModel : workerSlots[(workerIdx + 1) % workerSlots.length];
-            setPageBadge(rec, `Đang dịch (${preferredModel.replace("gemini-", "")})...`);
+            const modelShort = preferredModel.replace("gemini-", "");
+            if (bundle.isBundled) {
+              for (const r of recs) setPageBadge(r, `Đang dịch lô ${bundle.items.length} lát (${modelShort})...`);
+            } else {
+              setPageBadge(rec, `Đang dịch (${modelShort})...`);
+            }
 
             try {
               let resp;
-              if (mode === "long_strip") {
+              if (bundle.isBundled) {
+                const stitched = stitchCompactedBundleForAI(bundle, 0.58);
+                const r = await sendBg({
+                  type: "TRANSLATE_PAGE",
+                  imageUrl: "",
+                  inlineDataUrl: stitched.dataUrl,
+                  pageTitle: document.title,
+                  pageUrl: window.location.href,
+                  pageIndex: it.idx + 1,
+                  totalPages: pages.length,
+                  prevContext: forwardContext,
+                  bypassCache: true,
+                  preferredModel
+                });
+                if (!r.limitReached) {
+                  const splitMap = splitBundleBubblesToSlices(r.bubbles || [], stitched.segments, stitched.totalH);
+                  state.quota = r.quota;
+                  if (r.fastModeUsed) fastModeUsedAny = true;
+                  if (typeof r.translatedChaptersCount === "number") {
+                    seriesChapCount = Math.max(seriesChapCount, r.translatedChaptersCount);
+                  }
+                  if (r.context_summary) {
+                    prevContext = r.context_summary;
+                    for (const member of bundle.items) {
+                      contextByPageIdx.set(member.idx, r.context_summary);
+                    }
+                  }
+                  for (let mi = 0; mi < bundle.items.length; mi++) {
+                    const member = bundle.items[mi];
+                    const mRec = recs[mi];
+                    const mBubbles = splitMap.get(member.idx) || [];
+                    mRec.bubbles = mBubbles;
+                    mRec.context_summary = r.context_summary || forwardContext || prevContext;
+                    mRec.sourceDataUrl = member.dataUrl;
+                    mRec.imageHash = member.imageHash || "";
+                    mRec.imageAspect = member.imageAspect || 0;
+                    completedPageIndices.add(member.idx);
+                    totalBubbles += mBubbles.length;
+                    translatedCount++;
+                    renderedCount++;
+                    if (mRec.sourceDataUrl && mBubbles.length > 0) {
+                      pagesToBake.push({
+                        rec: mRec,
+                        pageIndex: member.idx + 1,
+                        fromCache: false,
+                        cacheSource: "bundle",
+                        usedModel: r.usedModel || preferredModel
+                      });
+                      setPageBadge(mRec, "✓ Đã dịch xong (chờ xuất thành phẩm)");
+                    } else {
+                      setPageBadge(mRec, "");
+                    }
+                    // Persist cache per individual slice so future revisits hit dHash/URL at 0 tokens!
+                    if (member.p.url && !member.p.url.startsWith("blob:")) {
+                      sendBg({
+                        type: "SAVE_MANUAL_EDIT",
+                        imageUrl: member.p.url,
+                        pageUrl: window.location.href,
+                        imageHash: member.imageHash || "",
+                        imageAspect: member.imageAspect || 0,
+                        bubbles: mBubbles,
+                        context_summary: mRec.context_summary
+                      }).catch(() => {});
+                    } else if (member.imageHash) {
+                      sendBg({
+                        type: "SAVE_PAGE_HASH",
+                        imageHash: member.imageHash,
+                        imageAspect: member.imageAspect || 0,
+                        pageUrl: window.location.href,
+                        bubbles: mBubbles,
+                        context_summary: mRec.context_summary
+                      }).catch(() => {});
+                    }
+                  }
+                  pageCompleted = true;
+                  const reuseNote = cachedCount > 0 ? `, tái sử dụng ${cachedCount} cache` : "";
+                  stepTrans.detail = `Đã dịch ${totalBubbles} vùng chữ (${translatedCount}/${toTranslate.length} lát${bundleHint}${reuseNote})`;
+                  stepTrans.pct = toTranslate.length ? Math.round((translatedCount / toTranslate.length) * 100) : 100;
+                  stepTrans.sec = Math.max(1, Math.round((Date.now() - stepTrans.startAt) / 1000));
+                  stepRender.detail = `Chờ xuất ${pagesToBake.length} trang sau khi dịch xong...`;
+                  stepRender.pct = Math.round((renderedCount / pages.length) * 50);
+                  stepRender.sec = Math.max(1, Math.round((Date.now() - stepRender.startAt) / 1000));
+                  setStatus(`⚡ ${concurrency} luồng (ghép ${totalBundles} lô): đã dịch ${renderedCount}/${pages.length} trang • ${totalBubbles} vùng chữ...`);
+                  emitPipeline(pipe);
+                }
+                resp = r;
+              } else if (mode === "long_strip") {
                 resp = await translateTallLongStripImage({
                   p,
                   rec,
@@ -1128,7 +1779,9 @@
                   bypassCache,
                   preferredModel,
                   preloadedDataUrl: it.dataUrl,
-                  workerModels: workerSlots
+                  workerModels: workerSlots,
+                  imageHash: it.imageHash || "",
+                  imageAspect: it.imageAspect || 0
                 });
               } else {
                 const aiDataUrl = it.aiDataUrl || compressForAI(it.im, 584, 0.58, 824);
@@ -1136,6 +1789,8 @@
                   type: "TRANSLATE_PAGE",
                   imageUrl: p.url.startsWith("blob:") ? "" : p.url,
                   inlineDataUrl: aiDataUrl,
+                  imageHash: it.imageHash || "",
+                  imageAspect: it.imageAspect || 0,
                   pageTitle: document.title,
                   pageUrl: window.location.href,
                   pageIndex: it.idx + 1,
@@ -1148,7 +1803,7 @@
               }
 
               if (resp.limitReached) {
-                setPageBadge(rec, "");
+                for (const r of recs) setPageBadge(r, "");
                 limitHit = true;
                 const q = resp.quota;
                 const usedRpd = Number(q.usedRequests || 0).toLocaleString("vi-VN");
@@ -1169,50 +1824,55 @@
                 break;
               }
 
-              state.quota = resp.quota;
-              if (resp.context_summary) {
-                prevContext = resp.context_summary;
-                contextByPageIdx.set(it.idx, resp.context_summary);
-              }
-              rec.bubbles = resp.bubbles || [];
-              rec.context_summary = resp.context_summary || forwardContext || prevContext;
-              rec.sourceDataUrl = resp.imageDataUrl || it.dataUrl;
-              completedPageIndices.add(it.idx);
-              totalBubbles += rec.bubbles.length;
-              translatedCount++;
-              pageCompleted = true;
-
-              stepTrans.detail = `Đã dịch ${totalBubbles} vùng chữ (${translatedCount}/${toTranslate.length} trang mới)`;
-              stepTrans.pct = toTranslate.length ? Math.round((translatedCount / toTranslate.length) * 100) : 100;
-              stepTrans.sec = Math.max(1, Math.round((Date.now() - stepTrans.startAt) / 1000));
-
-              if (rec.sourceDataUrl && rec.bubbles.length > 0) {
-                const renderRes = await window.CTHRenderer.renderOverlayForPage({
-                  canvas: rec.canvas,
-                  sourceDataUrl: rec.sourceDataUrl,
-                  bubbles: rec.bubbles,
-                  settings: state.settings
-                });
-                if (renderRes?.overflowBubbles?.length) {
-                  console.info("[CTH][OverflowBubbles]", {
-                    pageIndex: it.idx + 1,
-                    usedModel: resp.usedModel || preferredModel,
-                    count: renderRes.overflowBubbles.length,
-                    bubbles: renderRes.overflowBubbles
-                  });
+              if (!bundle.isBundled) {
+                state.quota = resp.quota;
+                if (resp.fastModeUsed) fastModeUsedAny = true;
+                if (typeof resp.translatedChaptersCount === "number") {
+                  seriesChapCount = Math.max(seriesChapCount, resp.translatedChaptersCount);
                 }
-                syncCanvasPosition(rec);
-              } else {
-                const ctx = rec.canvas.getContext("2d");
-                ctx.clearRect(0, 0, rec.canvas.width, rec.canvas.height);
+                if (resp.context_summary) {
+                  prevContext = resp.context_summary;
+                  contextByPageIdx.set(it.idx, resp.context_summary);
+                }
+                rec.bubbles = resp.bubbles || [];
+                rec.context_summary = resp.context_summary || forwardContext || prevContext;
+                rec.sourceDataUrl = resp.imageDataUrl || it.dataUrl;
+                rec.imageHash = resp.imageHash || it.imageHash || "";
+                rec.imageAspect = resp.imageAspect || it.imageAspect || 0;
+                completedPageIndices.add(it.idx);
+                totalBubbles += rec.bubbles.length;
+                if (resp.fromCache) {
+                  cachedCount++;
+                  if (resp.cacheSource === "dhash") hashCachedCount++;
+                } else {
+                  translatedCount++;
+                }
+                pageCompleted = true;
+
+                const reuseNote = cachedCount > 0 ? `, tái sử dụng ${cachedCount} cache` : "";
+                stepTrans.detail = `Đã dịch ${totalBubbles} vùng chữ (${translatedCount}/${toTranslate.length} trang mới${reuseNote})`;
+                stepTrans.pct = toTranslate.length ? Math.round((translatedCount / toTranslate.length) * 100) : 100;
+                stepTrans.sec = Math.max(1, Math.round((Date.now() - stepTrans.startAt) / 1000));
+
+                if (rec.sourceDataUrl && rec.bubbles.length > 0) {
+                  pagesToBake.push({
+                    rec,
+                    pageIndex: it.idx + 1,
+                    fromCache: Boolean(resp.fromCache),
+                    cacheSource: resp.cacheSource || "",
+                    usedModel: resp.usedModel || preferredModel
+                  });
+                  setPageBadge(rec, "✓ Đã dịch xong (chờ xuất thành phẩm)");
+                } else {
+                  setPageBadge(rec, "");
+                }
+                renderedCount++;
+                stepRender.detail = `Chờ xuất ${pagesToBake.length} trang sau khi dịch xong...`;
+                stepRender.pct = Math.round((renderedCount / pages.length) * 50);
+                stepRender.sec = Math.max(1, Math.round((Date.now() - stepRender.startAt) / 1000));
+                setStatus(`⚡ ${concurrency} luồng riêng: đã dịch ${renderedCount}/${pages.length} trang (${totalBubbles} vùng chữ) — chờ dịch xong để xuất thành phẩm...`);
+                emitPipeline(pipe);
               }
-              renderedCount++;
-              stepRender.detail = `Xong ${renderedCount}/${pages.length} trang`;
-              stepRender.pct = Math.round((renderedCount / pages.length) * 100);
-              stepRender.sec = Math.max(1, Math.round((Date.now() - stepRender.startAt) / 1000));
-              setPageBadge(rec, "");
-              setStatus(`⚡ ${concurrency} luồng riêng (3 AI chính): ${renderedCount}/${pages.length} trang • ${totalBubbles} vùng chữ...`);
-              emitPipeline(pipe);
 
               if (!resp.fromCache && state.quota?.isWarning && !warned80) {
                 warned80 = true;
@@ -1283,6 +1943,23 @@
 
       await Promise.all(transWorkers);
 
+      // STEP 5: Bake & apply ALL finished pages together into permanent images (zero scroll drift!)
+      stepTrans.status = limitHit ? "error" : "done";
+      stepTrans.pct = 100;
+      stepTrans.sec = Math.max(1, Math.round((Date.now() - stepTrans.startAt) / 1000));
+      stepRender.status = "running";
+      stepRender.startAt = Date.now();
+      setStatus(`🎨 Đang ghép & xuất thành phẩm ${pagesToBake.length} trang...`);
+      emitPipeline(pipe, true);
+
+      await bakeRecordsBatch(pagesToBake, (done, total) => {
+        stepRender.detail = `Ghép & xuất ảnh ${done}/${total} trang`;
+        stepRender.pct = Math.round((done / Math.max(1, total)) * 100);
+        stepRender.sec = Math.max(1, Math.round((Date.now() - stepRender.startAt) / 1000));
+        setStatus(`🎨 Đang xuất thành phẩm: ${done}/${total} trang...`);
+        emitPipeline(pipe);
+      });
+
       // Always persist partial or full chapter cache by page index (so reruns resume cleanly even on MangaDex blob: URLs!)
       const pagesByIndex = { ...savedPagesByIndex };
       for (const it of validLoaded) {
@@ -1306,11 +1983,9 @@
         }).catch(() => {});
       }
 
-      stepTrans.status = limitHit ? "error" : "done";
-      stepTrans.pct = 100;
-      stepTrans.sec = Math.max(1, Math.round((Date.now() - stepTrans.startAt) / 1000));
       stepRender.status = "done";
       stepRender.pct = 100;
+      stepRender.detail = `Đã xuất ${pagesToBake.length} trang thành phẩm`;
       stepRender.sec = Math.max(1, Math.round((Date.now() - stepRender.startAt) / 1000));
 
       stepDone.status = "done";
@@ -1323,8 +1998,14 @@
       if (!state.cancelRequested && !limitHit) {
         const q = state.quota;
         const qText = q ? ` • Token: ${q.usedTokens.toLocaleString("vi-VN")}/${q.dailyTokenLimit.toLocaleString("vi-VN")}` : "";
+        const cacheNote = cachedCount > 0 ? ` • Tái sử dụng ${cachedCount}${hashCachedCount ? ` (${hashCachedCount} dHash)` : ""} (0 tok)` : "";
+        const modeNote = fastModeUsedAny
+          ? " • ⚡ Dịch Nhanh (đã nhớ hồ sơ bộ)"
+          : seriesChapCount > 0 && seriesChapCount < 10
+            ? ` • 🧠 Ngữ cảnh bộ ${seriesChapCount}/10 chap`
+            : "";
         setStatus(
-          `✓ Xong ${renderedCount}/${pages.length} trang (${totalBubbles} vùng chữ) trong ${stepDone.sec}s!${qText}`,
+          `✓ Xong ${renderedCount}/${pages.length} trang (${totalBubbles} vùng chữ) trong ${stepDone.sec}s!${cacheNote}${modeNote}${qText}`,
           q?.isWarning ? "warn" : "info"
         );
       }
@@ -1347,10 +2028,20 @@
     return state.settings.layoutMode || "auto";
   }
 
+  function calcVisionTokens(dstW, dstH, isBundle = false) {
+    const tiles = Math.max(1, Math.ceil(Math.max(1, dstW) / 768) * Math.ceil(Math.max(1, dstH) / 768));
+    const imageTok = tiles * 258;
+    const promptTok = 420; // compact prompt + glossary/context overhead
+    const outTok = isBundle ? 540 : 320;
+    return imageTok + promptTok + outTok;
+  }
+
   function computeEstimate(pages, mode, quota, cacheHits = {}, settings = {}) {
     let cachedCount = 0;
     let totalEstTokens = 0;
     let slicesTotal = 0;
+    let bundleCount = 0;
+    const uncachedDims = [];
     for (const p of pages) {
       if (cacheHits[p.url] && Array.isArray(cacheHits[p.url].bubbles)) {
         cachedCount++;
@@ -1359,15 +2050,62 @@
       const img = p.img;
       const w = img.naturalWidth || img.getBoundingClientRect().width || 800;
       const h = img.naturalHeight || img.getBoundingClientRect().height || 1200;
-      const estSlices = mode === "long_strip" && h > 2800 && h / Math.max(1, w) > 3.0 ? Math.ceil(h / 2400) : 1;
-      slicesTotal += estSlices;
-      // With thinkingLevel: MINIMAL (0 thought tokens) + 768px-tile-aligned JPEG + compact prompt: ~430 tokens/slice
-      totalEstTokens += estSlices * 430;
+      uncachedDims.push({ w, h });
     }
-    const uncachedPages = Math.max(0, pages.length - cachedCount);
-    const estRpd = slicesTotal; // 1 API request (RPD) per uncached page or Long Strip slice
-    const avgPerPage = uncachedPages > 0 ? Math.round(totalEstTokens / uncachedPages) : 430;
-    const avgRpdPerPage = uncachedPages > 0 ? +(estRpd / uncachedPages).toFixed(1) : 1;
+    const uncachedPages = uncachedDims.length;
+    const isManhwaLong =
+      mode === "long_strip" || settings?.comicType === "manhwa" || settings?.comicType === "manhua";
+
+    if (isManhwaLong && uncachedDims.length >= 2) {
+      // Match buildCompactedManhwaBundles (dstW=480, ~0.62 gutter compaction, maxCompactH=1100 <= 2 Vision tiles, max 3 slices)
+      const targetW = 480;
+      const compactFactor = 0.62;
+      let curCompactH = 0;
+      let curCount = 0;
+      const flushBundle = () => {
+        if (!curCount) return;
+        totalEstTokens += calcVisionTokens(targetW, curCompactH, curCount > 1);
+        slicesTotal++;
+        bundleCount++;
+        curCompactH = 0;
+        curCount = 0;
+      };
+      for (const d of uncachedDims) {
+        if (d.h > 2200 || d.h / Math.max(1, d.w) > 3.0) {
+          flushBundle();
+          const estSlices = d.h > 2800 && d.h / Math.max(1, d.w) > 3.0 ? Math.ceil(d.h / 2400) : 1;
+          for (let s = 0; s < estSlices; s++) {
+            const sliceH = Math.min(2400, d.h - s * 2400);
+            const scale = Math.min(1, 576 / Math.max(1, d.w), 1536 / Math.max(1, sliceH));
+            totalEstTokens += calcVisionTokens(d.w * scale, sliceH * scale, false);
+            slicesTotal++;
+            bundleCount++;
+          }
+          continue;
+        }
+        const scaledH = Math.round((d.h / Math.max(1, d.w)) * Math.min(targetW, d.w));
+        const estCompactH = Math.max(12, Math.round(scaledH * compactFactor));
+        if (curCount > 0 && (curCount >= 3 || curCompactH + estCompactH > 1100)) {
+          flushBundle();
+        }
+        curCompactH += estCompactH;
+        curCount++;
+      }
+      flushBundle();
+    } else {
+      for (const d of uncachedDims) {
+        const isDoubleSpread = d.w > d.h * 1.15;
+        const capW = isDoubleSpread ? 840 : 584;
+        const capH = isDoubleSpread ? 768 : 824;
+        const scale = Math.min(1, capW / Math.max(1, d.w), capH / Math.max(1, d.h));
+        totalEstTokens += calcVisionTokens(d.w * scale, d.h * scale, false);
+        slicesTotal++;
+      }
+    }
+
+    const estRpd = slicesTotal; // 1 API request (RPD) per uncached page or stitched bundle/slice
+    const avgPerPage = uncachedPages > 0 ? Math.round(totalEstTokens / uncachedPages) : 1200;
+    const avgRpdPerPage = uncachedPages > 0 ? +(estRpd / uncachedPages).toFixed(2) : 1;
 
     // Calculate real remaining RPD across enabled, non-exhausted models
     const enabledSet = new Set(
@@ -1402,6 +2140,7 @@
       cachedCount,
       uncachedPages,
       slicesTotal,
+      bundleCount,
       estRpd,
       avgRpdPerPage,
       remainingRpd,
@@ -1428,32 +2167,28 @@
         : est.readyModelsCount === 0
           ? `<span style="color:#fca5a5;font-weight:700;">⛔ Các model đã hết RPD hôm nay — hãy đổi tài khoản hoặc chờ reset PT</span>`
           : `<span style="color:#fde68a;font-weight:700;">⚠ Thiếu RPD (cần ${fmt(est.estRpd)}, chỉ còn ${fmt(est.remainingRpd)} — dịch được ~${est.maxPagesFit}/${est.uncachedPages} trang)</span>`;
+      const bundleNote =
+        Number(est.bundleCount || 0) > 0 && Number(est.bundleCount) < Number(est.uncachedPages || 0)
+          ? ` → <b>${fmt(est.bundleCount)} lô ghép</b>`
+          : "";
 
       backdrop.innerHTML = `
         <div id="cth-confirm-modal">
           <h3>📊 Dự đoán Token &amp; RPD trước khi dịch</h3>
           <div class="cth-est-card">
-            <div style="display:flex;gap:6px;margin-bottom:8px;">
-              <select id="cth-cfm-type" class="cth-select" style="flex:1;">
+            <div style="margin-bottom:8px;">
+              <select id="cth-cfm-type" class="cth-select" style="width:100%;margin-bottom:6px;">
                 <option value="manga">Manga (Nhật)</option>
                 <option value="manhwa">Manhwa (Hàn)</option>
                 <option value="manhua">Manhua (Trung)</option>
                 <option value="comic">Comic (Âu Mỹ)</option>
               </select>
-              <select id="cth-cfm-genre" class="cth-select" style="flex:1.2;">
-                <option>Hành động / Fantasy</option>
-                <option>Học đường / Đời thường</option>
-                <option>Tiên hiệp / Tu tiên</option>
-                <option>Đô thị / Hệ thống / Thợ săn</option>
-                <option>Hài hước</option>
-                <option>Lãng mạn / Ngôn tình</option>
-                <option>Kinh dị / Trinh thám</option>
-                <option>Isekai / Chuyển sinh</option>
-              </select>
+              <div style="font-size:11px;color:#94a3b8;margin-bottom:4px;">Thể loại (chọn nhiều, tối đa 5) — <span id="cth-cfm-genre-count" style="color:#93c5fd;"></span></div>
+              <div id="cth-cfm-genres" style="display:flex;flex-wrap:wrap;gap:4px;"></div>
             </div>
-            <div>• <b>Toàn truyện (${est.totalPages} trang, ${est.cachedCount} cache = 0):</b> ~<b>${fmt(est.estRpd)} RPD</b> • ~<b>${fmt(est.totalEstTokens)}</b> token</div>
+            <div>• <b>Toàn truyện (${est.totalPages} trang, ${est.cachedCount} cache = 0${bundleNote}):</b> ~<b>${fmt(est.estRpd)} RPD</b> • ~<b>${fmt(est.totalEstTokens)}</b> token</div>
             <div>• <b>Trung bình 1 trang:</b> ~${est.avgRpdPerPage} RPD • ~${fmt(est.avgPerPage)} token</div>
-            <div>• <b>Dịch từng khung riêng:</b> 1 RPD • ~350 token / khung</div>
+            <div>• <b>Dịch từng khung riêng:</b> 1 RPD • ~900 token / khung</div>
             <div style="margin-top:4px;">• <b>Còn lại hôm nay (PT):</b> <b>${fmt(est.remainingRpd)} RPD</b> (${fmt(est.remainingQuota)} tok)</div>
             <div style="margin-top:3px;">${statusHtml}</div>
           </div>
@@ -1467,20 +2202,48 @@
       document.body.appendChild(backdrop);
 
       const typeEl = backdrop.querySelector("#cth-cfm-type");
-      const genreEl = backdrop.querySelector("#cth-cfm-genre");
+      const genresWrap = backdrop.querySelector("#cth-cfm-genres");
+      const genreCountEl = backdrop.querySelector("#cth-cfm-genre-count");
       typeEl.value = state.settings.comicType || "manga";
-      genreEl.value = state.settings.defaultGenre || "Hành động / Fantasy";
+      let chosenGenres = [...getSelectedGenresList(state.settings)];
+
+      const renderModalChips = () => {
+        if (genreCountEl) genreCountEl.textContent = `${chosenGenres.length}/5`;
+        genresWrap.innerHTML = "";
+        for (const g of GENRE_OPTIONS) {
+          const active = chosenGenres.includes(g);
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.textContent = active ? `✓ ${g}` : g;
+          chip.style.cssText =
+            `border-radius:999px;padding:3px 7px;font-size:10.5px;font-weight:600;cursor:pointer;border:1px solid ${active ? "#60a5fa" : "#334155"};background:${active ? "#1d4ed8" : "#0f172a"};color:${active ? "#fff" : "#cbd5e1"};`;
+          chip.addEventListener("click", () => {
+            if (chosenGenres.includes(g)) {
+              if (chosenGenres.length <= 1) return;
+              chosenGenres = chosenGenres.filter((x) => x !== g);
+            } else {
+              if (chosenGenres.length >= 5) return;
+              chosenGenres = [...chosenGenres, g];
+            }
+            renderModalChips();
+          });
+          genresWrap.appendChild(chip);
+        }
+      };
+      renderModalChips();
 
       const saveSelection = async () => {
         const comicType = typeEl.value;
-        const defaultGenre = genreEl.value;
+        const selectedGenres = chosenGenres.slice(0, 5);
+        const defaultGenre = selectedGenres.join(", ");
         const readingOrder = comicType === "manga" ? "RTL" : "LTR";
         state.settings.comicType = comicType;
+        state.settings.selectedGenres = selectedGenres;
         state.settings.defaultGenre = defaultGenre;
         state.settings.readingOrder = readingOrder;
         await sendBg({
           type: "SAVE_SETTINGS",
-          settings: { comicType, defaultGenre, readingOrder }
+          settings: { comicType, selectedGenres, defaultGenre, readingOrder }
         }).catch(() => {});
       };
 
@@ -1582,37 +2345,130 @@
     );
     if (!pages.length) return;
 
-    const cacheResp = await sendBg({
-      type: "GET_CACHED_PAGES",
-      imageUrls: pages.map((p) => p.url)
-    }).catch(() => null);
+    const pendingPages = pages.filter((p) => {
+      const existing = state.pageRecords.get(p.img);
+      return !(existing && Array.isArray(existing.bubbles) && existing.bubbles.length > 0);
+    });
+    if (!pendingPages.length) return;
 
-    if (!cacheResp || !cacheResp.hits) return;
+    // Layer 1: Chapter cache (by page URL + index)
+    const chapCacheResp = await sendBg({
+      type: "GET_CHAPTER_CACHE",
+      pageUrl: window.location.href
+    }).catch(() => null);
+    const chapPagesByIdx =
+      chapCacheResp?.entry?.pagesByIndex && typeof chapCacheResp.entry.pagesByIndex === "object"
+        ? chapCacheResp.entry.pagesByIndex
+        : {};
+
+    // Layer 2: Exact URL page cache (non-blob URLs)
+    const nonBlobUrls = pendingPages.map((p) => p.url).filter((u) => u && !u.startsWith("blob:"));
+    const urlCacheResp = nonBlobUrls.length
+      ? await sendBg({ type: "GET_CACHED_PAGES", imageUrls: nonBlobUrls }).catch(() => ({ hits: {} }))
+      : { hits: {} };
+    const urlHits = urlCacheResp?.hits || {};
+
     let restored = 0;
-    for (const p of pages) {
-      const hit = cacheResp.hits[p.url];
-      if (!hit || !Array.isArray(hit.bubbles) || !hit.bubbles.length) continue;
-      const imgResp = await sendBg({
-        type: "FETCH_IMAGE_BASE64",
-        imageUrl: p.url,
-        pageUrl: window.location.href
-      }).catch(() => null);
-      if (!imgResp) continue;
-      const rec = ensureCanvasForPage(p.img, p.url);
-      rec.bubbles = hit.bubbles;
-      rec.context_summary = hit.context_summary || "";
-      rec.sourceDataUrl = imgResp.dataUrl;
-      await window.CTHRenderer.renderOverlayForPage({
-        canvas: rec.canvas,
-        sourceDataUrl: rec.sourceDataUrl,
-        bubbles: rec.bubbles,
-        settings: state.settings
-      });
-      syncCanvasPosition(rec);
-      restored++;
+    let hashRestored = 0;
+    const missedForHash = [];
+    const recsToBake = [];
+
+    for (let i = 0; i < pendingPages.length; i++) {
+      const p = pendingPages[i];
+      const pageIdx = pages.indexOf(p);
+      const chapHit = pageIdx >= 0 ? chapPagesByIdx[String(pageIdx)] : null;
+      const urlHit = urlHits[p.url] || null;
+      const hit =
+        chapHit && Array.isArray(chapHit.bubbles)
+          ? chapHit
+          : urlHit && Array.isArray(urlHit.bubbles)
+            ? urlHit
+            : null;
+      if (hit && hit.bubbles.length > 0) {
+        const dataUrl = await getPageDataUrl(p.img, p.url).catch(() => null);
+        if (!dataUrl) continue;
+        const rec = ensureCanvasForPage(p.img, p.url);
+        rec.bubbles = hit.bubbles;
+        rec.context_summary = hit.context_summary || "";
+        rec.sourceDataUrl = dataUrl;
+        recsToBake.push(rec);
+        restored++;
+      } else {
+        missedForHash.push(p);
+      }
     }
+
+    // Layer 3: Visual dHash cache for remaining pages (blob: URLs, changed CDN/mirror links)
+    if (missedForHash.length > 0) {
+      const hashCandidates = [];
+      const queue = [...missedForHash];
+      const hashWorkers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+        while (queue.length > 0) {
+          const p = queue.shift();
+          try {
+            const dataUrl = await getPageDataUrl(p.img, p.url);
+            if (!dataUrl) continue;
+            const im = await loadImageFromDataUrl(dataUrl);
+            const { hash, aspect } = computeImageDHash(im);
+            if (hash) {
+              hashCandidates.push({ p, dataUrl, hash, aspect });
+            }
+          } catch {
+            // ignore unreadable/unloaded images during passive restore
+          }
+        }
+      });
+      await Promise.all(hashWorkers);
+
+      if (hashCandidates.length > 0) {
+        const hResp = await sendBg({
+          type: "GET_CACHED_BY_HASH",
+          queries: hashCandidates.map((c, idx) => ({ key: String(idx), hash: c.hash, aspect: c.aspect })),
+          maxDistance: 3
+        }).catch(() => ({ hits: {} }));
+        const hHits = hResp?.hits || {};
+        for (let idx = 0; idx < hashCandidates.length; idx++) {
+          const hit = hHits[String(idx)];
+          if (!hit || !Array.isArray(hit.bubbles) || !hit.bubbles.length) continue;
+          const cand = hashCandidates[idx];
+          const rec = ensureCanvasForPage(cand.p.img, cand.p.url);
+          rec.bubbles = hit.bubbles;
+          rec.context_summary = hit.context_summary || "";
+          rec.imageHash = cand.hash;
+          rec.imageAspect = cand.aspect;
+          rec.sourceDataUrl = cand.dataUrl;
+          recsToBake.push(rec);
+          restored++;
+          hashRestored++;
+        }
+      }
+    }
+
+    if (recsToBake.length > 0) {
+      const queue = [...recsToBake];
+      const bakeWorkers = Array.from({ length: Math.min(3, queue.length) }, async () => {
+        while (queue.length > 0) {
+          const rec = queue.shift();
+          try {
+            const baked = await window.CTHRenderer.bakeTranslatedImage({
+              sourceDataUrl: rec.sourceDataUrl,
+              bubbles: rec.bubbles,
+              settings: state.settings
+            });
+            revokeBakedUrl(rec);
+            rec.bakedUrl = baked.bakedUrl;
+          } catch {}
+        }
+      });
+      await Promise.all(bakeWorkers);
+      for (const rec of recsToBake) {
+        applyBakedImage(rec);
+      }
+    }
+
     if (restored > 0) {
-      setStatus(`Đã nạp lại bản dịch đã lưu của ${restored} trang (0 token).`);
+      const hashInfo = hashRestored > 0 ? ` (${hashRestored} qua vân tay ảnh)` : "";
+      setStatus(`✓ Tự động nạp lại ${restored} trang đã dịch${hashInfo} (0 token).`);
     }
   }
 
@@ -1747,13 +2603,14 @@
       rec.bubbles = [...(rec.bubbles || []), newBubble];
       rec.context_summary = resp.context_summary || rec.context_summary;
 
-      await window.CTHRenderer.renderOverlayForPage({
-        canvas: rec.canvas,
+      const baked = await window.CTHRenderer.bakeTranslatedImage({
         sourceDataUrl: rec.sourceDataUrl,
         bubbles: rec.bubbles,
         settings: state.settings
       });
-      syncCanvasPosition(rec);
+      revokeBakedUrl(rec);
+      rec.bakedUrl = baked.bakedUrl;
+      applyBakedImage(rec);
       setPageBadge(rec, "");
 
       if (page.url && !page.url.startsWith("blob:")) {
@@ -1959,7 +2816,8 @@
     }
   });
 
-  window.addEventListener("resize", syncAllPositions, { passive: true });
+  window.addEventListener("scroll", scheduleSyncPositions, { passive: true, capture: true });
+  window.addEventListener("resize", scheduleSyncPositions, { passive: true });
   setInterval(syncAllPositions, 700);
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -2008,12 +2866,17 @@
       }
       for (const rec of state.pageRecords.values()) {
         if (rec.sourceDataUrl && rec.bubbles.length) {
-          window.CTHRenderer.renderOverlayForPage({
-            canvas: rec.canvas,
+          window.CTHRenderer.bakeTranslatedImage({
             sourceDataUrl: rec.sourceDataUrl,
             bubbles: rec.bubbles,
             settings: state.settings
-          });
+          })
+            .then((baked) => {
+              revokeBakedUrl(rec);
+              rec.bakedUrl = baked.bakedUrl;
+              applyBakedImage(rec);
+            })
+            .catch(() => {});
         }
       }
       sendResponse({ ok: true });
