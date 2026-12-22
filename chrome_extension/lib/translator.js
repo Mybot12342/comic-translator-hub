@@ -88,6 +88,18 @@ function extractBubblesFallback(rawText) {
       });
     }
   }
+  // Compact Fast Mode tuple recovery: [y1,x1,y2,x2,"text","s"?,"g"?]
+  const tupleRe = /\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*"((?:\\.|[^"\\])*)"(?:\s*,\s*"([^"]*)")?(?:\s*,\s*"([^"]*)")?\s*\]/g;
+  while ((m = tupleRe.exec(rawText)) !== null) {
+    const coords = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+    if (!coords.every((n) => Number.isFinite(n) && n >= 0 && n <= 1000)) continue;
+    const txt = String(m[5] || "").replace(/\\"/g, '"').replace(/\\n/g, "\n").trim();
+    if (!txt) continue;
+    const tuple = [...coords, txt];
+    if (m[6]) tuple.push(m[6]);
+    if (m[7]) tuple.push(m[7]);
+    bubbles.push(tuple);
+  }
   return bubbles;
 }
 
@@ -155,14 +167,16 @@ function buildAutoScanPrompt({
   totalPages,
   fastMode = false,
   allowLearningSample = false,
+  singleColumn4Koma = false,
   seriesProfile = "",
   worldSummary = "",
   pronounRules = [],
   corrections = [],
   styleExamples = []
 }) {
-  const glossaryLines = selectTopGlossary(glossary || [], 30)
+  const glossaryLines = selectTopGlossary(glossary || [], fastMode ? 15 : 30)
     .map((g) => {
+      if (fastMode) return `${g.source}=${g.target}`;
       const note = String(g.note || "").trim().slice(0, 22);
       return note ? `${g.source}=${g.target}(${note})` : `${g.source}=${g.target}`;
     })
@@ -174,8 +188,9 @@ function buildAutoScanPrompt({
   const cleanWorld = String(worldSummary || "").trim().slice(0, 260);
   const cleanProfile = String(seriesProfile || "").trim().slice(0, 220);
   const orderLabel = readingOrder === "RTL" ? "R→L" : "L→R";
-  const yonkomaRule =
-    typeKey === "manga" || typeKey === "4koma"
+  const yonkomaRule = singleColumn4Koma
+    ? `\nẢnh này là 1 cột dọc 4-koma gồm 4 khung (đọc từ trên xuống dưới, khung 1 đến khung 4). Dịch ĐẦY ĐỦ mọi bong bóng thoại trong cột; giữ mỗi bong bóng hẹp/kéo dài là 1 phần tử riêng trong "b", tuyệt đối không bỏ sót hoặc gộp 2 bóng thành 1.`
+    : typeKey === "4koma" || (!fastMode && typeKey === "manga")
       ? `\nNếu trang là manga 4-koma (Yonkoma) gồm 2 cột dọc song song (thường 4 khung bằng nhau mỗi cột): BẮT BUỘC đọc hết toàn bộ 4 khung cột PHẢI từ trên xuống dưới trước (khung 1 đến khung 4), sau đó mới đọc tiếp 4 khung cột TRÁI từ trên xuống dưới. Tuyệt đối KHÔNG đọc ngang qua lại giữa hai cột.\nGiữ mỗi bóng thoại hẹp/kéo dài theo chiều dọc hoặc tràn ra ngoài viền khung tranh là 1 phần tử riêng trong "b", dịch súc tích để vừa gọn bề ngang hẹp.`
       : "";
 
@@ -193,38 +208,40 @@ function buildAutoScanPrompt({
 
   const extraLines = [];
   const pRules = Array.isArray(pronounRules)
-    ? pronounRules.map((r) => String(r || "").trim()).filter(Boolean).slice(0, 8)
+    ? pronounRules.map((r) => String(r || "").trim()).filter(Boolean).slice(0, fastMode ? 4 : 8)
     : [];
   if (pRules.length) {
-    extraLines.push(`Xưng hô:${pRules.join("; ").slice(0, 260)}`);
+    extraLines.push(`Xưng hô:${pRules.join("; ").slice(0, fastMode ? 140 : 260)}`);
   }
   const corrPairs = Array.isArray(corrections)
     ? corrections
         .filter((c) => c && c.before && c.after)
-        .slice(-4)
+        .slice(fastMode ? -2 : -4)
         .map((c) => {
-          const b = String(c.before).trim().slice(0, 60);
-          const a = String(c.after).trim().slice(0, 60);
+          const b = String(c.before).trim().slice(0, fastMode ? 40 : 60);
+          const a = String(c.after).trim().slice(0, fastMode ? 40 : 60);
           return b && a && b.toLowerCase() !== a.toLowerCase() ? `${b}→${a}` : "";
         })
         .filter(Boolean)
     : [];
   if (corrPairs.length) {
-    extraLines.push(`Tránh lỗi cũ:${corrPairs.join("; ").slice(0, 360)}`);
+    extraLines.push(`Tránh lỗi cũ:${corrPairs.join("; ").slice(0, fastMode ? 160 : 360)}`);
   }
-  const styles = Array.isArray(styleExamples)
-    ? styleExamples.map((s) => String(s || "").trim()).filter(Boolean).slice(0, 3)
-    : [];
-  if (styles.length) {
-    extraLines.push(`Văn phong:${styles.join(" | ").slice(0, 200)}`);
+  if (!fastMode) {
+    const styles = Array.isArray(styleExamples)
+      ? styleExamples.map((s) => String(s || "").trim()).filter(Boolean).slice(0, 3)
+      : [];
+    if (styles.length) {
+      extraLines.push(`Văn phong:${styles.join(" | ").slice(0, 200)}`);
+    }
   }
   const extraBlock = extraLines.length ? `\n${extraLines.join("\n")}` : "";
 
   if (fastMode) {
     const profileLine = dedupeProfileParts([cleanWorld, cleanProfile]).join(" | ").slice(0, 260) || shortCtx || "theo bộ";
     const fastOutputRule = allowLearningSample
-      ? `JSON (không trả tóm tắt; "u" chỉ ghi tên riêng/thuật ngữ MỚI nếu có): {"b":[{"r":[y1,x1,y2,x2],"s":"d","g":"s","t":"..."}],"u":[["Gốc","Việt"]]}`
-      : `CHỈ JSON (không trả tóm tắt/từ điển): {"b":[{"r":[y1,x1,y2,x2],"s":"d","g":"s","t":"..."}]}`;
+      ? `JSON (không tóm tắt; mỗi phần tử [y1,x1,y2,x2,"thoại"] hoặc thêm "s","g" khi khác d/s; "u" chỉ ghi tên riêng MỚI): {"b":[[y1,x1,y2,x2,"..."]],"u":[["Gốc","Việt"]]}`
+      : `CHỈ JSON (mỗi phần tử [y1,x1,y2,x2,"thoại"], chỉ thêm "s","g" khi khác d/s): {"b":[[y1,x1,y2,x2,"..."]]}`;
     return `Dịch nhanh ${typeKey} (${orderLabel}, p${pageIndex}/${totalPages}) sang TIẾNG VIỆT sát nghĩa (${pronounHint}; cấm giữ chữ gốc).
 Hồ sơ bộ:${profileLine}. Từ điển:${glossaryLines || "nhất quán"}.${extraBlock}
 Nối từ gạch nối cuối dòng. CHỈ dịch thoại chính trong bong bóng/khung dẫn truyện rõ ràng; BỎ QUA chữ siêu nhỏ ngoài bóng/chibi nền, SFX (HUH?!, SHOCK, yay!, VRRR), dấu câu lẻ, credit/Ko-fi & chữ Nhật rác.
@@ -253,6 +270,15 @@ function normalizeBubbles(rawBubbles) {
   return rawBubbles
     .map((b) => {
       if (!b) return null;
+      if (Array.isArray(b)) {
+        if (b.length < 5) return null;
+        const box = [b[0], b[1], b[2], b[3]];
+        const txt = String(b[4] ?? "").trim();
+        if (!txt) return null;
+        const rawStyle = STYLE_SHORT_MAP[b[5]] || b[5] || "dialogue";
+        const rawBg = BG_SHORT_MAP[b[6]] || b[6];
+        return { raw: {}, box, txt, rawStyle, rawBg };
+      }
       const box = Array.isArray(b.r) ? b.r : Array.isArray(b.box_2d) ? b.box_2d : null;
       const txt = String(b.t ?? b.text_vi ?? "").trim();
       if (!box || box.length !== 4 || !txt) return null;
@@ -309,6 +335,7 @@ export async function translateComicImage({
   singleBubble = false,
   fastMode = false,
   allowLearningSample = false,
+  singleColumn4Koma = false,
   seriesProfile = "",
   worldSummary = "",
   pronounRules = [],
@@ -335,6 +362,7 @@ export async function translateComicImage({
         totalPages,
         fastMode,
         allowLearningSample,
+        singleColumn4Koma,
         seriesProfile,
         worldSummary,
         pronounRules,
@@ -346,7 +374,7 @@ export async function translateComicImage({
   if (settings.provider === "openai") {
     result = await callOpenAI(settings, prompt, mimeType, base64Data, onRawUsage, onRequestAttempt);
   } else {
-    result = await callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel, exhaustedModels, singleBubble, onRawUsage, onRequestAttempt);
+    result = await callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel, exhaustedModels, singleBubble, onRawUsage, onRequestAttempt, fastMode);
   }
 
   const parsed = extractJson(result.rawText);
@@ -395,7 +423,17 @@ export async function translateComicImage({
   const finalBubbles = normalizeBubbles(parsed.b || parsed.bubbles).filter(
     (b) => !/^[\s.…!?؟¡¿,\-~—–·•]+$/.test(String(b.text_vi || ""))
   );
-  console.debug("[CTH] Page", pageIndex, "model:", result.usedModel || "", "bubbles:", finalBubbles);
+  console.debug(
+    "[CTH] Page",
+    pageIndex,
+    "model:",
+    result.finalModel || result.usedModel || "",
+    `(${Math.round(Number(result.attemptDurationMs || 0))}ms)`,
+    "tried:",
+    result.triedModels || [],
+    "bubbles:",
+    finalBubbles
+  );
 
   return {
     bubbles: finalBubbles,
@@ -404,7 +442,11 @@ export async function translateComicImage({
     fastModeUsed: Boolean(fastMode),
     tokensUsed: result.tokensUsed || 0,
     usageMeta: result.usageMeta || { totalTokens: result.tokensUsed || 0, promptTokens: 0, candidatesTokens: 0, thoughtsTokens: 0, requests: 1 },
-    usedModel: result.usedModel || ""
+    usedModel: result.usedModel || "",
+    finalModel: result.finalModel || result.usedModel || "",
+    attemptDurationMs: Number(result.attemptDurationMs || 0),
+    triedModels: Array.isArray(result.triedModels) ? result.triedModels : [],
+    failureNotes: Array.isArray(result.failureNotes) ? result.failureNotes : []
   };
 }
 
@@ -438,7 +480,8 @@ export function resetRuntimeRateState() {
   _modelLastSentAt.clear();
 }
 
-function buildModelChain(settings, preferredModel = "", exhaustedModels = new Set()) {
+function buildModelChain(settings, preferredModel = "", exhaustedModels = new Set(), fastMode = false) {
+  const apiKey = (settings.geminiApiKey || "").trim();
   const enabledList =
     Array.isArray(settings.enabledModels) && settings.enabledModels.length > 0
       ? settings.enabledModels
@@ -460,13 +503,25 @@ function buildModelChain(settings, preferredModel = "", exhaustedModels = new Se
   }
 
   const top3 = orderedEnabled.slice(0, 3);
-  const highQuotaTier = [...top3];
+  let highQuotaTier = [...top3];
   if (enabledSet.has("gemini-3.1-flash-lite") && !highQuotaTier.includes("gemini-3.1-flash-lite")) {
     highQuotaTier.push("gemini-3.1-flash-lite");
   }
   const highQuotaSet = new Set(highQuotaTier);
   const lowQuotaFallbackTier = orderedEnabled.filter((m) => !highQuotaSet.has(m));
   const preferred = (preferredModel || top3[0] || settings.geminiModel || "").trim();
+
+  if (fastMode && highQuotaTier.length > 1) {
+    const scoreFast = (m) => {
+      const isFlashLite = m.includes("flash-lite");
+      const isGemmaSlow = /^gemma-/i.test(m) && _modelThinkingMode.get(m) === "none";
+      const lastSent = _modelLastSentAt.get(modelRateKey(apiKey, m)) || 0;
+      const gap = getModelMinGapMs(m, true);
+      const nextReadyAt = Math.max(Date.now(), lastSent + gap);
+      return (isGemmaSlow ? 1e12 : 0) + (isFlashLite ? 0 : 12000) + nextReadyAt;
+    };
+    highQuotaTier = [...highQuotaTier].sort((a, b) => scoreFast(a) - scoreFast(b));
+  }
 
   const seen = new Set();
   const addUnique = (target, m) => {
@@ -476,7 +531,17 @@ function buildModelChain(settings, preferredModel = "", exhaustedModels = new Se
   };
 
   const primaryChain = [];
-  if (preferred && highQuotaSet.has(preferred)) addUnique(primaryChain, preferred);
+  const hasReadyFlashLite = highQuotaTier.some(
+    (m) => m.includes("flash-lite") && !exhaustedModels.has(m)
+  );
+  const isPreferredGemmaSlow =
+    /^gemma-/i.test(preferred) && _modelThinkingMode.get(preferred) === "none";
+  const allowPreferredFirst =
+    !fastMode ||
+    (!isPreferredGemmaSlow && (preferred.includes("flash-lite") || !hasReadyFlashLite));
+  if (preferred && highQuotaSet.has(preferred) && allowPreferredFirst) {
+    addUnique(primaryChain, preferred);
+  }
   for (const m of highQuotaTier) addUnique(primaryChain, m);
 
   if (primaryChain.length > 0) {
@@ -497,16 +562,22 @@ function getModelRpmCap(model) {
   return 4; // AI Studio cap: 5 RPM
 }
 
-function getModelMinGapMs(model) {
+function getModelMinGapMs(model, fastMode = false) {
+  // Fast Mode tightens inter-request gap (~20-25% faster) thanks to leaner prompt & output
+  if (fastMode) {
+    if (/^gemma-4-/i.test(model)) return 3800; // dưới trần 16K TPM với 1-tile + output gọn
+    if (model.includes("flash-lite")) return 2800; // giữ nguyên safety check 13 RPM/phút hiện có
+    return 11500;
+  }
   // 5.2s on Gemma 4 keeps 1-tile usage ~8-9.5K TPM (zero 429 stalls!); 4.1s on Flash Lite runs ~13 req/min per model
   if (/^gemma-4-/i.test(model)) return 5200;
   if (model.includes("flash-lite")) return 4100;
   return 12500;
 }
 
-async function paceModelRequest(apiKey, model) {
+async function paceModelRequest(apiKey, model, fastMode = false) {
   const rk = modelRateKey(apiKey, model);
-  const gap = getModelMinGapMs(model);
+  const gap = getModelMinGapMs(model, fastMode);
   const prev = _modelLastSentAt.get(rk) || 0;
   const now = Date.now();
   const target = Math.max(now, prev + gap);
@@ -564,7 +635,7 @@ function parseRetrySeconds(rawText, retryAfterHeader = "") {
   return 65;
 }
 
-async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel = "", exhaustedModels = new Set(), singleBubble = false, onRawUsage = null, onRequestAttempt = null) {
+async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel = "", exhaustedModels = new Set(), singleBubble = false, onRawUsage = null, onRequestAttempt = null, fastMode = false) {
   await hydrateModelCapabilities();
   const apiKey = (settings.geminiApiKey || "").trim();
   if (!apiKey) {
@@ -573,15 +644,28 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     );
   }
 
-  const chain = buildModelChain(settings, preferredModel, exhaustedModels);
+  const startedAt = Date.now();
+  const chain = buildModelChain(settings, preferredModel, exhaustedModels, fastMode);
   if (chain.length === 0) {
     throw new QuotaExceededError(
       "Tất cả model AI bạn bật đều đã hết hạn mức token/RPD hôm nay. Hãy bật thêm model trong tab 'AI & Hạn mức' hoặc chờ giờ reset 00:00 PT."
     );
   }
   const triedModels = [];
+  const failureNotes = [];
   const dailyExhausted = [];
+  let badJsonTries = 0;
   let lastError = null;
+
+  const classifyFailure = (err) => {
+    if (err?.isTimeout) return "timeout";
+    if (err?.isEmptyOrBadJson) return err.reasonCode || "bad_json";
+    if (err instanceof QuotaExceededError) return err.isDailyQuota ? "rpd_429" : "429";
+    if (err?.isOverloaded) return "503";
+    if (err?.isNotFound) return "404";
+    if (err?.isBadRequest) return "400";
+    return "err";
+  };
 
   // Pass 1: try every model that isn't cooling down or at RPM cap for THIS API key
   for (const model of chain) {
@@ -591,11 +675,19 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     triedModels.push(model);
     const rk = modelRateKey(apiKey, model);
     try {
-      await paceModelRequest(apiKey, model);
+      await paceModelRequest(apiKey, model, fastMode);
       recordModelRequest(apiKey, model);
-      return await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt);
+      const res = await callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt, new Set(), fastMode);
+      return {
+        ...res,
+        attemptDurationMs: Date.now() - startedAt,
+        triedModels,
+        finalModel: res.usedModel || model,
+        failureNotes
+      };
     } catch (err) {
       lastError = err;
+      failureNotes.push(`${model}:${classifyFailure(err)}`);
       if (err instanceof QuotaExceededError) {
         const waitSec = err.retrySeconds || 65;
         _modelCooldownUntil.set(rk, Date.now() + waitSec * 1000);
@@ -615,10 +707,16 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
       }
       if (err?.isSafetyBlocked) {
         // Content itself was blocked by Google safety filter; rotating across 9 models wastes RPD
+        err.attemptDurationMs = Date.now() - startedAt;
+        err.triedModels = triedModels;
+        err.failureNotes = failureNotes;
         throw err;
       }
       if (err?.isEmptyOrBadJson) {
-        // Model returned empty content or malformed JSON -> try next model in chain!
+        badJsonTries++;
+        if (fastMode && badJsonTries >= 2) {
+          break; // Early exit in Fast Mode instead of stalling across all 4 models
+        }
         continue;
       }
       if (err?.isOverloaded) {
@@ -627,51 +725,78 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
         _modelCooldownUntil.set(rk, Date.now() + backoffMs);
         continue;
       }
+      err.attemptDurationMs = Date.now() - startedAt;
+      err.triedModels = triedModels;
+      err.failureNotes = failureNotes;
       throw err;
     }
   }
 
-  // Pass 2: safely try up to 2 soonest-recovering models (<=22s, under MV3 idle cutoff) with backoff + jitter
-  const sortedByCooldown = [...chain].sort(
-    (a, b) =>
-      (_modelCooldownUntil.get(modelRateKey(apiKey, a)) || 0) -
-      (_modelCooldownUntil.get(modelRateKey(apiKey, b)) || 0)
-  );
-  for (const cand of sortedByCooldown.slice(0, 2)) {
-    const rk = modelRateKey(apiKey, cand);
-    const until = _modelCooldownUntil.get(rk) || 0;
-    const waitMs = until - Date.now();
-    if (waitMs > 22000) break;
-    const jitter = 1200 + Math.floor(Math.random() * 1800);
-    await sleep(Math.min(22000, Math.max(2000, waitMs + jitter)));
-    try {
-      await paceModelRequest(apiKey, cand);
-      recordModelRequest(apiKey, cand);
-      return await callGeminiSingle(apiKey, cand, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt);
-    } catch (retryErr) {
-      lastError = retryErr;
-      if (retryErr?.isSafetyBlocked) {
-        throw retryErr;
-      }
-      if (retryErr instanceof QuotaExceededError) {
-        _modelCooldownUntil.set(rk, Date.now() + (retryErr.retrySeconds || 65) * 1000);
-        if (retryErr.isDailyQuota) {
-          dailyExhausted.push({ model: cand, reason: retryErr.dailyReason || "Chạm RPD Google AI Studio" });
+  // Pass 2: skip if Fast Mode already exhausted badJsonTries; otherwise try soonest-recovering model(s)
+  const maxPass2Wait = fastMode ? 8000 : 22000;
+  const maxPass2Tries = fastMode ? 1 : 2;
+  const skipPass2 = fastMode && badJsonTries >= 2;
+  if (!skipPass2) {
+    const sortedByCooldown = [...chain].sort(
+      (a, b) =>
+        (_modelCooldownUntil.get(modelRateKey(apiKey, a)) || 0) -
+        (_modelCooldownUntil.get(modelRateKey(apiKey, b)) || 0)
+    );
+    for (const cand of sortedByCooldown.slice(0, maxPass2Tries)) {
+      const rk = modelRateKey(apiKey, cand);
+      const until = _modelCooldownUntil.get(rk) || 0;
+      const waitMs = until - Date.now();
+      if (waitMs > maxPass2Wait) break;
+      const jitter = 800 + Math.floor(Math.random() * 1200);
+      await sleep(Math.min(maxPass2Wait, Math.max(1500, waitMs + jitter)));
+      triedModels.push(cand);
+      try {
+        await paceModelRequest(apiKey, cand, fastMode);
+        recordModelRequest(apiKey, cand);
+        const res = await callGeminiSingle(apiKey, cand, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt, new Set(), fastMode);
+        return {
+          ...res,
+          attemptDurationMs: Date.now() - startedAt,
+          triedModels,
+          finalModel: res.usedModel || cand,
+          failureNotes
+        };
+      } catch (retryErr) {
+        lastError = retryErr;
+        failureNotes.push(`${cand}:${classifyFailure(retryErr)}`);
+        if (retryErr?.isSafetyBlocked) {
+          retryErr.attemptDurationMs = Date.now() - startedAt;
+          retryErr.triedModels = triedModels;
+          retryErr.failureNotes = failureNotes;
+          throw retryErr;
         }
-      } else {
-        _modelCooldownUntil.set(rk, Date.now() + 30000 + Math.floor(Math.random() * 6000));
+        if (retryErr instanceof QuotaExceededError) {
+          _modelCooldownUntil.set(rk, Date.now() + (retryErr.retrySeconds || 65) * 1000);
+          if (retryErr.isDailyQuota) {
+            dailyExhausted.push({ model: cand, reason: retryErr.dailyReason || "Chạm RPD Google AI Studio" });
+          }
+        } else {
+          _modelCooldownUntil.set(rk, Date.now() + 30000 + Math.floor(Math.random() * 6000));
+        }
       }
     }
   }
 
   const listStr = (triedModels.length ? triedModels : chain).join(", ");
+  const noteStr = failureNotes.length ? ` [${failureNotes.join(", ")}]` : "";
+  const durSec = ((Date.now() - startedAt) / 1000).toFixed(1);
   const saw503 = /503|quá tải|UNAVAILABLE|timeout|quá chậm/i.test(String(lastError?.message || ""));
   const finalErr = new QuotaExceededError(
-    saw503
-      ? `Đã thử xoay vòng các model (${listStr}) nhưng server AI đang quá tải (503) hoặc phản hồi quá chậm. Hãy đợi ~1 phút rồi thử lại.`
-      : `Đã thử xoay vòng các model (${listStr}) nhưng đều đang chạm giới hạn (429) hoặc hết lượt tạm thời. Hãy đợi ~1 phút hoặc chờ reset 00:00 PT.`
+    badJsonTries >= 2
+      ? `AI trả JSON lỗi/rỗng liên tiếp sau ${durSec}s${noteStr}.`
+      : saw503
+        ? `Đã thử xoay vòng các model (${listStr}) trong ${durSec}s nhưng server AI đang quá tải (503) hoặc phản hồi quá chậm${noteStr}.`
+        : `Đã thử xoay vòng các model (${listStr}) trong ${durSec}s nhưng đều chạm giới hạn (429) hoặc hết lượt tạm thời${noteStr}.`
   );
   finalErr.dailyExhausted = dailyExhausted;
+  finalErr.attemptDurationMs = Date.now() - startedAt;
+  finalErr.triedModels = triedModels;
+  finalErr.failureNotes = failureNotes;
   throw finalErr;
 }
 
@@ -736,7 +861,8 @@ async function callGeminiSingle(
   singleBubble = false,
   onRawUsage = null,
   onRequestAttempt = null,
-  retriedCaps = new Set()
+  retriedCaps = new Set(),
+  fastMode = false
 ) {
   if (!base64Data || typeof base64Data !== "string") {
     throw new TranslationError("Dữ liệu ảnh trống, bỏ qua để tránh lỗi 400.");
@@ -752,8 +878,8 @@ async function callGeminiSingle(
 
   const generationConfig = {
     temperature: 0.2,
-    // Generous output cap prevents JSON truncation on dense 20+ bubble manga/manhwa pages
-    maxOutputTokens: singleBubble ? 450 : (isGemma ? 3072 : 2400)
+    // Generous output cap prevents JSON truncation; Fast Mode uses leaner caps for faster decoding
+    maxOutputTokens: singleBubble ? 450 : fastMode ? (isGemma ? 2048 : 1600) : (isGemma ? 3072 : 2400)
   };
   if (useJsonMime) {
     generationConfig.responseMimeType = "application/json";
@@ -764,11 +890,15 @@ async function callGeminiSingle(
     generationConfig.thinkingConfig = { thinkingBudget: 0 };
   }
   if (useMediaRes) {
-    generationConfig.mediaResolution = singleBubble ? "MEDIA_RESOLUTION_LOW" : "MEDIA_RESOLUTION_MEDIUM";
+    generationConfig.mediaResolution = singleBubble || fastMode ? "MEDIA_RESOLUTION_LOW" : "MEDIA_RESOLUTION_MEDIUM";
   }
 
   // Adequate timeout (38s Gemma 4 / 25s Gemini / 16s single bubble) avoids aborting live requests into fake 503s
-  const timeoutMs = singleBubble ? 16000 : (isGemma ? 38000 : 25000);
+  const timeoutMs = singleBubble
+    ? 14000
+    : fastMode
+      ? (isGemma ? 18000 : 13000)
+      : (isGemma ? 38000 : 25000);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -832,7 +962,7 @@ async function callGeminiSingle(
       persistModelCapabilities();
       const nextCaps = new Set(retriedCaps);
       nextCaps.add("mediaResolution");
-      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt, nextCaps);
+      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt, nextCaps, fastMode);
     }
     if (
       thinkMode === "level_minimal" &&
@@ -843,7 +973,7 @@ async function callGeminiSingle(
       persistModelCapabilities();
       const nextCaps = new Set(retriedCaps);
       nextCaps.add("thinkingLevel");
-      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt, nextCaps);
+      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt, nextCaps, fastMode);
     }
     if (
       thinkMode === "budget_zero" &&
@@ -854,7 +984,7 @@ async function callGeminiSingle(
       persistModelCapabilities();
       const nextCaps = new Set(retriedCaps);
       nextCaps.add("thinkingBudget");
-      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt, nextCaps);
+      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt, nextCaps, fastMode);
     }
     if (
       useJsonMime &&
@@ -865,7 +995,7 @@ async function callGeminiSingle(
       persistModelCapabilities();
       const nextCaps = new Set(retriedCaps);
       nextCaps.add("responseMimeType");
-      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt, nextCaps);
+      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt, nextCaps, fastMode);
     }
 
     const badReqErr = new TranslationError(`Model ${model} từ chối yêu cầu (${res.status}): ${text.slice(0, 240)}`);
@@ -970,14 +1100,23 @@ async function callGeminiSingle(
     );
     if (isSafety) {
       emptyErr.isSafetyBlocked = true;
+      emptyErr.reasonCode = "safety";
     } else {
       emptyErr.isEmptyOrBadJson = true;
+      emptyErr.reasonCode = "empty";
     }
     throw emptyErr;
   }
 
   // Verify JSON early so if a model returns broken JSON we automatically rotate to the next model
-  extractJson(out);
+  try {
+    extractJson(out);
+  } catch (jsonErr) {
+    console.warn(`[CTH] HTTP 200 nhưng JSON lỗi từ ${model} (đã ghi nhận ${tokensUsed} tok):`, out.slice(0, 140));
+    jsonErr.isEmptyOrBadJson = true;
+    jsonErr.reasonCode = "bad_json";
+    throw jsonErr;
+  }
 
   return {
     rawText: out,

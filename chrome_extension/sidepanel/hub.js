@@ -390,8 +390,10 @@ function renderErrorLogs(errorLogs) {
       <div class="card-title" style="color:#fca5a5;"></div>
       <div class="card-meta"></div>
     `;
-    card.querySelector(".card-title").textContent = `${l.seriesTitle}${pagePart}`;
-    card.querySelector(".card-meta").textContent = `${l.reason} (${l.time})`;
+    const durPart = l.attemptDurationMs ? ` • ${(l.attemptDurationMs / 1000).toFixed(1)}s` : "";
+    const triedPart = Array.isArray(l.triedModels) && l.triedModels.length ? ` • [${l.triedModels.join(", ")}]` : "";
+    card.querySelector(".card-title").textContent = `${l.seriesTitle}${pagePart}${durPart}`;
+    card.querySelector(".card-meta").textContent = `${l.reason}${triedPart} (${l.time})`;
     list.appendChild(card);
   }
 }
@@ -483,6 +485,7 @@ function populateSettings(s) {
   document.getElementById("font-scale-val").textContent = `${Math.round((s.fontScale || 1) * 100)}%`;
   document.getElementById("set-show-fab").checked = s.showFab !== false;
   document.getElementById("set-skip-color").checked = s.skipColorCreditInManga !== false;
+  document.getElementById("set-fast-2up").checked = Boolean(s.fastMode2UpStitch);
   document.getElementById("set-custom-target").value = s.customFontTarget || "dialogue";
   document.getElementById("custom-font-status").textContent = s.customFontName
     ? `Đang dùng font riêng: ${s.customFontName}`
@@ -1098,6 +1101,7 @@ document.getElementById("btn-save-settings").addEventListener("click", async () 
     fontScale: parseFloat(document.getElementById("set-font-scale").value) || 1.0,
     showFab: document.getElementById("set-show-fab").checked,
     skipColorCreditInManga: document.getElementById("set-skip-color").checked,
+    fastMode2UpStitch: document.getElementById("set-fast-2up").checked,
     customFontName: currentSettings.customFontName || "",
     customFontDataUrl: currentSettings.customFontDataUrl || "",
     customFontTarget: document.getElementById("set-custom-target").value

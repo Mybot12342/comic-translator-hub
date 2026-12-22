@@ -90,6 +90,7 @@ export const DEFAULT_SETTINGS = {
   sourceLang: "Tự động",
   showFab: true,
   skipColorCreditInManga: true,
+  fastMode2UpStitch: false,
   fontScale: 1.0,
   customFontName: "",
   customFontDataUrl: "",
@@ -1921,7 +1922,16 @@ export async function getHistory() {
   return history;
 }
 
-export function addErrorLog({ seriesTitle, chapterTitle, pageIndex, pageUrl, reason, model = "" }) {
+export function addErrorLog({
+  seriesTitle,
+  chapterTitle,
+  pageIndex,
+  pageUrl,
+  reason,
+  model = "",
+  attemptDurationMs = 0,
+  triedModels = []
+}) {
   return withStorageLock(async () => {
     const { errorLogs = [] } = await chrome.storage.local.get("errorLogs");
     errorLogs.unshift({
@@ -1931,8 +1941,10 @@ export function addErrorLog({ seriesTitle, chapterTitle, pageIndex, pageUrl, rea
       chapterTitle: String(chapterTitle || ""),
       pageIndex: pageIndex || 0,
       pageUrl: String(pageUrl || ""),
-      reason: String(reason || "Lỗi không xác định").slice(0, 240),
-      model: String(model || "")
+      reason: String(reason || "Lỗi không xác định").slice(0, 260),
+      model: String(model || ""),
+      attemptDurationMs: Math.max(0, Math.round(Number(attemptDurationMs) || 0)),
+      triedModels: Array.isArray(triedModels) ? triedModels.slice(0, 8) : []
     });
     const trimmed = errorLogs.slice(0, 80);
     await chrome.storage.local.set({ errorLogs: trimmed });

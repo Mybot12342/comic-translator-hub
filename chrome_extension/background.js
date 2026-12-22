@@ -86,9 +86,11 @@ async function runSeriesConsolidation(seriesTitle, { auto = false } = {}) {
         mq.rpdPercent >= 95 ||
         mq.isMinuteBusy ||
         Number(mq.tpmPercent || 0) >= 85;
+      const isTrulyIdle =
+        !busy && (Number(mq.rpmUsed || 0) === 0 || Number(mq.tpmPercent || 0) < 40);
       if (busy) {
         exhaustedModels.add(mq.model);
-      } else if (enabledSet.has(mq.model) && candidates.includes(mq.model)) {
+      } else if (enabledSet.has(mq.model) && candidates.includes(mq.model) && (!auto || isTrulyIdle)) {
         hasReadyModel = true;
       }
     }
@@ -506,7 +508,9 @@ async function handleMessage(msg, sender) {
         pageIndex: msg.pageIndex,
         pageUrl: msg.pageUrl,
         reason: msg.reason,
-        model: msg.model || ""
+        model: msg.model || "",
+        attemptDurationMs: msg.attemptDurationMs || 0,
+        triedModels: Array.isArray(msg.triedModels) ? msg.triedModels : []
       });
       return { errorLogs };
     }
@@ -533,6 +537,16 @@ async function handleMessage(msg, sender) {
     case "UPDATE_SERIES_META": {
       const seriesLibrary = await updateSeriesMeta(msg.seriesTitle, msg.patch || {});
       return { seriesLibrary };
+    }
+
+    case "GET_SERIES_MEMORY": {
+      const seriesTitle =
+        msg.seriesTitle ||
+        normalizeSeriesKey(msg.pageTitle || sender?.tab?.title || "", msg.pageUrl || sender?.tab?.url || "");
+      return {
+        seriesTitle,
+        memory: await getSeriesMemory(seriesTitle)
+      };
     }
 
     case "CONSOLIDATE_SERIES_MEMORY": {
@@ -661,7 +675,7 @@ async function handleMessage(msg, sender) {
           // non-fatal
         }
       }
-      if (seriesTitle && Array.isArray(oldBubbles) && Array.isArray(bubbles)) {
+      if (!msg.isAutoCache && seriesTitle && Array.isArray(oldBubbles) && Array.isArray(bubbles)) {
         try {
           await recordManualCorrections(seriesTitle, oldBubbles, bubbles);
         } catch {
@@ -739,7 +753,10 @@ async function handleMessage(msg, sender) {
         prevContext = "",
         bypassCache = false,
         preferredModel = "",
-        singleBubble = false
+        singleBubble = false,
+        singleColumn4Koma = false,
+        skipProgressIncrement = false,
+        forceFastMode = null
       } = msg;
 
       const settings = await getSettings();
@@ -750,7 +767,7 @@ async function handleMessage(msg, sender) {
       // 1. Check cache first (URL cache, then visual dHash cache — 0 API cost!)
       if (!bypassCache && imageUrl) {
         const cached = await getCachedPage(imageUrl);
-        if (cached && Array.isArray(cached.bubbles)) {
+        if (cached && Array.isArray(cached.bubbles) && cached.bubbles.length > 0) {
           const img = inlineDataUrl
             ? await fetchImageAsBase64(inlineDataUrl)
             : await fetchImageAsBase64(imageUrl, refUrl).catch(() => null);
@@ -770,7 +787,7 @@ async function handleMessage(msg, sender) {
           3
         );
         const cachedByHash = hashHits.q;
-        if (cachedByHash && Array.isArray(cachedByHash.bubbles)) {
+        if (cachedByHash && Array.isArray(cachedByHash.bubbles) && cachedByHash.bubbles.length > 0) {
           const img = inlineDataUrl
             ? await fetchImageAsBase64(inlineDataUrl)
             : imageUrl
@@ -863,8 +880,22 @@ async function handleMessage(msg, sender) {
       const seriesMem = await getSeriesMemory(seriesTitle);
       const glossary = seriesMem.glossary;
       const effectivePrevContext = prevContext || seriesMem.lastContext || "";
-      const allowLearningSample =
-        !seriesMem.fastModeActive || pageIndex === 1 || pageIndex % 4 === 0;
+      const effectiveFastMode =
+        typeof forceFastMode === "boolean" ? forceFastMode : Boolean(seriesMem.fastModeActive);
+      // In Fast Mode, shift traffic off Flash Lite once >= 85% RPD if a Gemma 4 model still has daily RPD
+      if (effectiveFastMode) {
+        const gemmaHasDaily = modelQuotasList.some(
+          (mq) => primarySet.has(mq.model) && /^gemma-4-/i.test(mq.model) && !isDailySpent(mq)
+        );
+        if (gemmaHasDaily) {
+          for (const mq of modelQuotasList) {
+            if (mq.model.includes("flash-lite") && Number(mq.rpdPercent || 0) >= 85) {
+              exhaustedModels.add(mq.model);
+            }
+          }
+        }
+      }
+      const allowLearningSample = !effectiveFastMode || pageIndex % 6 === 0;
       let recordedViaCallback = false;
       let result;
       try {
@@ -883,8 +914,9 @@ async function handleMessage(msg, sender) {
           preferredModel,
           exhaustedModels,
           singleBubble,
-          fastMode: Boolean(seriesMem.fastModeActive),
+          fastMode: effectiveFastMode,
           allowLearningSample,
+          singleColumn4Koma: Boolean(singleColumn4Koma),
           seriesProfile: seriesMem.compactProfile || "",
           worldSummary: seriesMem.bible?.worldSummary || "",
           pronounRules: seriesMem.bible?.pronounRules || [],
@@ -909,21 +941,23 @@ async function handleMessage(msg, sender) {
         throw err;
       }
 
-      // 5. Save cache (URL + visual dHash), per-model exact usageMetadata counter (only if callback didn't already fire), and series/history Hub
-      if (imageUrl) {
-        await setCachedPage(imageUrl, {
-          bubbles: result.bubbles,
-          context_summary: result.context_summary,
-          pageUrl: refUrl
-        });
-      }
-      if (imageHash) {
-        await setCachedPageHash(imageHash, {
-          bubbles: result.bubbles,
-          context_summary: result.context_summary,
-          aspect: imageAspect,
-          pageUrl: refUrl
-        });
+      // 5. Save cache (skip empty 0-bubble results so we never poison cache with blank/missed pages!)
+      if (Array.isArray(result.bubbles) && result.bubbles.length > 0) {
+        if (imageUrl) {
+          await setCachedPage(imageUrl, {
+            bubbles: result.bubbles,
+            context_summary: result.context_summary,
+            pageUrl: refUrl
+          });
+        }
+        if (imageHash) {
+          await setCachedPageHash(imageHash, {
+            bubbles: result.bubbles,
+            context_summary: result.context_summary,
+            aspect: imageAspect,
+            pageUrl: refUrl
+          });
+        }
       }
       if (!recordedViaCallback) {
         recordTpmTokens(result.usedModel, result.tokensUsed);
@@ -942,17 +976,18 @@ async function handleMessage(msg, sender) {
         pageUrl,
         coverUrl: imageUrl,
         comicType: settings.comicType || "manga",
-        pagesTranslatedDelta: 1,
+        pagesTranslatedDelta: skipProgressIncrement ? 0 : 1,
         glossaryUpdates: result.glossary_updates,
         contextSummary: result.context_summary,
         recentLines,
-        incrementConsolidation: !singleBubble
+        incrementConsolidation: !singleBubble && !skipProgressIncrement
       });
 
-      // Fire-and-forget memory consolidation every 10 newly translated pages (0ms latency!)
+      // Relax consolidation cadence in Fast Mode (every 40 pages instead of 10) to keep all 4 models free for translating
+      const consolidateThreshold = effectiveFastMode ? 40 : 10;
       if (
         !singleBubble &&
-        Number(updatedSeries?.bible?.pagesSinceConsolidation || 0) >= 10 &&
+        Number(updatedSeries?.bible?.pagesSinceConsolidation || 0) >= consolidateThreshold &&
         !_consolidatingSeries.has(seriesTitle)
       ) {
         runSeriesConsolidation(seriesTitle, { auto: true }).catch(() => {});
@@ -965,6 +1000,9 @@ async function handleMessage(msg, sender) {
         imageDataUrl: img.dataUrl,
         tokensUsed: result.tokensUsed,
         usedModel: result.usedModel,
+        finalModel: result.finalModel || result.usedModel || "",
+        attemptDurationMs: Number(result.attemptDurationMs || 0),
+        triedModels: Array.isArray(result.triedModels) ? result.triedModels : [],
         fastModeUsed: Boolean(result.fastModeUsed),
         translatedChaptersCount: seriesMem.translatedChaptersCount,
         quota: quotaAfter

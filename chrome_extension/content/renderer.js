@@ -1193,6 +1193,80 @@
     };
   }
 
+  /**
+   * When AI shifts a spiky black-aura edge speech bubble slightly left/right onto the dark spikes,
+   * probe the adjacent horizontal white cavity and snap ONLY into an unclaimed bright bubble mask
+   * that encloses real dark text strokes (darkInteriorPixels >= 18).
+   */
+  function findAdjacentWhiteSpikyBubble(srcData, imgW, imgH, seedBox, allRawBoxes, selfIdx) {
+    const seedCx = seedBox.x + seedBox.w / 2;
+    const shift = Math.max(seedBox.w * 0.55, 24);
+    const probeW = Math.max(seedBox.w, 44);
+    const makeProbe = (rawStartX) => {
+      const x = Math.max(0, Math.min(imgW - probeW, rawStartX));
+      return {
+        x,
+        y: seedBox.y,
+        w: Math.max(20, Math.min(probeW, imgW - x)),
+        h: seedBox.h
+      };
+    };
+    const probes = [
+      makeProbe(seedBox.x + shift),
+      makeProbe(seedBox.x - shift)
+    ];
+
+    const maxCenterDist = Math.max(seedBox.w * 1.35, 95);
+    let bestMask = null;
+    let bestDist = Infinity;
+
+    for (const probe of probes) {
+      if (whiteRatioInRect(srcData, imgW, imgH, probe.x, probe.y, probe.w, probe.h) < 0.35) {
+        continue;
+      }
+      let candMask = detectFullWhiteBubbleMask(srcData, imgW, imgH, probe);
+      if (!candMask) {
+        candMask = detectSealedRayBubbleMask(srcData, imgW, imgH, probe);
+      }
+      if (!candMask) continue;
+      if (Number(candMask.fillLuma || 0) < 210) continue;
+      if (Number(candMask.darkInteriorPixels || 0) < 18) continue;
+
+      const vOverlap =
+        Math.min(seedBox.y + seedBox.h, candMask.y + candMask.h) -
+        Math.max(seedBox.y, candMask.y);
+      if (vOverlap < Math.min(seedBox.h, candMask.h) * 0.45) continue;
+
+      const dx = Math.abs(candMask.centroidX - seedCx);
+      if (dx > maxCenterDist) continue;
+
+      // Unclaimed check: reject if another bubble's center already lies inside this white cavity
+      let claimed = false;
+      for (let k = 0; k < allRawBoxes.length; k++) {
+        if (k === selfIdx) continue;
+        const other = allRawBoxes[k];
+        if (!other) continue;
+        if (
+          other.cx >= candMask.x &&
+          other.cx <= candMask.x + candMask.w &&
+          other.cy >= candMask.y &&
+          other.cy <= candMask.y + candMask.h
+        ) {
+          claimed = true;
+          break;
+        }
+      }
+      if (claimed) continue;
+
+      if (dx < bestDist) {
+        bestDist = dx;
+        bestMask = candMask;
+      }
+    }
+
+    return bestMask;
+  }
+
   function drawMaskSolidBubble(ctx, mask, r, g, b, luma) {
     const fr = luma >= 205 ? 255 : r;
     const fg = luma >= 205 ? 255 : g;
@@ -1244,7 +1318,7 @@
         }
       }
     }
-    return shared * 4 >= Math.min(m1.filledArea, m2.filledArea) * 0.30;
+    return shared * 4 >= Math.min(m1.filledArea, m2.filledArea) * 0.15;
   }
 
   function buildSubMaskFromPixels(unionMask, memberTest) {
@@ -1340,6 +1414,7 @@
       it.eraseMask = it.mask;
       it.skipPass1 = false;
       it.groupId = null;
+      it.isColumnGroup = false;
     }
     if (maskItems.length < 2) return;
 
@@ -1381,92 +1456,153 @@
         x: m.seedBox.x + m.seedBox.w / 2,
         y: m.seedBox.y + m.seedBox.h / 2
       }));
-      const anchors = seedCenters.map((c) => ({ x: c.x, y: c.y }));
-
-      // If two seed centers collapsed nearly on top of each other, nudge them apart along the longer axis
-      const useX = unionMask.w >= unionMask.h;
-      for (let a = 0; a < anchors.length; a++) {
-        for (let b = a + 1; b < anchors.length; b++) {
-          if (Math.hypot(anchors[a].x - anchors[b].x, anchors[a].y - anchors[b].y) < 12) {
-            const delta = (useX ? unionMask.w : unionMask.h) * 0.25;
-            if (useX) {
-              anchors[a].x -= delta;
-              anchors[b].x += delta;
-            } else {
-              anchors[a].y -= delta;
-              anchors[b].y += delta;
-            }
-          }
-        }
-      }
-
       const uw = unionMask.w;
       const uh = unionMask.h;
       const fm = unionMask.filledMask;
       const kCount = members.length;
 
-      // Pass A: Voronoi assignment + 1 Lloyd relaxation step (blend 70% centroid + 30% original seed)
-      const sumX = new Float64Array(kCount);
-      const sumY = new Float64Array(kCount);
-      const counts = new Int32Array(kCount);
-      for (let ry = 0; ry < uh; ry++) {
-        const gy = unionMask.y + ry;
-        const rowOff = ry * uw;
-        for (let rx = 0; rx < uw; rx++) {
-          if (fm[rowOff + rx] !== 1) continue;
-          const gx = unionMask.x + rx;
-          let bestK = 0;
-          let bestD2 = Infinity;
-          for (let k = 0; k < kCount; k++) {
-            const dx = gx - anchors[k].x;
-            const dy = gy - anchors[k].y;
-            const d2 = dx * dx + dy * dy;
-            if (d2 < bestD2) {
-              bestD2 = d2;
-              bestK = k;
-            }
-          }
-          sumX[bestK] += gx;
-          sumY[bestK] += gy;
-          counts[bestK]++;
-        }
+      // Detect wide horizontal multi-column shout bubbles (e.g. 3 parallel vertical text columns)
+      // and partition strictly along the X axis instead of 2D Voronoi (prevents 2x2 quadrant splits!).
+      const xs = seedCenters.map((c) => c.x);
+      const ys = seedCenters.map((c) => c.y);
+      const spreadX = Math.max(...xs) - Math.min(...xs);
+      const spreadY = Math.max(...ys) - Math.min(...ys);
+      const sortedByX = Array.from({ length: kCount }, (_, idx) => idx).sort(
+        (a, b) => seedCenters[a].x - seedCenters[b].x
+      );
+      let minGapX = Infinity;
+      for (let s = 0; s < kCount - 1; s++) {
+        const gap = seedCenters[sortedByX[s + 1]].x - seedCenters[sortedByX[s]].x;
+        if (gap < minGapX) minGapX = gap;
       }
-      for (let k = 0; k < kCount; k++) {
-        if (counts[k] > 0) {
-          const cx = sumX[k] / counts[k];
-          const cy = sumY[k] / counts[k];
-          anchors[k].x = cx * 0.7 + seedCenters[k].x * 0.3;
-          anchors[k].y = cy * 0.7 + seedCenters[k].y * 0.3;
-        }
-      }
+      const useVerticalColumns =
+        ((uw >= uh * 1.05 && spreadX >= spreadY * 1.05) ||
+          (kCount >= 3 && spreadX >= uw * 0.30 && spreadX >= spreadY * 0.9)) &&
+        minGapX >= uw * 0.08;
 
-      // Pass B: Final disjoint sub-mask owner map with a 3px neutral gutter between sibling lobes
       const owner = new Int16Array(uw * uh);
       owner.fill(-1);
-      for (let ry = 0; ry < uh; ry++) {
-        const gy = unionMask.y + ry;
-        const rowOff = ry * uw;
-        for (let rx = 0; rx < uw; rx++) {
-          const fi = rowOff + rx;
-          if (fm[fi] !== 1) continue;
-          const gx = unionMask.x + rx;
-          let bestK = 0;
-          let d1 = Infinity;
-          let d2 = Infinity;
-          for (let k = 0; k < kCount; k++) {
-            const dx = gx - anchors[k].x;
-            const dy = gy - anchors[k].y;
-            const distSq = dx * dx + dy * dy;
-            if (distSq < d1) {
-              d2 = d1;
-              d1 = distSq;
-              bestK = k;
-            } else if (distSq < d2) {
-              d2 = distSq;
+
+      if (useVerticalColumns) {
+        const minColW = Math.min(
+          Math.floor(uw / kCount),
+          Math.max(24, Math.floor((uw / kCount) * 0.65))
+        );
+        const splits = [];
+        for (let s = 0; s < kCount - 1; s++) {
+          const midSeed = (seedCenters[sortedByX[s]].x + seedCenters[sortedByX[s + 1]].x) / 2;
+          const evenSplit = unionMask.x + ((s + 1) / kCount) * uw;
+          let splitX = midSeed * 0.65 + evenSplit * 0.35;
+          const lowBound = (s === 0 ? unionMask.x : splits[s - 1]) + minColW;
+          const highBound = unionMask.x + uw - minColW * (kCount - 1 - s);
+          if (splitX < lowBound) splitX = lowBound;
+          if (splitX > highBound) splitX = highBound;
+          splits.push(splitX);
+        }
+        const colLeft = [unionMask.x, ...splits];
+        const colRight = [...splits, unionMask.x + uw];
+
+        for (let ry = 0; ry < uh; ry++) {
+          const rowOff = ry * uw;
+          for (let rx = 0; rx < uw; rx++) {
+            const fi = rowOff + rx;
+            if (fm[fi] !== 1) continue;
+            const gx = unionMask.x + rx;
+            for (let c = 0; c < kCount; c++) {
+              const lEdge = colLeft[c] + (c > 0 ? 2 : 0);
+              const rEdge = colRight[c] - (c < kCount - 1 ? 2 : 0);
+              if (gx >= lEdge && gx <= rEdge) {
+                owner[fi] = sortedByX[c];
+                break;
+              }
             }
           }
-          if (Math.sqrt(d2) - Math.sqrt(d1) >= 3) {
-            owner[fi] = bestK;
+        }
+        for (let k = 0; k < kCount; k++) {
+          members[k].isColumnGroup = true;
+        }
+      } else {
+        // Initialize Voronoi anchors at each member's original AI seedBox center
+        const anchors = seedCenters.map((c) => ({ x: c.x, y: c.y }));
+
+        // If two seed centers collapsed nearly on top of each other, nudge them apart along the longer axis
+        const useX = uw >= uh;
+        for (let a = 0; a < anchors.length; a++) {
+          for (let b = a + 1; b < anchors.length; b++) {
+            if (Math.hypot(anchors[a].x - anchors[b].x, anchors[a].y - anchors[b].y) < 12) {
+              const delta = (useX ? uw : uh) * 0.25;
+              if (useX) {
+                anchors[a].x -= delta;
+                anchors[b].x += delta;
+              } else {
+                anchors[a].y -= delta;
+                anchors[b].y += delta;
+              }
+            }
+          }
+        }
+
+        // Pass A: Voronoi assignment + 1 Lloyd relaxation step (blend 70% centroid + 30% original seed)
+        const sumX = new Float64Array(kCount);
+        const sumY = new Float64Array(kCount);
+        const counts = new Int32Array(kCount);
+        for (let ry = 0; ry < uh; ry++) {
+          const gy = unionMask.y + ry;
+          const rowOff = ry * uw;
+          for (let rx = 0; rx < uw; rx++) {
+            if (fm[rowOff + rx] !== 1) continue;
+            const gx = unionMask.x + rx;
+            let bestK = 0;
+            let bestD2 = Infinity;
+            for (let k = 0; k < kCount; k++) {
+              const dx = gx - anchors[k].x;
+              const dy = gy - anchors[k].y;
+              const d2 = dx * dx + dy * dy;
+              if (d2 < bestD2) {
+                bestD2 = d2;
+                bestK = k;
+              }
+            }
+            sumX[bestK] += gx;
+            sumY[bestK] += gy;
+            counts[bestK]++;
+          }
+        }
+        for (let k = 0; k < kCount; k++) {
+          if (counts[k] > 0) {
+            const cx = sumX[k] / counts[k];
+            const cy = sumY[k] / counts[k];
+            anchors[k].x = cx * 0.7 + seedCenters[k].x * 0.3;
+            anchors[k].y = cy * 0.7 + seedCenters[k].y * 0.3;
+          }
+        }
+
+        // Pass B: Final disjoint sub-mask owner map with a 3px neutral gutter between sibling lobes
+        for (let ry = 0; ry < uh; ry++) {
+          const gy = unionMask.y + ry;
+          const rowOff = ry * uw;
+          for (let rx = 0; rx < uw; rx++) {
+            const fi = rowOff + rx;
+            if (fm[fi] !== 1) continue;
+            const gx = unionMask.x + rx;
+            let bestK = 0;
+            let d1 = Infinity;
+            let d2 = Infinity;
+            for (let k = 0; k < kCount; k++) {
+              const dx = gx - anchors[k].x;
+              const dy = gy - anchors[k].y;
+              const distSq = dx * dx + dy * dy;
+              if (distSq < d1) {
+                d2 = d1;
+                d1 = distSq;
+                bestK = k;
+              } else if (distSq < d2) {
+                d2 = distSq;
+              }
+            }
+            if (Math.sqrt(d2) - Math.sqrt(d1) >= 3) {
+              owner[fi] = bestK;
+            }
           }
         }
       }
@@ -1834,7 +1970,9 @@
       for (let i = 0; i < items.length; i++) {
         for (let j = i + 1; j < items.length; j++) {
           // Independent BFS masks have exact non-rectangular shapes -> never clip their bounding boxes unless they share mask pixels
-          if (items[i].mask && items[j].mask) continue;
+          const hasMaskI = Boolean(items[i].mask);
+          const hasMaskJ = Boolean(items[j].mask);
+          if (hasMaskI && hasMaskJ) continue;
           const a = items[i].box;
           const b = items[j].box;
           const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
@@ -1849,6 +1987,36 @@
           // Split along whichever axis has the smaller overlap fraction
           const fracX = ox / Math.max(1, Math.min(a.w, b.w));
           const fracY = oy / Math.max(1, Math.min(a.h, b.h));
+
+          // When ONLY ONE item has a BFS mask, never mutate the masked item's box (Pass 2C draws using textMask!)
+          // -> push/shrink ONLY the non-mask item outside the masked item's box.
+          if (hasMaskI !== hasMaskJ) {
+            const fixed = hasMaskI ? a : b;
+            const movable = hasMaskI ? b : a;
+            const fcx = hasMaskI ? acx : bcx;
+            const fcy = hasMaskI ? acy : bcy;
+            const mcx = hasMaskI ? bcx : acx;
+            const mcy = hasMaskI ? bcy : acy;
+            if (fracX <= fracY) {
+              if (mcx < fcx) {
+                movable.w = Math.max(24, fixed.x - gap - movable.x);
+              } else {
+                const newX = Math.min(movable.x + movable.w - 24, fixed.x + fixed.w + gap);
+                movable.w = Math.max(24, movable.x + movable.w - newX);
+                movable.x = newX;
+              }
+            } else {
+              if (mcy < fcy) {
+                movable.h = Math.max(20, fixed.y - gap - movable.y);
+              } else {
+                const newY = Math.min(movable.y + movable.h - 20, fixed.y + fixed.h + gap);
+                movable.h = Math.max(20, movable.y + movable.h - newY);
+                movable.y = newY;
+              }
+            }
+            continue;
+          }
+
           if (fracX <= fracY) {
             const left = acx <= bcx ? a : b;
             const right = acx <= bcx ? b : a;
@@ -2224,7 +2392,19 @@
     const readingOrder = settings.readingOrder || "RTL";
     const items = [];
 
-    for (const b of bubbles || []) {
+    const bubbleList = Array.isArray(bubbles) ? bubbles : [];
+    const allRawBoxes = bubbleList.map((b) => {
+      if (!b || !Array.isArray(b.box_2d)) return null;
+      const [ymin, xmin, ymax, xmax] = b.box_2d;
+      const x = (xmin / 1000) * imgW;
+      const y = (ymin / 1000) * imgH;
+      const w = Math.max(20, ((xmax - xmin) / 1000) * imgW);
+      const h = Math.max(18, ((ymax - ymin) / 1000) * imgH);
+      return { x, y, w, h, cx: x + w / 2, cy: y + h / 2 };
+    });
+
+    for (let bIdx = 0; bIdx < bubbleList.length; bIdx++) {
+      const b = bubbleList[bIdx];
       const rawText = String(b.text_vi || "").trim();
       if (!rawText || !Array.isArray(b.box_2d)) continue;
 
@@ -2302,6 +2482,17 @@
             box = { x: shoutMask.x, y: shoutMask.y, w: shoutMask.w, h: shoutMask.h };
             softEdge = Boolean(shoutMask.softEdge);
           }
+        }
+      }
+
+      // Snap left/right-shifted spiky black-aura edge bubbles into their adjacent unclaimed white cavity
+      if (!mask && bgType === "action_overlay") {
+        const adjMask = findAdjacentWhiteSpikyBubble(srcImgData, imgW, imgH, seedBox, allRawBoxes, bIdx);
+        if (adjMask) {
+          bgType = "solid_bubble";
+          mask = adjMask;
+          box = { x: adjMask.x, y: adjMask.y, w: adjMask.w, h: adjMask.h };
+          softEdge = Boolean(adjMask.softEdge);
         }
       }
 
@@ -2425,7 +2616,8 @@
     for (const group of groups.values()) {
       if (group.length < 2) continue;
       const minSize = Math.min(...group.map((it) => it.fitted.size));
-      const capSize = Math.max(minSize, Math.round(minSize * 1.20));
+      const ratio = group.some((it) => it.isColumnGroup) ? 1.12 : 1.20;
+      const capSize = Math.max(minSize, Math.round(minSize * ratio));
       for (const item of group) {
         if (item.fitted.size > capSize) {
           const m = item._renderMeta;
