@@ -191,7 +191,9 @@ def _call_gemini_single(
     img_b64: str,
     single_bubble: bool = False,
     on_attempt=None,
+    retried_caps: set[str] | None = None,
 ) -> tuple[str, int]:
+    tried = retried_caps or set()
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     is_gemma = model.lower().startswith("gemma-")
     think_mode = _MODEL_THINKING_MODE.get(model, "level_minimal")
@@ -199,7 +201,7 @@ def _call_gemini_single(
     gen_cfg: dict[str, Any] = {
         "temperature": 0.2,
         "responseMimeType": "application/json",
-        "maxOutputTokens": 280 if single_bubble else (1500 if (is_gemma and think_mode == "none") else 1100),
+        "maxOutputTokens": 450 if single_bubble else (3072 if is_gemma else 2400),
     }
     if think_mode == "level_minimal":
         gen_cfg["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
@@ -219,12 +221,12 @@ def _call_gemini_single(
         ],
         "generationConfig": gen_cfg,
     }
-    if callable(on_attempt):
+    if not tried and callable(on_attempt):
         try:
             on_attempt(model)
         except Exception:
             pass
-    timeout_sec = 11 if single_bubble else 16
+    timeout_sec = 16 if single_bubble else (38 if is_gemma else 25)
     try:
         resp = requests.post(url, params={"key": api_key}, json=payload, timeout=timeout_sec)
     except requests.Timeout as exc:
@@ -233,22 +235,22 @@ def _call_gemini_single(
         raise TranslationError(f"Lỗi kết nối Gemini API: {exc}") from exc
 
     if resp.status_code == 400:
-        if use_media_res and "mediaResolution" in resp.text:
+        body_low = resp.text.lower()
+        if "api_key_invalid" in body_low or "api key not valid" in body_low or "location is not supported" in body_low:
+            raise TranslationError(f"Gemini API từ chối cấu hình/key (400): {resp.text[:220]}")
+        if use_media_res and "mediaRes" not in tried and ("mediaresolution" in body_low or "media_resolution" in body_low):
             _NO_MEDIA_RES_MODELS.add(model)
-            return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble, on_attempt=on_attempt)
-        if think_mode == "level_minimal" and "think" in resp.text.lower():
+            return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble, on_attempt=on_attempt, retried_caps={*tried, "mediaRes"})
+        if think_mode == "level_minimal" and "thinkMin" not in tried and ("thinkinglevel" in body_low or "thinking_level" in body_low or "thinkingconfig" in body_low):
             _MODEL_THINKING_MODE[model] = "none" if is_gemma else "budget_zero"
-            return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble, on_attempt=on_attempt)
-        if think_mode == "budget_zero":
+            return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble, on_attempt=on_attempt, retried_caps={*tried, "thinkMin"})
+        if think_mode == "budget_zero" and "thinkZero" not in tried and ("thinkingbudget" in body_low or "thinking_budget" in body_low or "thinkingconfig" in body_low):
             _MODEL_THINKING_MODE[model] = "none"
-            return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble, on_attempt=on_attempt)
-        if use_media_res:
-            _NO_MEDIA_RES_MODELS.add(model)
-            return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble, on_attempt=on_attempt)
+            return _call_gemini_single(api_key, model, prompt, mime, img_b64, single_bubble, on_attempt=on_attempt, retried_caps={*tried, "thinkZero"})
 
-    if resp.status_code == 429 or "RESOURCE_EXHAUSTED" in resp.text:
+    if not resp.ok and (resp.status_code == 429 or "RESOURCE_EXHAUSTED" in resp.text):
         raise QuotaExceededError(f"Model {model} chạm giới hạn miễn phí (429).")
-    if resp.status_code in (404, 500, 503) or "UNAVAILABLE" in resp.text:
+    if not resp.ok and (resp.status_code in (404, 500, 503) or "UNAVAILABLE" in resp.text):
         raise TranslationError(f"Model {model} tạm không khả dụng ({resp.status_code}).")
     if not resp.ok:
         raise TranslationError(f"Gemini API lỗi ({resp.status_code}): {resp.text[:250]}")
@@ -257,9 +259,11 @@ def _call_gemini_single(
     try:
         parts = data["candidates"][0]["content"]["parts"]
         non_thought = [p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought") and p.get("text")]
-        out_text = "\n".join(non_thought).strip() or str(parts[0]["text"])
+        out_text = "\n".join(non_thought).strip()
     except (KeyError, IndexError) as exc:
         raise TranslationError(f"Phản hồi Gemini không hợp lệ: {data}") from exc
+    if not out_text:
+        raise TranslationError(f"Model {model} không trả về nội dung văn bản (finishReason={data.get('candidates', [{}])[0].get('finishReason', '')}).")
 
     usage = data.get("usageMetadata") or {}
     tokens = int(usage.get("totalTokenCount") or (int(usage.get("promptTokenCount") or 0) + int(usage.get("candidatesTokenCount") or 0)) or 750)

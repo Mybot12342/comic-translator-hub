@@ -112,31 +112,40 @@
       return 0.299 * srcData[i] + 0.587 * srcData[i + 1] + 0.114 * srcData[i + 2];
     };
 
-    const colIsMostlyDark = (px, y1, y2) => {
+    const colIsCleanInterior = (px, y1, y2) => {
       let dark = 0;
+      let bright = 0;
       let total = 0;
       const step = Math.max(1, Math.floor((y2 - y1) / 18));
       for (let py = y1; py <= y2; py += step) {
         total++;
-        if (lumAt(px, py) < 95) dark++;
+        const l = lumAt(px, py);
+        if (l < 95) dark++;
+        if (l >= 205) bright++;
       }
-      // Require continuous line (>78% dark) so thick letter stems inside the bubble don't stop expansion
-      return total > 0 && dark / total > 0.78;
+      if (!total) return false;
+      // Stop before solid dark outlines (>45% dark) AND stop at open bubble edges (<72% bright background)
+      return dark / total < 0.45 && bright / total >= 0.72;
     };
 
-    const rowIsMostlyDark = (py, x1, x2) => {
+    const rowIsCleanInterior = (py, x1, x2) => {
       let dark = 0;
+      let bright = 0;
       let total = 0;
       const step = Math.max(1, Math.floor((x2 - x1) / 18));
       for (let px = x1; px <= x2; px += step) {
         total++;
-        if (lumAt(px, py) < 95) dark++;
+        const l = lumAt(px, py);
+        if (l < 95) dark++;
+        if (l >= 205) bright++;
       }
-      return total > 0 && dark / total > 0.78;
+      if (!total) return false;
+      return dark / total < 0.45 && bright / total >= 0.72;
     };
 
-    const maxPadX = Math.max(8, Math.round(w * 0.16));
-    const maxPadY = Math.max(6, Math.round(h * 0.12));
+    // Allow generous expansion (55% X / 45% Y) when bounded by continuous dark bubble outlines
+    const maxPadX = Math.max(8, Math.round(w * 0.55));
+    const maxPadY = Math.max(6, Math.round(h * 0.45));
 
     let x1 = Math.max(0, Math.floor(x));
     let x2 = Math.min(imgW - 1, Math.ceil(x + w));
@@ -148,10 +157,10 @@
     const limitY1 = Math.max(0, y1 - maxPadY);
     const limitY2 = Math.min(imgH - 1, y2 + maxPadY);
 
-    while (x1 > limitX1 && !colIsMostlyDark(x1 - 2, y1 + 2, y2 - 2)) x1--;
-    while (x2 < limitX2 && !colIsMostlyDark(x2 + 2, y1 + 2, y2 - 2)) x2++;
-    while (y1 > limitY1 && !rowIsMostlyDark(y1 - 2, x1 + 2, x2 - 2)) y1--;
-    while (y2 < limitY2 && !rowIsMostlyDark(y2 + 2, x1 + 2, x2 - 2)) y2++;
+    while (x1 > limitX1 && colIsCleanInterior(x1 - 2, y1 + 2, y2 - 2)) x1--;
+    while (x2 < limitX2 && colIsCleanInterior(x2 + 2, y1 + 2, y2 - 2)) x2++;
+    while (y1 > limitY1 && rowIsCleanInterior(y1 - 2, x1 + 2, x2 - 2)) y1--;
+    while (y2 < limitY2 && rowIsCleanInterior(y2 + 2, x1 + 2, x2 - 2)) y2++;
 
     // Keep a tiny 2px safety margin away from the detected black border
     const safeX1 = Math.min(x1 + 2, x);
@@ -165,6 +174,307 @@
       w: Math.max(20, safeX2 - safeX1),
       h: Math.max(18, safeY2 - safeY1)
     };
+  }
+
+  /**
+   * Detect the FULL enclosed white interior of a comic speech bubble via 4-way BFS flood-fill
+   * + reverse-BFS hole filling (captures 100% of enclosed dark English letters & jagged scream-bubble corners
+   * without touching outer black ink borders or leaking into white page margins).
+   */
+  function detectFullWhiteBubbleMask(srcData, imgW, imgH, seedBox) {
+    const padX = Math.max(Math.round(seedBox.w * 1.6), 180);
+    const padY = Math.max(Math.round(seedBox.h * 1.6), 200);
+    const winX1 = Math.max(0, Math.floor(seedBox.x - padX));
+    const winY1 = Math.max(0, Math.floor(seedBox.y - padY));
+    const winX2 = Math.min(imgW - 1, Math.ceil(seedBox.x + seedBox.w + padX));
+    const winY2 = Math.min(imgH - 1, Math.ceil(seedBox.y + seedBox.h + padY));
+    const winW = winX2 - winX1 + 1;
+    const winH = winY2 - winY1 + 1;
+    if (winW < 12 || winH < 12) return null;
+
+    const totalImgArea = Math.max(1, imgW * imgH);
+    const maxAllowedArea = Math.floor(totalImgArea * 0.14);
+    const maxWinEdgeHits = Math.max(40, Math.round((winW + winH) * 0.12));
+    const maxImgEdgeHits = Math.max(25, Math.round(Math.min(imgW, imgH) * 0.06));
+
+    const lumaAt = (gx, gy) => {
+      const idx = (gy * imgW + gx) * 4;
+      return 0.299 * srcData[idx] + 0.587 * srcData[idx + 1] + 0.114 * srcData[idx + 2];
+    };
+
+    // 1. Sample 7x7 grid inside seedBox (nudged +10% in case AI box sits right on edge)
+    const expX = seedBox.w * 0.10;
+    const expY = seedBox.h * 0.10;
+    const sx1 = Math.max(winX1 + 1, Math.floor(seedBox.x - expX));
+    const sy1 = Math.max(winY1 + 1, Math.floor(seedBox.y - expY));
+    const sx2 = Math.min(winX2 - 1, Math.ceil(seedBox.x + seedBox.w + expX));
+    const sy2 = Math.min(winY2 - 1, Math.ceil(seedBox.y + seedBox.h + expY));
+    const seedCx = seedBox.x + seedBox.w / 2;
+    const seedCy = seedBox.y + seedBox.h / 2;
+
+    const candidates = [];
+    for (let gyi = 0; gyi < 7; gyi++) {
+      const gy = Math.round(sy1 + ((sy2 - sy1) * (gyi + 0.5)) / 7);
+      for (let gxi = 0; gxi < 7; gxi++) {
+        const gx = Math.round(sx1 + ((sx2 - sx1) * (gxi + 0.5)) / 7);
+        const l = lumaAt(gx, gy);
+        if (l >= 220) {
+          const dist = Math.hypot(gx - seedCx, gy - seedCy);
+          candidates.push({ gx, gy, l, dist });
+        }
+      }
+    }
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => a.dist - b.dist || b.l - a.l);
+
+    const triedGlobal = new Uint8Array(winW * winH);
+    const bfsQueue = new Int32Array(winW * winH);
+    let bestMask = null;
+    let bestScore = -Infinity;
+
+    // 2. Try candidate seeds until we find a clean closed bubble component (preferring ones enclosing dark text!)
+    for (const cand of candidates) {
+      const slx = cand.gx - winX1;
+      const sly = cand.gy - winY1;
+      const startIdx = sly * winW + slx;
+      if (triedGlobal[startIdx]) continue;
+
+      const compMask = new Uint8Array(winW * winH);
+      let head = 0;
+      let tail = 0;
+      bfsQueue[tail++] = startIdx;
+      compMask[startIdx] = 1;
+      triedGlobal[startIdx] = 1;
+
+      let area = 0;
+      let minLx = slx;
+      let maxLx = slx;
+      let minLy = sly;
+      let maxLy = sly;
+      let winEdgeHits = 0;
+      let imgEdgeHits = 0;
+      let leaked = false;
+
+      while (head < tail) {
+        const cur = bfsQueue[head++];
+        const lx = cur % winW;
+        const ly = (cur - lx) / winW;
+        const gx = winX1 + lx;
+        const gy = winY1 + ly;
+        area++;
+        if (lx < minLx) minLx = lx;
+        if (lx > maxLx) maxLx = lx;
+        if (ly < minLy) minLy = ly;
+        if (ly > maxLy) maxLy = ly;
+
+        if (lx === 0 || lx === winW - 1 || ly === 0 || ly === winH - 1) winEdgeHits++;
+        if (gx === 0 || gx === imgW - 1 || gy === 0 || gy === imgH - 1) imgEdgeHits++;
+
+        if (area > maxAllowedArea || winEdgeHits > maxWinEdgeHits || imgEdgeHits > maxImgEdgeHits) {
+          leaked = true;
+          break;
+        }
+
+        // 4-way neighbors
+        if (lx > 0) {
+          const ni = cur - 1;
+          if (!compMask[ni] && lumaAt(gx - 1, gy) >= 180) {
+            compMask[ni] = 1;
+            triedGlobal[ni] = 1;
+            bfsQueue[tail++] = ni;
+          }
+        }
+        if (lx + 1 < winW) {
+          const ni = cur + 1;
+          if (!compMask[ni] && lumaAt(gx + 1, gy) >= 180) {
+            compMask[ni] = 1;
+            triedGlobal[ni] = 1;
+            bfsQueue[tail++] = ni;
+          }
+        }
+        if (ly > 0) {
+          const ni = cur - winW;
+          if (!compMask[ni] && lumaAt(gx, gy - 1) >= 180) {
+            compMask[ni] = 1;
+            triedGlobal[ni] = 1;
+            bfsQueue[tail++] = ni;
+          }
+        }
+        if (ly + 1 < winH) {
+          const ni = cur + winW;
+          if (!compMask[ni] && lumaAt(gx, gy + 1) >= 180) {
+            compMask[ni] = 1;
+            triedGlobal[ni] = 1;
+            bfsQueue[tail++] = ni;
+          }
+        }
+      }
+
+      if (leaked) continue;
+      if (area < Math.max(120, Math.round(seedBox.w * seedBox.h * 0.16))) continue;
+
+      // 3. Reverse BFS from 1px perimeter around [minLx..maxLx, minLy..maxLy] to fill enclosed text & holes!
+      const bw = maxLx - minLx + 1;
+      const bh = maxLy - minLy + 1;
+      if (bw < 16 || bh < 14) continue;
+
+      const pw = bw + 2;
+      const ph = bh + 2;
+      const outside = new Uint8Array(pw * ph);
+      const revQ = new Int32Array(pw * ph);
+      let rHead = 0;
+      let rTail = 0;
+
+      const enqueueOut = (px, py) => {
+        const pi = py * pw + px;
+        if (outside[pi]) return;
+        outside[pi] = 1;
+        revQ[rTail++] = pi;
+      };
+      for (let px = 0; px < pw; px++) {
+        enqueueOut(px, 0);
+        enqueueOut(px, ph - 1);
+      }
+      for (let py = 1; py < ph - 1; py++) {
+        enqueueOut(0, py);
+        enqueueOut(pw - 1, py);
+      }
+
+      const isWhiteAtPadded = (px, py) => {
+        if (px <= 0 || px >= pw - 1 || py <= 0 || py >= ph - 1) return false;
+        const lx = minLx + (px - 1);
+        const ly = minLy + (py - 1);
+        return compMask[ly * winW + lx] === 1;
+      };
+
+      while (rHead < rTail) {
+        const cur = revQ[rHead++];
+        const px = cur % pw;
+        const py = (cur - px) / pw;
+        if (px > 0 && !outside[cur - 1] && !isWhiteAtPadded(px - 1, py)) {
+          outside[cur - 1] = 1;
+          revQ[rTail++] = cur - 1;
+        }
+        if (px + 1 < pw && !outside[cur + 1] && !isWhiteAtPadded(px + 1, py)) {
+          outside[cur + 1] = 1;
+          revQ[rTail++] = cur + 1;
+        }
+        if (py > 0 && !outside[cur - pw] && !isWhiteAtPadded(px, py - 1)) {
+          outside[cur - pw] = 1;
+          revQ[rTail++] = cur - pw;
+        }
+        if (py + 1 < ph && !outside[cur + pw] && !isWhiteAtPadded(px, py + 1)) {
+          outside[cur + pw] = 1;
+          revQ[rTail++] = cur + pw;
+        }
+      }
+
+      // Build tight filledMask + per-row horizontal spans + enclosed ink statistics
+      const filledMask = new Uint8Array(bw * bh);
+      const rowLeft = new Int32Array(bh);
+      const rowRight = new Int32Array(bh);
+      let filledArea = 0;
+      let darkInteriorPixels = 0;
+      let sumX = 0;
+      let sumY = 0;
+      let seedOverlap = 0;
+
+      const gx0 = winX1 + minLx;
+      const gy0 = winY1 + minLy;
+
+      for (let ry = 0; ry < bh; ry++) {
+        let bestRunL = -1;
+        let bestRunR = -1;
+        let curRunL = -1;
+        for (let rx = 0; rx < bw; rx++) {
+          const isInside = outside[(ry + 1) * pw + (rx + 1)] === 0;
+          if (isInside) {
+            const fi = ry * bw + rx;
+            filledMask[fi] = 1;
+            filledArea++;
+            sumX += rx;
+            sumY += ry;
+            const lx = minLx + rx;
+            const ly = minLy + ry;
+            if (compMask[ly * winW + lx] === 0) {
+              darkInteriorPixels++;
+            }
+            const gx = gx0 + rx;
+            const gy = gy0 + ry;
+            if (gx >= seedBox.x && gx <= seedBox.x + seedBox.w && gy >= seedBox.y && gy <= seedBox.y + seedBox.h) {
+              seedOverlap++;
+            }
+            if (curRunL === -1) curRunL = rx;
+          } else if (curRunL !== -1) {
+            if (rx - 1 - curRunL > bestRunR - bestRunL) {
+              bestRunL = curRunL;
+              bestRunR = rx - 1;
+            }
+            curRunL = -1;
+          }
+        }
+        if (curRunL !== -1 && bw - 1 - curRunL > bestRunR - bestRunL) {
+          bestRunL = curRunL;
+          bestRunR = bw - 1;
+        }
+        rowLeft[ry] = bestRunL;
+        rowRight[ry] = bestRunR;
+      }
+
+      if (filledArea > maxAllowedArea || filledArea < Math.max(150, seedBox.w * seedBox.h * 0.25)) {
+        continue;
+      }
+
+      const overlapRatio = seedOverlap / Math.max(1, seedBox.w * seedBox.h);
+      // Strongly reward closed bubbles that contain enclosed dark text strokes & overlap the AI box
+      const score = (darkInteriorPixels >= 12 ? 1000 : 0) + overlapRatio * 500 + Math.min(darkInteriorPixels, 600) * 0.4;
+      if (score > bestScore) {
+        bestScore = score;
+        bestMask = {
+          x: gx0,
+          y: gy0,
+          w: bw,
+          h: bh,
+          filledMask,
+          rowLeft,
+          rowRight,
+          filledArea,
+          darkInteriorPixels,
+          centroidX: gx0 + sumX / Math.max(1, filledArea),
+          centroidY: gy0 + sumY / Math.max(1, filledArea)
+        };
+        // Good closed bubble with real enclosed text & strong overlap -> accept immediately!
+        if (darkInteriorPixels >= 20 && overlapRatio >= 0.45) {
+          break;
+        }
+      }
+    }
+
+    return bestMask;
+  }
+
+  function drawMaskSolidBubble(ctx, mask, r, g, b, luma) {
+    const fr = luma >= 205 ? 255 : r;
+    const fg = luma >= 205 ? 255 : g;
+    const fb = luma >= 205 ? 255 : b;
+    const off = document.createElement("canvas");
+    off.width = mask.w;
+    off.height = mask.h;
+    const octx = off.getContext("2d");
+    const imgData = octx.createImageData(mask.w, mask.h);
+    const dst = imgData.data;
+    const fm = mask.filledMask;
+    for (let i = 0; i < fm.length; i++) {
+      if (fm[i] === 1) {
+        const p = i * 4;
+        dst[p] = fr;
+        dst[p + 1] = fg;
+        dst[p + 2] = fb;
+        dst[p + 3] = 255;
+      }
+    }
+    octx.putImageData(imgData, 0, 0);
+    ctx.drawImage(off, mask.x, mask.y);
   }
 
   function drawRoundedRect(ctx, x, y, w, h, radius) {
@@ -243,7 +553,7 @@
         family: '"ComicCustom", "ComicDialogue", sans-serif',
         weight: style === "action" ? "800" : "700",
         italic: style === "action" || style === "skill",
-        lineHeightRatio: style === "action" ? 1.08 : 1.18,
+        lineHeightRatio: style === "action" ? 1.22 : 1.24,
         uppercase: style === "action" || style === "dialogue"
       };
     }
@@ -253,7 +563,7 @@
         family: '"ComicSkill", "Georgia", serif',
         weight: "700",
         italic: true,
-        lineHeightRatio: 1.14,
+        lineHeightRatio: 1.24,
         uppercase: false
       };
     }
@@ -262,7 +572,7 @@
         family: '"ComicAction", "Impact", sans-serif',
         weight: "800",
         italic: true,
-        lineHeightRatio: 1.06,
+        lineHeightRatio: 1.22,
         uppercase: true
       };
     }
@@ -271,16 +581,16 @@
         family: '"ComicDialogue", "Segoe UI", sans-serif',
         weight: "700",
         italic: false,
-        lineHeightRatio: 1.2,
+        lineHeightRatio: 1.26,
         uppercase: false
       };
     }
-    // Dialogue: bold rounded hand-lettered uppercase comic font (matches reference image 1)
+    // Generous Vietnamese line height (1.24) prevents stacked diacritics (Ệ, Ắ, Ở, Ứ, Ổ, ẵ, ữ, Đ) from colliding
     return {
       family: '"ComicDialogue", "Segoe UI", sans-serif',
       weight: "700",
       italic: false,
-      lineHeightRatio: 1.16,
+      lineHeightRatio: 1.24,
       uppercase: true
     };
   }
@@ -393,41 +703,85 @@
       }
     }
 
-    // Refine edges tightly so adjacent bubbles never bloat into each other
+    // Fallback expansion when BFS mask wasn't found (bounded by dark bubble outlines, no 1.18x cap)
     if (bestScore >= 0.52) {
       const bg = { r: 255, g: 255, b: 255, luma: 255 };
       const expanded = expandBubbleBounds(srcData, imgW, imgH, bestX, bestY, rawW, rawH, bg);
-      if (
-        expanded.w <= rawW * 1.18 &&
-        expanded.h <= rawH * 1.15 &&
-        whiteRatioInRect(srcData, imgW, imgH, expanded.x, expanded.y, expanded.w, expanded.h) >= 0.58
-      ) {
+      if (whiteRatioInRect(srcData, imgW, imgH, expanded.x, expanded.y, expanded.w, expanded.h) >= 0.62) {
         return expanded;
       }
     }
     return { x: bestX, y: bestY, w: rawW, h: rawH, forceOverlay: false };
   }
 
-  function expandBoxByPercent(box, pct, imgW, imgH) {
-    const padX = box.w * (pct / 2);
-    const padY = box.h * (pct / 2);
+  function expandBoxByPercent(box, pct, imgW, imgH, srcData = null) {
+    const clampedPct = Math.min(0.06, Math.max(0, pct));
+    const padX = box.w * (clampedPct / 2);
+    const padY = box.h * (clampedPct / 2);
     const x1 = Math.max(0, box.x - padX);
     const y1 = Math.max(0, box.y - padY);
     const x2 = Math.min(imgW, box.x + box.w + padX);
     const y2 = Math.min(imgH, box.y + box.h + padY);
-    return { x: x1, y: y1, w: Math.max(20, x2 - x1), h: Math.max(18, y2 - y1) };
+    const candidate = { x: x1, y: y1, w: Math.max(20, x2 - x1), h: Math.max(18, y2 - y1) };
+    if (srcData) {
+      const beforeWhite = whiteRatioInRect(srcData, imgW, imgH, box.x, box.y, box.w, box.h);
+      const afterWhite = whiteRatioInRect(srcData, imgW, imgH, candidate.x, candidate.y, candidate.w, candidate.h);
+      // Do not expand if doing so pulls dark line-art / open-bubble background into the white fill zone
+      if (afterWhite < 0.66 || afterWhite < beforeWhite - 0.08) {
+        return box;
+      }
+    }
+    return candidate;
   }
 
   /**
-   * Safety net: if AI accidentally merged a wide 2-lobe linked bubble into 1 wide box with a long sentence,
-   * split it into 2 side-by-side boxes in reading order so each lobe gets a clean half of the dialogue.
+   * Detect whether a very wide box actually contains a vertical divider / pinch bridge between two lobes.
+   * Prevents splitting normal wide single speech bubbles in half!
    */
-  function splitMergedBubbleIfNeeded(box, text, bgType, readingOrder = "RTL") {
+  function findVerticalBubbleDividerX(srcData, imgW, imgH, box) {
+    if (!srcData) return null;
+    const xStart = Math.max(0, Math.floor(box.x + box.w * 0.36));
+    const xEnd = Math.min(imgW - 1, Math.ceil(box.x + box.w * 0.64));
+    const yTop = Math.max(0, Math.floor(box.y + box.h * 0.12));
+    const yBot = Math.min(imgH - 1, Math.ceil(box.y + box.h * 0.88));
+    if (xEnd <= xStart || yBot <= yTop) return null;
+
+    let bestX = null;
+    let bestDarkScore = 0;
+    const stepY = Math.max(1, Math.floor((yBot - yTop) / 20));
+    for (let px = xStart; px <= xEnd; px += 2) {
+      let dark = 0;
+      let samples = 0;
+      for (let py = yTop; py <= yBot; py += stepY) {
+        samples++;
+        const i = (py * imgW + px) * 4;
+        const luma = 0.299 * srcData[i] + 0.587 * srcData[i + 1] + 0.114 * srcData[i + 2];
+        if (luma < 115) dark++;
+      }
+      // Look for an explicit vertical outline/pinch (top/bottom border indent or vertical divider >= 48% dark)
+      const ratio = samples > 0 ? dark / samples : 0;
+      if (ratio >= 0.48 && ratio > bestDarkScore) {
+        bestDarkScore = ratio;
+        bestX = px;
+      }
+    }
+    return bestX;
+  }
+
+  /**
+   * Conservative safety net: ONLY split an ultra-wide box (w > h * 2.1) when original pixels confirm
+   * a vertical divider/pinch between 2 connected lobes. Otherwise keep intact as 1 bubble.
+   */
+  function splitMergedBubbleIfNeeded(box, text, bgType, readingOrder = "RTL", srcData = null, imgW = 0, imgH = 0) {
     if (bgType !== "solid_bubble") return [{ box, text }];
     const words = String(text || "").trim().split(/\s+/).filter(Boolean);
-    if (box.w <= box.h * 1.15 || words.length < 8) return [{ box, text }];
+    if (box.w <= box.h * 2.1 || words.length < 10) return [{ box, text }];
 
-    // Prefer splitting right after punctuation near the middle of the sentence
+    const dividerX = findVerticalBubbleDividerX(srcData, imgW, imgH, box);
+    if (dividerX === null) {
+      return [{ box, text }];
+    }
+
     const midIdx = Math.floor(words.length / 2);
     let splitAt = midIdx;
     let bestDist = Infinity;
@@ -445,9 +799,8 @@
     if (!firstText || !secondText) return [{ box, text }];
 
     const halfGap = 3;
-    const midX = box.x + box.w / 2;
-    const leftBox = { x: box.x, y: box.y, w: Math.max(24, midX - halfGap - box.x), h: box.h };
-    const rightBox = { x: midX + halfGap, y: box.y, w: Math.max(24, box.x + box.w - (midX + halfGap)), h: box.h };
+    const leftBox = { x: box.x, y: box.y, w: Math.max(24, dividerX - halfGap - box.x), h: box.h };
+    const rightBox = { x: dividerX + halfGap, y: box.y, w: Math.max(24, box.x + box.w - (dividerX + halfGap)), h: box.h };
 
     return String(readingOrder).toUpperCase() === "RTL"
       ? [
@@ -467,6 +820,8 @@
     const gap = 3;
     for (let i = 0; i < items.length; i++) {
       for (let j = i + 1; j < items.length; j++) {
+        // Independent BFS masks have exact non-rectangular shapes -> never clip their bounding boxes unless they share mask pixels
+        if (items[i].mask && items[j].mask) continue;
         const a = items[i].box;
         const b = items[j].box;
         const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
@@ -504,33 +859,312 @@
     }
   }
 
-  function fitTextToBox(ctx, text, spec, maxW, maxH, globalScale = 1.0, bubbleScale = 1.0, imgW = 900, isEmphasis = false) {
-    // Generous readable comic lettering: always pick the largest crisp font that fits cleanly in the bubble
-    const capRatio = isEmphasis ? 0.052 : 0.038;
-    const capMax = isEmphasis ? 48 : 38;
-    const pageCap = Math.max(18, Math.min(capMax, Math.round(imgW * capRatio)));
-    const areaFactor = isEmphasis ? 1.04 : 0.94;
-    const areaEstimate = Math.round(Math.sqrt((maxW * maxH) / Math.max(6, text.length * 0.78)) * areaFactor);
-    const startSize = Math.max(
-      14,
-      Math.max(Math.min(pageCap, areaEstimate * 1.15), Math.min(pageCap, areaEstimate)) * globalScale * bubbleScale
-    );
-    const roundedStart = Math.min(capMax, Math.max(14, Math.round(startSize)));
-    const minSize = isEmphasis ? 13 : 11;
+  function measureVerticalGlyphSpan(ctx, size) {
+    const m = ctx.measureText("ĐẮỆỞỨỔẴỮAgp");
+    const ascent = Number(m.actualBoundingBoxAscent) > 0 ? m.actualBoundingBoxAscent : size * 0.84;
+    const descent = Number(m.actualBoundingBoxDescent) > 0 ? m.actualBoundingBoxDescent : size * 0.26;
+    return { ascent, descent };
+  }
 
-    let best = { size: minSize, lines: wrapLinesBalanced(ctx, text, maxW), lineH: Math.round(minSize * spec.lineHeightRatio) };
-    for (let size = roundedStart; size >= minSize; size--) {
-      ctx.font = makeFontString(spec, size);
-      const lines = wrapLinesBalanced(ctx, text, maxW);
-      const lineH = size * spec.lineHeightRatio;
-      const totalH = lines.length * lineH;
-      const widest = lines.reduce((m, ln) => Math.max(m, ctx.measureText(ln).width), 0);
-      best = { size, lines, lineH };
-      if (totalH <= maxH && widest <= maxW) {
-        return best;
+  /**
+   * Wrap words inside an elliptical speech bubble using exact ellipse chord widths per line,
+   * so top & bottom lines automatically narrow and NEVER get corner-clipped by ctx.clip().
+   */
+  function tryWrapInEllipse(ctx, text, size, lineH, maxW, maxH) {
+    const rx = maxW / 2;
+    const ry = maxH / 2;
+    if (rx <= 4 || ry <= 4) return { fits: false, lines: [text] };
+
+    const { ascent, descent } = measureVerticalGlyphSpan(ctx, size);
+    const paragraphs = String(text || "")
+      .split(/\r?\n/)
+      .map((p) => p.trim().split(/\s+/).filter(Boolean))
+      .filter((arr) => arr.length > 0);
+    if (!paragraphs.length) return { fits: true, lines: [""] };
+
+    const maxLinesPossible = Math.max(1, Math.floor((maxH - (ascent + descent) + lineH) / lineH));
+    const chordAtLine = (lineIdx, totalLines) => {
+      const yCenter = (lineIdx - (totalLines - 1) / 2) * lineH;
+      const yTop = Math.abs(yCenter - ascent * 0.52);
+      const yBot = Math.abs(yCenter + descent * 0.55);
+      const yExt = Math.max(yTop, yBot);
+      const normY = yExt / Math.max(1, ry);
+      if (normY >= 0.985) return 0;
+      return 2 * rx * Math.sqrt(Math.max(0, 1 - normY * normY));
+    };
+
+    for (let targetN = 1; targetN <= maxLinesPossible; targetN++) {
+      const blockH = (targetN - 1) * lineH + ascent + descent;
+      if (blockH > maxH) break;
+
+      const packed = [];
+      let failed = false;
+      for (const words of paragraphs) {
+        let wi = 0;
+        while (wi < words.length) {
+          if (packed.length >= targetN) {
+            failed = true;
+            break;
+          }
+          const availW = chordAtLine(packed.length, targetN);
+          if (availW <= size * 0.8) {
+            failed = true;
+            break;
+          }
+          let cur = words[wi];
+          if (ctx.measureText(cur).width > availW) {
+            failed = true;
+            break;
+          }
+          wi++;
+          while (wi < words.length) {
+            const cand = `${cur} ${words[wi]}`;
+            if (ctx.measureText(cand).width <= availW) {
+              cur = cand;
+              wi++;
+            } else {
+              break;
+            }
+          }
+          packed.push(cur);
+        }
+        if (failed) break;
+      }
+
+      if (!failed && packed.length <= targetN) {
+        // Re-verify against actual packed.length chord widths (when packed.length < targetN, lines sit closer to center = wider!)
+        const actualN = packed.length;
+        const actualH = (actualN - 1) * lineH + ascent + descent;
+        let allValid = actualH <= maxH;
+        for (let i = 0; i < actualN && allValid; i++) {
+          if (ctx.measureText(packed[i]).width > chordAtLine(i, actualN) + 0.5) {
+            allValid = false;
+          }
+        }
+        if (allValid) {
+          return { fits: true, lines: packed };
+        }
       }
     }
-    return best;
+
+    // Fallback layout when size is too big to fit inside ellipse
+    const fallbackLines = wrapLinesBalanced(ctx, text, maxW * 0.82);
+    return { fits: false, lines: fallbackLines };
+  }
+
+  /**
+   * Wrap words directly inside the exact BFS filledMask horizontal spans [rowLeft[y]..rowRight[y]],
+   * centering vertically around the mask's true centroid and horizontally per line!
+   */
+  function tryWrapInMask(ctx, text, size, lineH, mask) {
+    const { ascent, descent } = measureVerticalGlyphSpan(ctx, size);
+    const paragraphs = String(text || "")
+      .split(/\r?\n/)
+      .map((p) => p.trim().split(/\s+/).filter(Boolean))
+      .filter((arr) => arr.length > 0);
+    if (!paragraphs.length) return { fits: true, lines: [""], lineCxs: [mask.centroidX], startY: mask.centroidY };
+
+    const padY = Math.max(3, Math.round(mask.h * 0.06));
+    const usableH = Math.max(12, mask.h - padY * 2);
+    const maxLinesPossible = Math.max(1, Math.floor((usableH - (ascent + descent) + lineH) / lineH));
+
+    // Sample the narrowest horizontal span [minL, maxR] across the vertical glyph band of a line at local yCenter
+    const spanAtLocalY = (lyCenter) => {
+      const y1 = Math.max(0, Math.floor(lyCenter - ascent * 0.56));
+      const y2 = Math.min(mask.h - 1, Math.ceil(lyCenter + descent * 0.62));
+      if (y2 < y1) return { width: 0, cx: mask.centroidX };
+      let minL = 0;
+      let maxR = mask.w - 1;
+      let validRows = 0;
+      for (let ry = y1; ry <= y2; ry++) {
+        const rl = mask.rowLeft[ry];
+        const rr = mask.rowRight[ry];
+        if (rl < 0 || rr <= rl) return { width: 0, cx: mask.centroidX };
+        if (validRows === 0 || rl > minL) minL = rl;
+        if (validRows === 0 || rr < maxR) maxR = rr;
+        validRows++;
+      }
+      if (!validRows || maxR <= minL) return { width: 0, cx: mask.centroidX };
+      const rawSpan = maxR - minL + 1;
+      // 7% safety margin on each side (~14% total) keeps letters cleanly inside black ink outline
+      const safeW = Math.max(0, rawSpan * 0.86);
+      const cx = mask.x + (minL + maxR) / 2;
+      return { width: safeW, cx };
+    };
+
+    const localCentroidY = mask.centroidY - mask.y;
+
+    for (let targetN = 1; targetN <= maxLinesPossible; targetN++) {
+      const blockH = (targetN - 1) * lineH + ascent + descent;
+      if (blockH > usableH) break;
+
+      const minCenterY = padY + blockH / 2;
+      const maxCenterY = mask.h - padY - blockH / 2;
+      const centerY = Math.max(minCenterY, Math.min(maxCenterY, localCentroidY));
+      const firstLineLocalY = centerY - ((targetN - 1) * lineH) / 2;
+
+      const packed = [];
+      const packedCxs = [];
+      let failed = false;
+
+      for (const words of paragraphs) {
+        let wi = 0;
+        while (wi < words.length) {
+          if (packed.length >= targetN) {
+            failed = true;
+            break;
+          }
+          const ly = firstLineLocalY + packed.length * lineH;
+          const sp = spanAtLocalY(ly);
+          if (sp.width <= size * 0.8) {
+            failed = true;
+            break;
+          }
+          let cur = words[wi];
+          if (ctx.measureText(cur).width > sp.width) {
+            failed = true;
+            break;
+          }
+          wi++;
+          while (wi < words.length) {
+            const cand = `${cur} ${words[wi]}`;
+            if (ctx.measureText(cand).width <= sp.width) {
+              cur = cand;
+              wi++;
+            } else {
+              break;
+            }
+          }
+          packed.push(cur);
+          packedCxs.push(sp.cx);
+        }
+        if (failed) break;
+      }
+
+      if (!failed && packed.length <= targetN) {
+        const actualN = packed.length;
+        const actualBlockH = (actualN - 1) * lineH + ascent + descent;
+        const aCenterY = Math.max(
+          padY + actualBlockH / 2,
+          Math.min(mask.h - padY - actualBlockH / 2, localCentroidY)
+        );
+        const aFirstLocalY = aCenterY - ((actualN - 1) * lineH) / 2;
+        const finalCxs = [];
+        let allValid = actualBlockH <= usableH;
+        for (let i = 0; i < actualN && allValid; i++) {
+          const sp = spanAtLocalY(aFirstLocalY + i * lineH);
+          if (ctx.measureText(packed[i]).width > sp.width + 0.5) {
+            allValid = false;
+          } else {
+            finalCxs.push(sp.cx);
+          }
+        }
+        if (allValid) {
+          return {
+            fits: true,
+            lines: packed,
+            lineCxs: finalCxs,
+            startY: mask.y + aFirstLocalY
+          };
+        }
+      }
+    }
+
+    const fallbackLines = wrapLinesBalanced(ctx, text, Math.max(20, mask.w * 0.78));
+    return {
+      fits: false,
+      lines: fallbackLines,
+      lineCxs: fallbackLines.map(() => mask.centroidX),
+      startY: mask.centroidY - ((fallbackLines.length - 1) * lineH) / 2
+    };
+  }
+
+  function fitTextToBox(
+    ctx,
+    text,
+    spec,
+    maxW,
+    maxH,
+    globalScale = 1.0,
+    bubbleScale = 1.0,
+    imgW = 900,
+    isEmphasis = false,
+    isOval = false,
+    mask = null
+  ) {
+    // Generous caps (0.045 dialogue / 0.056 action) so full-bubble BFS masks render bold, legible manga lettering
+    const capRatio = isEmphasis ? 0.056 : 0.045;
+    const capMax = isEmphasis ? 54 : 44;
+    const pageCap = Math.max(20, Math.min(capMax, Math.round(imgW * capRatio)));
+    const effArea = mask ? mask.filledArea : maxW * maxH;
+    const areaFactor = isEmphasis ? 1.06 : 0.98;
+    const areaEstimate = Math.round(Math.sqrt(effArea / Math.max(6, text.length * 0.74)) * areaFactor);
+    const startSize = Math.max(
+      14,
+      Math.max(Math.min(pageCap, areaEstimate * 1.18), Math.min(pageCap, areaEstimate)) * globalScale * bubbleScale
+    );
+    const roundedStart = Math.min(capMax, Math.max(14, Math.round(startSize)));
+    const minSize = isEmphasis ? 12 : 10;
+
+    const evalAtSize = (size) => {
+      ctx.font = makeFontString(spec, size);
+      const lineH = size * spec.lineHeightRatio;
+      if (mask) {
+        const res = tryWrapInMask(ctx, text, size, lineH, mask);
+        return { fits: res.fits, size, lines: res.lines, lineH, lineCxs: res.lineCxs, startY: res.startY };
+      }
+      if (isOval) {
+        const res = tryWrapInEllipse(ctx, text, size, lineH, maxW, maxH);
+        return { fits: res.fits, size, lines: res.lines, lineH };
+      }
+      const lines = wrapLinesBalanced(ctx, text, maxW);
+      const { ascent, descent } = measureVerticalGlyphSpan(ctx, size);
+      const totalH = (lines.length - 1) * lineH + ascent + descent;
+      const widest = lines.reduce((m, ln) => Math.max(m, ctx.measureText(ln).width), 0);
+      return {
+        fits: totalH <= maxH && widest <= maxW,
+        size,
+        lines,
+        lineH
+      };
+    };
+
+    // Binary search largest font size in [minSize, roundedStart] that cleanly fits
+    let lo = minSize;
+    let hi = Math.max(minSize, roundedStart);
+    let bestFit = null;
+
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const candidate = evalAtSize(mid);
+      if (candidate.fits) {
+        bestFit = {
+          size: candidate.size,
+          lines: candidate.lines,
+          lineH: candidate.lineH,
+          lineCxs: candidate.lineCxs || null,
+          startY: candidate.startY ?? null,
+          overflow: false
+        };
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+
+    if (bestFit) {
+      return bestFit;
+    }
+
+    const minEval = evalAtSize(minSize);
+    return {
+      size: minSize,
+      lines: minEval.lines,
+      lineH: minEval.lineH,
+      lineCxs: minEval.lineCxs || null,
+      startY: minEval.startY ?? null,
+      overflow: !minEval.fits
+    };
   }
 
   async function renderOverlayForPage({ canvas, sourceDataUrl, bubbles, settings }) {
@@ -577,34 +1211,52 @@
       const rawH = Math.max(18, ((ymax - ymin) / 1000) * imgH);
 
       let bgType = b.bg_type || "solid_bubble";
+      let box = { x: rawX, y: rawY, w: rawW, h: rawH };
+      let mask = null;
 
-      // Auto-snap solid manga bubbles only slightly if drifted; keep dark-background thought text in place!
-      let box =
-        bgType === "solid_bubble"
-          ? snapBoxToWhiteBubble(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH)
-          : { x: rawX, y: rawY, w: rawW, h: rawH };
+      if (bgType === "solid_bubble") {
+        const roughBg = sampleBorderColor(srcCtx, rawX, rawY, rawW, rawH, imgW, imgH);
+        const seedWhiteRatio = whiteRatioInRect(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH);
 
-      if (box.forceOverlay) {
-        bgType = "action_overlay";
-      }
-
-      // Expand manga solid bubbles by ~12% (+6% each side) so original English letters never peek out at edges
-      if (isManga && bgType === "solid_bubble") {
-        box = expandBoxByPercent(box, 0.12, imgW, imgH);
+        // Keep dark-background floating thoughts in place as action_overlay
+        if (seedWhiteRatio < 0.18 && roughBg.luma < 180) {
+          bgType = "action_overlay";
+        } else if (roughBg.luma >= 200 || seedWhiteRatio >= 0.25) {
+          // Primary path: BFS flood-fill + reverse-BFS hole fill to capture 100% of enclosed white bubble & text!
+          mask = detectFullWhiteBubbleMask(srcImgData, imgW, imgH, box);
+          if (mask) {
+            box = { x: mask.x, y: mask.y, w: mask.w, h: mask.h };
+          } else {
+            // Fallback when bubble is open-bordered or gradient/grey: snap + dark-outline bounded expansion
+            const snapped = snapBoxToWhiteBubble(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH);
+            box = snapped;
+            if (snapped.forceOverlay) {
+              bgType = "action_overlay";
+            } else if (isManga) {
+              box = expandBoxByPercent(box, 0.05, imgW, imgH, srcImgData);
+            }
+          }
+        }
       }
 
       const bg = sampleBorderColor(srcCtx, box.x, box.y, box.w, box.h, imgW, imgH);
-      const parts = splitMergedBubbleIfNeeded(box, rawText, bgType, readingOrder);
+      // Never split a bubble that already resolved to 1 clean closed BFS mask
+      const parts = mask
+        ? [{ box, text: rawText, mask }]
+        : splitMergedBubbleIfNeeded(box, rawText, bgType, readingOrder, srcImgData, imgW, imgH).map((part) => ({
+            ...part,
+            mask: null
+          }));
       for (const part of parts) {
-        items.push({ b, rawText: part.text, bgType, box: part.box, bg });
+        items.push({ b, rawText: part.text, bgType, box: part.box, bg, mask: part.mask || null });
       }
     }
 
-    // Resolve overlapping/touching boxes before drawing so bubbles never eat into each other
+    // Resolve overlapping/touching non-mask boxes before drawing so bubbles never eat into each other
     deoverlapBoxes(items);
 
-    // PASS 1: Draw ALL bubble cleanup backgrounds first
-    for (const { bgType, box, bg } of items) {
+    // PASS 1: Draw ALL bubble cleanup backgrounds/masks first (preserves black jagged/oval outlines)
+    for (const { bgType, box, bg, mask } of items) {
       if (bgType === "action_overlay") {
         cleanActionOverlay(ctx, srcCanvas, box.x, box.y, box.w, box.h, bg);
       } else if (bgType === "narration_box") {
@@ -613,37 +1265,62 @@
         ctx.fillStyle = `rgb(${bg.r},${bg.g},${bg.b})`;
         ctx.fill();
         ctx.restore();
+      } else if (mask) {
+        drawMaskSolidBubble(ctx, mask, bg.r, bg.g, bg.b, bg.luma);
       } else {
         drawCleanSolidBubble(ctx, box.x, box.y, box.w, box.h, bg.r, bg.g, bg.b, bg.luma, isManga);
       }
     }
 
-    // PASS 2: Render ALL Vietnamese text on top (backgrounds can NEVER erase neighboring text)
-    for (const { b, rawText, bgType, box, bg } of items) {
+    const overflowBubbles = [];
+
+    // PASS 2: Render ALL Vietnamese text on top (fitted directly into exact BFS mask spans when available!)
+    for (const { b, rawText, bgType, box, bg, mask } of items) {
       const spec = pickFontSpec(b, settings);
       const displayText = spec.uppercase || b.uppercase ? rawText.toLocaleUpperCase("vi-VN") : rawText;
 
       const isEmphasis = b.style === "skill" || b.style === "action" || bgType === "action_overlay";
-      const isOvalManga = isManga && bgType === "solid_bubble";
-      // Extra inner padding inside oval manga bubbles prevents top/bottom corner clipping (e.g. "NHƯNG" -> "HƯNG")
+      const isOvalManga = isManga && bgType === "solid_bubble" && !mask;
       const padX = isOvalManga
-        ? Math.max(4, box.w * 0.14)
+        ? Math.max(3, box.w * 0.07)
         : bgType === "solid_bubble"
           ? Math.max(2, box.w * 0.04)
           : Math.max(2, box.w * 0.025);
       const padY = isOvalManga
-        ? Math.max(4, box.h * 0.11)
+        ? Math.max(3, box.h * 0.08)
         : bgType === "solid_bubble"
           ? Math.max(2, box.h * 0.04)
           : Math.max(2, box.h * 0.025);
       const maxW = Math.max(20, box.w - padX * 2);
       const maxH = Math.max(18, box.h - padY * 2);
 
-      const fitted = fitTextToBox(ctx, displayText, spec, maxW, maxH, globalScale, Number(b.font_scale || 1.0), imgW, isEmphasis);
+      const fitted = fitTextToBox(
+        ctx,
+        displayText,
+        spec,
+        maxW,
+        maxH,
+        globalScale,
+        Number(b.font_scale || 1.0),
+        imgW,
+        isEmphasis,
+        isOvalManga,
+        mask
+      );
+
+      if (fitted.overflow) {
+        overflowBubbles.push({
+          id: b.id,
+          order: b.order,
+          text_vi: rawText,
+          box_2d: b.box_2d,
+          fittedSize: fitted.size,
+          lineCount: fitted.lines.length
+        });
+      }
 
       ctx.save();
-      // Hard clip matching bubble shape so text NEVER overflows outside oval manga bubbles or boxes
-      if (isManga && bgType === "solid_bubble") {
+      if (isOvalManga) {
         drawEllipseBubble(ctx, box.x, box.y, box.w, box.h);
       } else {
         ctx.beginPath();
@@ -658,22 +1335,35 @@
       ctx.miterLimit = 2;
 
       const isLightBg = bg.luma >= 120;
+      const isPureWhiteSolid = bgType === "solid_bubble" && bg.luma >= 205;
       const fillColor = isLightBg ? "#0A0A0A" : "#FFFFFF";
       const strokeColor = isLightBg ? "#FFFFFF" : "#0A0D14";
 
       const totalH = fitted.lines.length * fitted.lineH;
-      let curY = box.y + (box.h - totalH) / 2 + fitted.lineH / 2;
-      const cx = Math.round(box.x + box.w / 2);
+      let curY =
+        fitted.startY !== null && fitted.startY !== undefined
+          ? fitted.startY
+          : box.y + (box.h - totalH) / 2 + fitted.lineH / 2;
+      const defaultCx = Math.round(mask ? mask.centroidX : box.x + box.w / 2);
 
-      for (const line of fitted.lines) {
+      for (let li = 0; li < fitted.lines.length; li++) {
+        const line = fitted.lines[li];
         const ly = Math.round(curY);
-        if (b.style === "action" || bgType === "action_overlay" || b.style === "skill") {
-          ctx.lineWidth = Math.max(4, fitted.size * 0.24);
+        const cx = Math.round(fitted.lineCxs?.[li] ?? defaultCx);
+
+        if (isPureWhiteSolid) {
+          // On pure white #FFFFFF solid bubbles, skip heavy stroke so Vietnamese diacritics stay crisp & unblurred
+          if (b.style === "action" || b.style === "skill") {
+            ctx.lineWidth = Math.max(1.2, fitted.size * 0.06);
+            ctx.strokeStyle = strokeColor;
+            ctx.strokeText(line, cx, ly);
+          }
+        } else if (b.style === "action" || bgType === "action_overlay" || b.style === "skill") {
+          ctx.lineWidth = Math.max(2.6, fitted.size * 0.17);
           ctx.strokeStyle = strokeColor;
           ctx.strokeText(line, cx, ly);
         } else {
-          // Subtle crisp halo keeps dialogue legible even over lightly shaded bubbles
-          ctx.lineWidth = Math.max(2, fitted.size * 0.12);
+          ctx.lineWidth = Math.max(1.6, fitted.size * 0.09);
           ctx.strokeStyle = strokeColor;
           ctx.strokeText(line, cx, ly);
         }
@@ -684,6 +1374,8 @@
       }
       ctx.restore();
     }
+
+    return { overflowBubbles };
   }
 
   window.CTHRenderer = {

@@ -152,32 +152,74 @@
       });
     }
 
-    return items.map((it, idx) => ({
+    // Deduplicate identical resolved image URLs while preserving first appearance in reading order
+    const seenUrls = new Set();
+    const uniqueItems = [];
+    for (const it of items) {
+      if (!it.url) continue;
+      if (seenUrls.has(it.url)) continue;
+      seenUrls.add(it.url);
+      uniqueItems.push(it);
+    }
+
+    return uniqueItems.map((it, idx) => ({
       img: it.img,
       url: it.url,
       index: idx + 1
     }));
   }
 
+  const PLACEHOLDER_URL_RE = /(?:placeholder|blank|spacer|loading|spinner|1x1|pixel\.gif|transparent|empty)/i;
+
+  function isPlaceholderSrc(val, img) {
+    const s = String(val || "").trim();
+    if (!s) return true;
+    if (s.startsWith("data:image/")) return true;
+    if (PLACEHOLDER_URL_RE.test(s)) return true;
+    if (img && img.naturalWidth > 0 && img.naturalWidth <= 2 && (s === img.currentSrc || s === img.src)) {
+      return true;
+    }
+    return false;
+  }
+
+  function normalizeCandidateUrl(candidate) {
+    const s = String(candidate || "").trim();
+    if (!s) return "";
+    if (s.startsWith("blob:") || s.startsWith("data:")) return s;
+    try {
+      return new URL(s, window.location.href).href;
+    } catch {
+      return s;
+    }
+  }
+
   function resolveImageUrl(img) {
-    const attrs = [
-      img.currentSrc,
-      img.src,
+    const lazyAttrs = [
       img.getAttribute("data-src"),
       img.getAttribute("data-original"),
       img.getAttribute("data-lazy-src"),
-      img.getAttribute("data-url")
+      img.getAttribute("data-url"),
+      img.getAttribute("data-cfsrc")
     ];
-    for (const candidate of attrs) {
-      if (candidate && !candidate.startsWith("data:image/gif") && !candidate.includes("loading")) {
-        if (candidate.startsWith("blob:") || candidate.startsWith("data:")) {
-          return candidate;
-        }
-        try {
-          return new URL(candidate, window.location.href).href;
-        } catch {
-          return candidate;
-        }
+    const directAttrs = [img.currentSrc, img.src];
+    const preferLazyFirst =
+      isPlaceholderSrc(img.currentSrc, img) && isPlaceholderSrc(img.src, img);
+
+    const ordered = preferLazyFirst
+      ? [...lazyAttrs, ...directAttrs]
+      : [...directAttrs, ...lazyAttrs];
+
+    for (const candidate of ordered) {
+      if (!candidate || isPlaceholderSrc(candidate, null)) continue;
+      const resolved = normalizeCandidateUrl(candidate);
+      if (resolved) return resolved;
+    }
+
+    // Last-resort fallback: accept non-tiny data:image (e.g. inline base64 comic page > 512 chars) if no HTTP/blob URL exists
+    for (const candidate of [...lazyAttrs, ...directAttrs]) {
+      const s = String(candidate || "").trim();
+      if (s.startsWith("data:image/") && !s.startsWith("data:image/gif") && s.length > 512) {
+        return s;
       }
     }
     return "";
@@ -219,14 +261,15 @@
         const startX = hEl.scrollLeft;
         const maxX = Math.max(0, hEl.scrollWidth - hEl.clientWidth);
         if (maxX > 100) {
-          const steps = Math.min(20, Math.max(4, Math.ceil(maxX / Math.max(600, hEl.clientWidth))));
+          const steps = Math.min(40, Math.max(4, Math.ceil(maxX / Math.max(600, hEl.clientWidth))));
           for (let i = 1; i <= steps; i++) {
             hEl.scrollLeft = Math.round((maxX * i) / steps);
             if (onProgress) onProgress(Math.round((i / steps) * 100));
-            await new Promise((r) => setTimeout(r, 90));
+            await new Promise((r) => setTimeout(r, 160));
           }
+          await new Promise((r) => setTimeout(r, 260));
           hEl.scrollLeft = startX;
-          await new Promise((r) => setTimeout(r, 180));
+          await new Promise((r) => setTimeout(r, 220));
         } else if (onProgress) {
           onProgress(100);
         }
@@ -244,15 +287,16 @@
     );
 
     if (maxScroll > 100) {
-      const steps = Math.min(20, Math.max(4, Math.ceil(maxScroll / Math.max(600, window.innerHeight))));
+      const steps = Math.min(40, Math.max(4, Math.ceil(maxScroll / Math.max(600, window.innerHeight))));
       for (let i = 1; i <= steps; i++) {
         const y = Math.round((maxScroll * i) / steps);
         window.scrollTo({ top: y, behavior: "instant" });
         if (onProgress) onProgress(Math.round((i / steps) * 100));
-        await new Promise((r) => setTimeout(r, 90));
+        await new Promise((r) => setTimeout(r, 160));
       }
+      await new Promise((r) => setTimeout(r, 260));
       window.scrollTo({ top: startY, behavior: "instant" });
-      await new Promise((r) => setTimeout(r, 180));
+      await new Promise((r) => setTimeout(r, 220));
     } else if (onProgress) {
       onProgress(100);
     }

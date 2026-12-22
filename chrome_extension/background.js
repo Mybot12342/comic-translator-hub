@@ -120,25 +120,89 @@ async function fetchWithOptionalReferer(imageUrl, refererUrl) {
   return res;
 }
 
+function sniffImageMime(bytes) {
+  if (!bytes || bytes.length < 12) return "";
+  // JPEG: FF D8 FF
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  // GIF87a / GIF89a: 47 49 46 38 (37|39) 61
+  if (
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return "image/gif";
+  }
+  // WebP: "RIFF" .... "WEBP"
+  if (
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  return "";
+}
+
 async function fetchImageAsBase64(imageUrl, refererUrl = "") {
   if (imageUrl.startsWith("data:")) {
-    const match = imageUrl.match(/^data:([^;]+);base64,(.+)$/);
+    const match = imageUrl.match(/^data:([^;,]+);base64,([\s\S]+)$/i);
     if (!match) throw new Error("Định dạng data URL không hợp lệ.");
-    return { mimeType: match[1], base64: match[2], dataUrl: imageUrl };
+    const declaredMime = String(match[1] || "").trim().toLowerCase();
+    if (!declaredMime.startsWith("image/")) {
+      throw new Error(`Data URL không phải định dạng ảnh (${declaredMime || "unknown"}).`);
+    }
+    const cleanB64 = match[2].replace(/\s+/g, "");
+    if (cleanB64.length < 64) {
+      throw new Error("Dữ liệu ảnh data URL quá nhỏ hoặc bị rỗng.");
+    }
+    return {
+      mimeType: declaredMime,
+      base64: cleanB64,
+      dataUrl: `data:${declaredMime};base64,${cleanB64}`
+    };
   }
 
   const res = await fetchWithOptionalReferer(imageUrl, refererUrl);
   if (!res.ok) {
     throw new Error(`Không tải được ảnh (${res.status}): ${imageUrl}`);
   }
-  const blob = await res.blob();
-  const mimeType = blob.type && blob.type.startsWith("image/") ? blob.type : "image/jpeg";
-  const buf = await blob.arrayBuffer();
+  const buf = await res.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  if (bytes.byteLength < 256) {
+    throw new Error(`Dữ liệu tải về quá nhỏ (${bytes.byteLength} bytes), không phải trang truyện hợp lệ.`);
+  }
+  const sniffedMime = sniffImageMime(bytes);
+  if (!sniffedMime) {
+    throw new Error("Server trả về HTML/dữ liệu chặn bot thay vì file ảnh thật (magic bytes không khớp JPEG/PNG/GIF/WebP).");
+  }
   const base64 = arrayBufferToBase64(buf);
   return {
-    mimeType,
+    mimeType: sniffedMime,
     base64,
-    dataUrl: `data:${mimeType};base64,${base64}`
+    dataUrl: `data:${sniffedMime};base64,${base64}`
   };
 }
 
@@ -308,7 +372,7 @@ async function handleMessage(msg, sender) {
       await saveDiscoveredModels(models);
       return {
         discoveredModels: models,
-        quota: await getQuotaStatus(settings)
+        quota: await getQuotaStatus(settings, getTpmSnapshot())
       };
     }
 
@@ -331,7 +395,7 @@ async function handleMessage(msg, sender) {
 
     case "SAVE_SETTINGS": {
       const settings = await saveSettings(msg.settings || {});
-      const quota = await getQuotaStatus(settings);
+      const quota = await getQuotaStatus(settings, getTpmSnapshot());
       return { settings, quota };
     }
 
@@ -497,13 +561,13 @@ async function handleMessage(msg, sender) {
             bubbles: cached.bubbles,
             context_summary: cached.context_summary || prevContext,
             imageDataUrl: img?.dataUrl || null,
-            quota: await getQuotaStatus(settings)
+            quota: await getQuotaStatus(settings, getTpmSnapshot())
           };
         }
       }
 
       // 2. Hard stop when daily token limit is exhausted
-      const quotaBefore = await getQuotaStatus(settings);
+      const quotaBefore = await getQuotaStatus(settings, getTpmSnapshot());
       if (quotaBefore.isReached) {
         return {
           limitReached: true,
@@ -511,29 +575,68 @@ async function handleMessage(msg, sender) {
         };
       }
 
-      // 3. Fetch clean image (CORS-free + automatic Referer on 403 CDNs like Webtoon)
+      // 3. Fetch clean image (CORS-free + automatic Referer on 403 CDNs like Webtoon + magic-byte sniff)
       const img = inlineDataUrl
         ? await fetchImageAsBase64(inlineDataUrl)
         : await fetchImageAsBase64(imageUrl, refUrl);
 
-      // 4. Proactively skip models whose daily RPD >= 90% or whose 60-second RPM/TPM window is near cap (prevents 429!)
+      // 4. Strictly prefer the high-quota tier (top-3 primary + gemini-3.1-flash-lite if enabled)
+      //    until ALL of them are daily-exhausted (>= 95% RPD or locked), protecting 20-RPD models!
       const modelQuotasList = Object.values(quotaBefore.modelQuotas || {});
+      const enabledSet = new Set(
+        Array.isArray(settings.enabledModels) && settings.enabledModels.length > 0
+          ? settings.enabledModels
+          : modelQuotasList.map((mq) => mq.model)
+      );
+      const orderRaw =
+        Array.isArray(settings.modelOrder) && settings.modelOrder.length > 0
+          ? settings.modelOrder
+          : Array.from(enabledSet);
+      const orderedEnabled = [];
+      for (const m of [...orderRaw, ...enabledSet]) {
+        if (m && enabledSet.has(m) && !orderedEnabled.includes(m)) orderedEnabled.push(m);
+      }
+      const primaryList = orderedEnabled.slice(0, 3);
+      if (enabledSet.has("gemini-3.1-flash-lite") && !primaryList.includes("gemini-3.1-flash-lite")) {
+        primaryList.push("gemini-3.1-flash-lite");
+      }
+      const primarySet = new Set(primaryList);
       const isNearMinuteCap = (mq) =>
         mq.isMinuteBusy ||
         Number(mq.rpmUsed || 0) >= Math.max(1, Number(mq.rpmLimit || 5) - 1) ||
-        Number(mq.tpmPercent || 0) >= 80;
+        Number(mq.tpmPercent || 0) >= 85;
+      const isDailySpent = (mq) => mq.isReached || mq.isDailyLocked || mq.rpdPercent >= 95;
+
       const exhaustedModels = new Set(
         modelQuotasList
-          .filter((mq) => mq.isReached || mq.rpdPercent >= 90 || isNearMinuteCap(mq))
+          .filter((mq) => isDailySpent(mq) || isNearMinuteCap(mq))
           .map((mq) => mq.model)
       );
-      // If EVERY model is >= 90% RPD / minute-busy (but not yet 100% daily RPD), still allow trying non-reached ones
-      const hasAnyAvailable = modelQuotasList.some(
-        (mq) => !mq.isReached && mq.rpdPercent < 90 && !isNearMinuteCap(mq)
+      // If any primary model still has daily RPD left, keep the request inside the primary pool
+      const primaryHasDailyRpd = modelQuotasList.some(
+        (mq) => primarySet.has(mq.model) && !isDailySpent(mq)
       );
-      if (!hasAnyAvailable) {
+      const primaryHasInstantSlot = modelQuotasList.some(
+        (mq) => primarySet.has(mq.model) && !isDailySpent(mq) && !isNearMinuteCap(mq)
+      );
+      if (primaryHasDailyRpd && !primaryHasInstantSlot) {
+        // All 3 primary models are only minute-busy -> unmark non-daily-exhausted primary models so we wait/pace on them instead of touching Helium/Hydrogen!
         for (const mq of modelQuotasList) {
-          if (!mq.isReached) exhaustedModels.delete(mq.model);
+          if (primarySet.has(mq.model) && !isDailySpent(mq)) {
+            exhaustedModels.delete(mq.model);
+          }
+        }
+      } else if (!primaryHasDailyRpd) {
+        // All 3 primary models are daily-exhausted -> allow #4+ enabled fallback models
+        const fallbackHasSlot = modelQuotasList.some(
+          (mq) => !primarySet.has(mq.model) && enabledSet.has(mq.model) && !isDailySpent(mq) && !isNearMinuteCap(mq)
+        );
+        if (!fallbackHasSlot) {
+          for (const mq of modelQuotasList) {
+            if (enabledSet.has(mq.model) && !mq.isReached && !mq.isDailyLocked) {
+              exhaustedModels.delete(mq.model);
+            }
+          }
         }
       }
       const glossary = await getSeriesGlossary(seriesTitle);

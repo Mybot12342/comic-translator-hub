@@ -1,6 +1,6 @@
 export const FREE_GEMINI_MODELS = [
-  "gemma-4-31b-it",
   "gemma-4-26b-a4b-it",
+  "gemma-4-31b-it",
   "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
   "gemini-helium",
@@ -55,8 +55,8 @@ export const DEFAULT_SETTINGS = {
   geminiApiKey: "",
   googleAccounts: [], // [{ id, label, email, apiKey }]
   activeGoogleAccountId: "",
-  geminiModel: "gemma-4-31b-it",
-  geminiFallbackModel: "gemma-4-26b-a4b-it, gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemini-helium, gemini-4-hydrogen, gemini-3.8-flash, gemini-3.6-flash, gemini-3-flash",
+  geminiModel: "gemma-4-26b-a4b-it",
+  geminiFallbackModel: "gemma-4-31b-it, gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemini-helium, gemini-4-hydrogen, gemini-3.8-flash, gemini-3.6-flash, gemini-3-flash",
   enabledModels: [...FREE_GEMINI_MODELS],
   modelOrder: [...FREE_GEMINI_MODELS],
   modelRpmLimits: { ...DEFAULT_MODEL_RPM_LIMITS },
@@ -276,11 +276,13 @@ function readAccountBuckets(raw, accountKey) {
   };
 }
 
-export async function saveSettings(partial) {
-  const current = await getSettings();
-  const merged = { ...current, ...partial };
-  await chrome.storage.local.set({ settings: merged });
-  return merged;
+export function saveSettings(partial) {
+  return withStorageLock(async () => {
+    const current = await getSettings();
+    const merged = { ...current, ...partial };
+    await chrome.storage.local.set({ settings: merged });
+    return merged;
+  });
 }
 
 export async function getDiscoveredModels() {
@@ -301,7 +303,58 @@ function withStorageLock(task) {
   return next;
 }
 
+const QUOTA_ZERO_LOCK_MIGRATION_KEY = "quotaZeroLockMigratedV1";
+let _quotaZeroMigrationPromise = null;
+
+function ensureQuotaZeroLockMigration() {
+  if (_quotaZeroMigrationPromise) return _quotaZeroMigrationPromise;
+  _quotaZeroMigrationPromise = (async () => {
+    try {
+      const raw = await chrome.storage.local.get([
+        QUOTA_ZERO_LOCK_MIGRATION_KEY,
+        "usageStatsByDayByModel",
+        "accountUsageByDay"
+      ]);
+      if (raw[QUOTA_ZERO_LOCK_MIGRATION_KEY]) return;
+
+      let changed = false;
+      const scrubStatsMap = (byDay) => {
+        if (!byDay || typeof byDay !== "object") return;
+        for (const dayStats of Object.values(byDay)) {
+          if (!dayStats || typeof dayStats !== "object") continue;
+          for (const stat of Object.values(dayStats)) {
+            if (stat && typeof stat === "object" && /Quota\s*0\/0/i.test(String(stat.exhaustedReason || ""))) {
+              stat.exhaustedReason = "";
+              changed = true;
+            }
+          }
+        }
+      };
+
+      const usageStatsByDayByModel = raw.usageStatsByDayByModel || {};
+      const accountUsageByDay = raw.accountUsageByDay || {};
+      scrubStatsMap(usageStatsByDayByModel);
+      for (const bucket of Object.values(accountUsageByDay)) {
+        if (bucket && typeof bucket === "object") {
+          scrubStatsMap(bucket.usageStatsByDayByModel);
+        }
+      }
+
+      const patch = { [QUOTA_ZERO_LOCK_MIGRATION_KEY]: true };
+      if (changed) {
+        patch.usageStatsByDayByModel = usageStatsByDayByModel;
+        patch.accountUsageByDay = accountUsageByDay;
+      }
+      await chrome.storage.local.set(patch);
+    } catch {
+      // non-fatal
+    }
+  })();
+  return _quotaZeroMigrationPromise;
+}
+
 export async function getModelQuotas(settingsOverride = null, tpmByModel = {}) {
+  await ensureQuotaZeroLockMigration();
   const settings = settingsOverride || (await getSettings());
   const accountKey = getActiveAccountKey(settings);
   const rawStore = await chrome.storage.local.get([
@@ -646,7 +699,7 @@ export async function getSeriesGlossary(seriesTitle) {
   return lib[seriesTitle]?.glossary || [];
 }
 
-export async function upsertSeriesProgress({
+export function upsertSeriesProgress({
   seriesTitle,
   chapterTitle,
   pageUrl,
@@ -655,84 +708,90 @@ export async function upsertSeriesProgress({
   glossaryUpdates = [],
   contextSummary = ""
 }) {
-  const { seriesLibrary = {}, history = [] } = await chrome.storage.local.get([
-    "seriesLibrary",
-    "history"
-  ]);
-  const now = new Date().toLocaleString("vi-VN");
-  const existing = seriesLibrary[seriesTitle] || {
-    title: seriesTitle,
-    coverUrl: coverUrl || "",
-    chapters: {},
-    glossary: [],
-    lastContext: "",
-    updatedAt: now
-  };
+  return withStorageLock(async () => {
+    const { seriesLibrary = {}, history = [] } = await chrome.storage.local.get([
+      "seriesLibrary",
+      "history"
+    ]);
+    const now = new Date().toLocaleString("vi-VN");
+    const existing = seriesLibrary[seriesTitle] || {
+      title: seriesTitle,
+      coverUrl: coverUrl || "",
+      chapters: {},
+      glossary: [],
+      lastContext: "",
+      updatedAt: now
+    };
 
-  if (!existing.coverUrl && coverUrl) {
-    existing.coverUrl = coverUrl;
-  }
-  if (contextSummary) {
-    existing.lastContext = contextSummary;
-  }
-  if (Array.isArray(glossaryUpdates) && glossaryUpdates.length > 0) {
-    const map = new Map(existing.glossary.map((g) => [String(g.source || "").toLowerCase(), g]));
-    for (const item of glossaryUpdates) {
-      if (item && item.source && item.target) {
-        map.set(String(item.source).toLowerCase(), {
-          source: String(item.source).trim(),
-          target: String(item.target).trim(),
-          note: String(item.note || "").trim()
-        });
-      }
+    if (!existing.coverUrl && coverUrl) {
+      existing.coverUrl = coverUrl;
     }
-    existing.glossary = Array.from(map.values()).slice(-60);
-  }
+    if (contextSummary) {
+      existing.lastContext = contextSummary;
+    }
+    if (Array.isArray(glossaryUpdates) && glossaryUpdates.length > 0) {
+      const map = new Map(existing.glossary.map((g) => [String(g.source || "").toLowerCase(), g]));
+      for (const item of glossaryUpdates) {
+        if (item && item.source && item.target) {
+          map.set(String(item.source).toLowerCase(), {
+            source: String(item.source).trim(),
+            target: String(item.target).trim(),
+            note: String(item.note || "").trim()
+          });
+        }
+      }
+      existing.glossary = Array.from(map.values()).slice(-60);
+    }
 
-  const chapKey = pageUrl || chapterTitle || "default";
-  const chap = existing.chapters[chapKey] || {
-    title: chapterTitle || pageUrl || "Chapter",
-    url: pageUrl || "",
-    translatedPages: 0,
-    updatedAt: now
-  };
-  chap.translatedPages += pagesTranslatedDelta;
-  chap.updatedAt = now;
-  existing.chapters[chapKey] = chap;
-  existing.updatedAt = now;
-  seriesLibrary[seriesTitle] = existing;
+    const chapKey = pageUrl || chapterTitle || "default";
+    const chap = existing.chapters[chapKey] || {
+      title: chapterTitle || pageUrl || "Chapter",
+      url: pageUrl || "",
+      translatedPages: 0,
+      updatedAt: now
+    };
+    chap.translatedPages += pagesTranslatedDelta;
+    chap.updatedAt = now;
+    existing.chapters[chapKey] = chap;
+    existing.updatedAt = now;
+    seriesLibrary[seriesTitle] = existing;
 
-  // Update history (deduplicate consecutive same URL)
-  const filteredHistory = history.filter((h) => h.url !== pageUrl);
-  filteredHistory.unshift({
-    seriesTitle,
-    chapterTitle: chapterTitle || seriesTitle,
-    url: pageUrl || "",
-    coverUrl: existing.coverUrl || "",
-    translatedPages: chap.translatedPages,
-    updatedAt: now
+    // Update history (deduplicate consecutive same URL)
+    const filteredHistory = history.filter((h) => h.url !== pageUrl);
+    filteredHistory.unshift({
+      seriesTitle,
+      chapterTitle: chapterTitle || seriesTitle,
+      url: pageUrl || "",
+      coverUrl: existing.coverUrl || "",
+      translatedPages: chap.translatedPages,
+      updatedAt: now
+    });
+    const trimmedHistory = filteredHistory.slice(0, 50);
+
+    await chrome.storage.local.set({
+      seriesLibrary,
+      history: trimmedHistory
+    });
+    return existing;
   });
-  const trimmedHistory = filteredHistory.slice(0, 50);
-
-  await chrome.storage.local.set({
-    seriesLibrary,
-    history: trimmedHistory
-  });
-  return existing;
 }
 
-export async function deleteSeries(seriesTitle) {
-  const { seriesLibrary = {}, history = [] } = await chrome.storage.local.get([
-    "seriesLibrary",
-    "history"
-  ]);
-  delete seriesLibrary[seriesTitle];
-  const nextHistory = history.filter((h) => h.seriesTitle !== seriesTitle);
-  await chrome.storage.local.set({ seriesLibrary, history: nextHistory });
+export function deleteSeries(seriesTitle) {
+  return withStorageLock(async () => {
+    const { seriesLibrary = {}, history = [] } = await chrome.storage.local.get([
+      "seriesLibrary",
+      "history"
+    ]);
+    delete seriesLibrary[seriesTitle];
+    const nextHistory = history.filter((h) => h.seriesTitle !== seriesTitle);
+    await chrome.storage.local.set({ seriesLibrary, history: nextHistory });
+  });
 }
 
-export async function clearAllSeries() {
-  await chrome.storage.local.set({ seriesLibrary: {}, history: [] });
+export function clearAllSeries() {
+  return withStorageLock(async () => {
+    await chrome.storage.local.set({ seriesLibrary: {}, history: [] });
+  });
 }
 
 export async function getCachedPage(imageUrl) {
@@ -746,112 +805,125 @@ export async function getChapterCache(pageUrl) {
   return chapterCache[pageUrl] || null;
 }
 
-export async function setChapterCache(pageUrl, entry) {
-  if (!pageUrl) return;
-  const { chapterCache = {} } = await chrome.storage.local.get("chapterCache");
-  chapterCache[pageUrl] = {
-    ...entry,
-    cachedAt: Date.now()
-  };
-  // Keep up to 120 recent chapters cached
-  const entries = Object.entries(chapterCache);
-  if (entries.length > 120) {
-    entries.sort((a, b) => (a[1].cachedAt || 0) - (b[1].cachedAt || 0));
-    const trimmed = Object.fromEntries(entries.slice(entries.length - 120));
-    await chrome.storage.local.set({ chapterCache: trimmed });
-  } else {
-    await chrome.storage.local.set({ chapterCache });
-  }
-}
-
-export async function setCachedPage(imageUrl, data) {
-  const { pageCache = {} } = await chrome.storage.local.get("pageCache");
-  pageCache[imageUrl] = { ...data, cachedAt: Date.now() };
-  // Keep cache bounded to 400 recent pages
-  const entries = Object.entries(pageCache);
-  if (entries.length > 400) {
-    entries.sort((a, b) => (a[1].cachedAt || 0) - (b[1].cachedAt || 0));
-    const trimmed = Object.fromEntries(entries.slice(entries.length - 400));
-    await chrome.storage.local.set({ pageCache: trimmed });
-  } else {
-    await chrome.storage.local.set({ pageCache });
-  }
-}
-
-export async function clearTranslationCache() {
-  await chrome.storage.local.set({ pageCache: {}, chapterCache: {} });
-}
-
-export async function deleteHistoryItem(pageUrl, deleteChapterCache = false) {
-  const { history = [], pageCache = {}, chapterCache = {}, seriesLibrary = {} } = await chrome.storage.local.get([
-    "history",
-    "pageCache",
-    "chapterCache",
-    "seriesLibrary"
-  ]);
-
-  const nextHistory = history.filter((h) => h.url !== pageUrl);
-
-  let removedCacheCount = 0;
-  if (deleteChapterCache && pageUrl) {
-    if (chapterCache[pageUrl]) {
-      delete chapterCache[pageUrl];
-      removedCacheCount++;
+export function setChapterCache(pageUrl, entry) {
+  if (!pageUrl) return Promise.resolve();
+  return withStorageLock(async () => {
+    const { chapterCache = {} } = await chrome.storage.local.get("chapterCache");
+    chapterCache[pageUrl] = {
+      ...entry,
+      cachedAt: Date.now()
+    };
+    // Keep up to 160 recent chapters cached
+    const entries = Object.entries(chapterCache);
+    if (entries.length > 160) {
+      entries.sort((a, b) => (a[1].cachedAt || 0) - (b[1].cachedAt || 0));
+      const trimmed = Object.fromEntries(entries.slice(entries.length - 160));
+      await chrome.storage.local.set({ chapterCache: trimmed });
+    } else {
+      await chrome.storage.local.set({ chapterCache });
     }
-    for (const [imgUrl, entry] of Object.entries(pageCache)) {
-      if (entry && entry.pageUrl === pageUrl) {
-        delete pageCache[imgUrl];
+  });
+}
+
+export function setCachedPage(imageUrl, data) {
+  if (!imageUrl) return Promise.resolve();
+  return withStorageLock(async () => {
+    const { pageCache = {} } = await chrome.storage.local.get("pageCache");
+    pageCache[imageUrl] = { ...data, cachedAt: Date.now() };
+    // Keep cache bounded to 1200 recent pages (supports >40 chapters/day with unlimitedStorage)
+    const entries = Object.entries(pageCache);
+    if (entries.length > 1200) {
+      entries.sort((a, b) => (a[1].cachedAt || 0) - (b[1].cachedAt || 0));
+      const trimmed = Object.fromEntries(entries.slice(entries.length - 1200));
+      await chrome.storage.local.set({ pageCache: trimmed });
+    } else {
+      await chrome.storage.local.set({ pageCache });
+    }
+  });
+}
+
+export function clearTranslationCache() {
+  return withStorageLock(async () => {
+    await chrome.storage.local.set({ pageCache: {}, chapterCache: {} });
+  });
+}
+
+export function deleteHistoryItem(pageUrl, deleteChapterCache = false) {
+  return withStorageLock(async () => {
+    const { history = [], pageCache = {}, chapterCache = {}, seriesLibrary = {} } = await chrome.storage.local.get([
+      "history",
+      "pageCache",
+      "chapterCache",
+      "seriesLibrary"
+    ]);
+
+    const nextHistory = history.filter((h) => h.url !== pageUrl);
+
+    let removedCacheCount = 0;
+    if (deleteChapterCache && pageUrl) {
+      if (chapterCache[pageUrl]) {
+        delete chapterCache[pageUrl];
         removedCacheCount++;
       }
-    }
-    // Also reset chapter translatedPages count if present
-    for (const s of Object.values(seriesLibrary)) {
-      if (s?.chapters && s.chapters[pageUrl]) {
-        s.chapters[pageUrl].translatedPages = 0;
+      for (const [imgUrl, entry] of Object.entries(pageCache)) {
+        if (entry && entry.pageUrl === pageUrl) {
+          delete pageCache[imgUrl];
+          removedCacheCount++;
+        }
+      }
+      // Also reset chapter translatedPages count if present
+      for (const s of Object.values(seriesLibrary)) {
+        if (s?.chapters && s.chapters[pageUrl]) {
+          s.chapters[pageUrl].translatedPages = 0;
+        }
       }
     }
-  }
 
-  await chrome.storage.local.set({ history: nextHistory, pageCache, chapterCache, seriesLibrary });
-  return { history: nextHistory, seriesLibrary, removedCacheCount };
+    await chrome.storage.local.set({ history: nextHistory, pageCache, chapterCache, seriesLibrary });
+    return { history: nextHistory, seriesLibrary, removedCacheCount };
+  });
 }
 
-export async function deleteChapterTranslationCache(pageUrl) {
-  const { pageCache = {}, chapterCache = {}, seriesLibrary = {} } = await chrome.storage.local.get([
-    "pageCache",
-    "chapterCache",
-    "seriesLibrary"
-  ]);
-  let removedCacheCount = 0;
-  if (pageUrl) {
-    if (chapterCache[pageUrl]) {
-      delete chapterCache[pageUrl];
-      removedCacheCount++;
-    }
-    for (const [imgUrl, entry] of Object.entries(pageCache)) {
-      if (entry && entry.pageUrl === pageUrl) {
-        delete pageCache[imgUrl];
+export function deleteChapterTranslationCache(pageUrl) {
+  return withStorageLock(async () => {
+    const { pageCache = {}, chapterCache = {}, seriesLibrary = {} } = await chrome.storage.local.get([
+      "pageCache",
+      "chapterCache",
+      "seriesLibrary"
+    ]);
+    let removedCacheCount = 0;
+    if (pageUrl) {
+      if (chapterCache[pageUrl]) {
+        delete chapterCache[pageUrl];
         removedCacheCount++;
       }
-    }
-    for (const s of Object.values(seriesLibrary)) {
-      if (s?.chapters && s.chapters[pageUrl]) {
-        s.chapters[pageUrl].translatedPages = 0;
+      for (const [imgUrl, entry] of Object.entries(pageCache)) {
+        if (entry && entry.pageUrl === pageUrl) {
+          delete pageCache[imgUrl];
+          removedCacheCount++;
+        }
+      }
+      for (const s of Object.values(seriesLibrary)) {
+        if (s?.chapters && s.chapters[pageUrl]) {
+          s.chapters[pageUrl].translatedPages = 0;
+        }
       }
     }
-  }
-  await chrome.storage.local.set({ pageCache, chapterCache, seriesLibrary });
-  return { removedCacheCount, seriesLibrary };
+    await chrome.storage.local.set({ pageCache, chapterCache, seriesLibrary });
+    return { removedCacheCount, seriesLibrary };
+  });
 }
 
-export async function clearAllHistory(deleteAllCache = false) {
-  const payload = { history: [] };
-  if (deleteAllCache) {
-    payload.pageCache = {};
-    payload.chapterCache = {};
-  }
-  await chrome.storage.local.set(payload);
-  return { cleared: true };
+export function clearAllHistory(deleteAllCache = false) {
+  return withStorageLock(async () => {
+    const payload = { history: [] };
+    if (deleteAllCache) {
+      payload.pageCache = {};
+      payload.chapterCache = {};
+    }
+    await chrome.storage.local.set(payload);
+    return { cleared: true };
+  });
 }
 
 export async function getHistory() {
@@ -859,20 +931,23 @@ export async function getHistory() {
   return history;
 }
 
-export async function addErrorLog({ seriesTitle, chapterTitle, pageIndex, pageUrl, reason, model = "" }) {
-  const { errorLogs = [] } = await chrome.storage.local.get("errorLogs");
-  errorLogs.unshift({
-    id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    time: new Date().toLocaleString("vi-VN"),
-    seriesTitle: String(seriesTitle || "Không rõ"),
-    chapterTitle: String(chapterTitle || ""),
-    pageIndex: pageIndex || 0,
-    pageUrl: String(pageUrl || ""),
-    reason: String(reason || "Lỗi không xác định").slice(0, 240),
-    model: String(model || "")
+export function addErrorLog({ seriesTitle, chapterTitle, pageIndex, pageUrl, reason, model = "" }) {
+  return withStorageLock(async () => {
+    const { errorLogs = [] } = await chrome.storage.local.get("errorLogs");
+    errorLogs.unshift({
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      time: new Date().toLocaleString("vi-VN"),
+      seriesTitle: String(seriesTitle || "Không rõ"),
+      chapterTitle: String(chapterTitle || ""),
+      pageIndex: pageIndex || 0,
+      pageUrl: String(pageUrl || ""),
+      reason: String(reason || "Lỗi không xác định").slice(0, 240),
+      model: String(model || "")
+    });
+    const trimmed = errorLogs.slice(0, 80);
+    await chrome.storage.local.set({ errorLogs: trimmed });
+    return trimmed;
   });
-  await chrome.storage.local.set({ errorLogs: errorLogs.slice(0, 80) });
-  return errorLogs.slice(0, 80);
 }
 
 export async function getErrorLogs() {
@@ -880,7 +955,9 @@ export async function getErrorLogs() {
   return errorLogs;
 }
 
-export async function clearErrorLogs() {
-  await chrome.storage.local.set({ errorLogs: [] });
-  return [];
+export function clearErrorLogs() {
+  return withStorageLock(async () => {
+    await chrome.storage.local.set({ errorLogs: [] });
+    return [];
+  });
 }

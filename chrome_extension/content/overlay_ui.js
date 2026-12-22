@@ -144,6 +144,79 @@
     state.pageRecords.delete(img);
   }
 
+  /**
+   * Compute the EXACT rendered pixel rectangle of an <img> inside its CSS box,
+   * accounting for border, padding, object-fit (contain / scale-down / none), and object-position.
+   * Fixes horizontal/vertical bubble drift on readers (like MangaDex) using object-fit: contain.
+   */
+  function getRenderedImageRect(img) {
+    const rect = img.getBoundingClientRect();
+    const cs = window.getComputedStyle(img);
+    const bl = parseFloat(cs.borderLeftWidth) || 0;
+    const br = parseFloat(cs.borderRightWidth) || 0;
+    const bt = parseFloat(cs.borderTopWidth) || 0;
+    const bb = parseFloat(cs.borderBottomWidth) || 0;
+    const pl = parseFloat(cs.paddingLeft) || 0;
+    const pr = parseFloat(cs.paddingRight) || 0;
+    const pt = parseFloat(cs.paddingTop) || 0;
+    const pb = parseFloat(cs.paddingBottom) || 0;
+
+    const contentLeft = rect.left + bl + pl;
+    const contentTop = rect.top + bt + pt;
+    const contentW = Math.max(0, rect.width - bl - br - pl - pr);
+    const contentH = Math.max(0, rect.height - bt - bb - pt - pb);
+
+    const natW = img.naturalWidth || 0;
+    const natH = img.naturalHeight || 0;
+    const fit = cs.objectFit || "fill";
+
+    if (!natW || !natH || !contentW || !contentH || fit === "fill" || fit === "cover") {
+      return {
+        left: contentLeft,
+        top: contentTop,
+        width: contentW,
+        height: contentH,
+        right: contentLeft + contentW,
+        bottom: contentTop + contentH
+      };
+    }
+
+    let drawnW = contentW;
+    let drawnH = contentH;
+    if (fit === "contain" || fit === "scale-down") {
+      const scale = Math.min(contentW / natW, contentH / natH, fit === "scale-down" ? 1 : Infinity);
+      drawnW = natW * scale;
+      drawnH = natH * scale;
+    } else if (fit === "none") {
+      drawnW = natW;
+      drawnH = natH;
+    }
+
+    const posTokens = String(cs.objectPosition || "50% 50%").trim().split(/\s+/);
+    const parsePos = (tok, freeSpace, isX) => {
+      if (!tok || tok === "center") return freeSpace * 0.5;
+      if ((isX && tok === "left") || (!isX && tok === "top")) return 0;
+      if ((isX && tok === "right") || (!isX && tok === "bottom")) return freeSpace;
+      if (tok.endsWith("%")) return (parseFloat(tok) / 100) * freeSpace;
+      if (tok.endsWith("px")) return parseFloat(tok) || 0;
+      return freeSpace * 0.5;
+    };
+
+    const offsetX = parsePos(posTokens[0], contentW - drawnW, true);
+    const offsetY = parsePos(posTokens[1] || posTokens[0], contentH - drawnH, false);
+    const left = contentLeft + offsetX;
+    const top = contentTop + offsetY;
+
+    return {
+      left,
+      top,
+      width: drawnW,
+      height: drawnH,
+      right: left + drawnW,
+      bottom: top + drawnH
+    };
+  }
+
   function syncCanvasPosition(rec) {
     if (!rec.img || !document.body.contains(rec.img)) {
       removePageRecord(rec.img);
@@ -156,7 +229,7 @@
       return;
     }
 
-    const rect = rec.img.getBoundingClientRect();
+    const rect = getRenderedImageRect(rec.img);
     const top = rect.top + window.scrollY;
     const left = rect.left + window.scrollX;
 
@@ -599,14 +672,17 @@
       };
     }
 
-    const slicePool =
+    const slicePoolRaw =
       Array.isArray(workerModels) && workerModels.length > 0
         ? workerModels.slice(0, 3)
-        : [preferredModel || state.settings.geminiModel || "gemma-4-31b-it"];
-    const sliceSlots = buildWeightedWorkerSlots(slicePool);
-    const sliceConcurrency = Math.min(4, sliceSlots.length, totalActive);
+        : [preferredModel || state.settings.geminiModel || "gemma-4-26b-a4b-it"];
+    // Order fastest primary (flash-lite) first so Slice 1 appears in ~3-4s, then Gemma 4 models
+    const sliceSlots = [
+      ...slicePoolRaw.filter((m) => m.includes("flash-lite")),
+      ...slicePoolRaw.filter((m) => !m.includes("flash-lite"))
+    ].slice(0, 3);
+    const sliceConcurrency = Math.min(3, Math.max(1, sliceSlots.length), totalActive);
     let doneSlices = 0;
-    let sliceStep = 0;
     let renderChain = Promise.resolve();
 
     const getForwardSliceCtx = (sIdx) => {
@@ -623,75 +699,100 @@
 
     const sliceWorkers = Array.from({ length: sliceConcurrency }, async (_, wi) => {
       if (wi > 0) {
-        await new Promise((r) => setTimeout(r, wi * 160));
+        await new Promise((r) => setTimeout(r, wi * 350));
       }
+      const pinnedModel = sliceSlots[wi];
       while (sliceQueue.length > 0 && !state.cancelRequested && !limitHitLocal) {
         const sl = sliceQueue.shift();
-        const modelForWorker = resolveWorkerModel(sliceSlots, wi, sliceStep++, slicePool);
-        const forwardCtx = getForwardSliceCtx(sl.s);
-        setPageBadge(
-          rec,
-          `Long Strip: lát ${doneSlices + 1}/${totalActive} (${modelForWorker.replace("gemini-", "")})...`
-        );
-        setStatus(`Long Strip song song ${sliceConcurrency} luồng: ${doneSlices}/${totalActive} lát (Trang ${pageIndex}/${totalPages})...`);
+        let sliceDone = false;
+        for (let attempt = 0; attempt < 2 && !sliceDone && !state.cancelRequested && !limitHitLocal; attempt++) {
+          const modelForSlice =
+            attempt === 0 ? pinnedModel : sliceSlots[(wi + 1) % sliceSlots.length];
+          const forwardCtx = getForwardSliceCtx(sl.s);
+          setPageBadge(
+            rec,
+            `Long Strip: lát ${doneSlices + 1}/${totalActive} (${modelForSlice.replace("gemini-", "")})...`
+          );
+          setStatus(`Long Strip song song ${sliceConcurrency} luồng: ${doneSlices}/${totalActive} lát (Trang ${pageIndex}/${totalPages})...`);
 
-        try {
-          const resp = await sendBg({
-            type: "TRANSLATE_PAGE",
-            imageUrl: "", // don't overwrite full-page cache per slice
-            inlineDataUrl: sl.dataUrl,
-            pageTitle: document.title,
-            pageUrl: window.location.href,
-            pageIndex,
-            totalPages,
-            prevContext: forwardCtx,
-            bypassCache: true,
-            preferredModel: modelForWorker
-          });
+          try {
+            const resp = await sendBg({
+              type: "TRANSLATE_PAGE",
+              imageUrl: "", // don't overwrite full-page cache per slice
+              inlineDataUrl: sl.dataUrl,
+              pageTitle: document.title,
+              pageUrl: window.location.href,
+              pageIndex,
+              totalPages,
+              prevContext: forwardCtx,
+              bypassCache: true,
+              preferredModel: modelForSlice
+            });
 
-          if (resp.limitReached) {
-            limitHitLocal = true;
+            if (resp.limitReached) {
+              limitHitLocal = true;
+              latestQuota = resp.quota;
+              break;
+            }
+
             latestQuota = resp.quota;
+            if (resp.context_summary) {
+              sliceCtxByIdx.set(sl.s, resp.context_summary);
+              runningCtx = resp.context_summary;
+            }
+
+            for (const b of resp.bubbles || []) {
+              const [ymin, xmin, ymax, xmax] = b.box_2d;
+              const fullYmin = Math.round(((sl.sy + (ymin / 1000) * sl.sh) / h) * 1000);
+              const fullYmax = Math.round(((sl.sy + (ymax / 1000) * sl.sh) / h) * 1000);
+              mergedBubbles.push({
+                ...b,
+                id: `s${sl.s}_${b.id}`,
+                order: mergedBubbles.length + 1,
+                box_2d: [fullYmin, xmin, fullYmax, xmax]
+              });
+            }
+            doneSlices++;
+            sliceDone = true;
+
+            // Serialized progressive live render so parallel slices never race on the same canvas
+            if (mergedBubbles.length > 0) {
+              const snapshot = [...mergedBubbles];
+              const sliceNo = sl.s + 1;
+              renderChain = renderChain
+                .then(async () => {
+                  const renderRes = await window.CTHRenderer.renderOverlayForPage({
+                    canvas: rec.canvas,
+                    sourceDataUrl: dataUrl,
+                    bubbles: snapshot,
+                    settings: state.settings
+                  });
+                  if (renderRes?.overflowBubbles?.length) {
+                    console.info("[CTH][OverflowBubbles]", {
+                      pageIndex,
+                      slice: sliceNo,
+                      count: renderRes.overflowBubbles.length,
+                      bubbles: renderRes.overflowBubbles
+                    });
+                  }
+                  syncCanvasPosition(rec);
+                })
+                .catch(() => {});
+            }
+          } catch (sliceErr) {
+            const errMsg = sliceErr?.message || String(sliceErr);
+            const isTransient =
+              /503|quá tải|phản hồi quá chậm|chạm giới hạn phút|429/i.test(errMsg) &&
+              !/NGÀY|API Key không hợp lệ/i.test(errMsg);
+            if (attempt === 0 && isTransient && !state.cancelRequested) {
+              setStatus(`⏳ Server bận ở lát ${sl.s + 1}, tự nghỉ 10s rồi thử lại sang model kế tiếp...`, "warn");
+              await new Promise((r) => setTimeout(r, 10000));
+              continue;
+            }
+            doneSlices++;
+            logPageError(pageIndex, `Lát ${sl.s + 1}: ${errMsg}`, modelForSlice);
             break;
           }
-
-          latestQuota = resp.quota;
-          if (resp.context_summary) {
-            sliceCtxByIdx.set(sl.s, resp.context_summary);
-            runningCtx = resp.context_summary;
-          }
-
-          for (const b of resp.bubbles || []) {
-            const [ymin, xmin, ymax, xmax] = b.box_2d;
-            const fullYmin = Math.round(((sl.sy + (ymin / 1000) * sl.sh) / h) * 1000);
-            const fullYmax = Math.round(((sl.sy + (ymax / 1000) * sl.sh) / h) * 1000);
-            mergedBubbles.push({
-              ...b,
-              id: `s${sl.s}_${b.id}`,
-              order: mergedBubbles.length + 1,
-              box_2d: [fullYmin, xmin, fullYmax, xmax]
-            });
-          }
-          doneSlices++;
-
-          // Progressive live render so user sees translated bubbles as each slice finishes!
-          if (mergedBubbles.length > 0) {
-            const snapshot = [...mergedBubbles];
-            renderChain = renderChain
-              .then(async () => {
-                await window.CTHRenderer.renderOverlayForPage({
-                  canvas: rec.canvas,
-                  sourceDataUrl: dataUrl,
-                  bubbles: snapshot,
-                  settings: state.settings
-                });
-                syncCanvasPosition(rec);
-              })
-              .catch(() => {});
-          }
-        } catch (sliceErr) {
-          doneSlices++;
-          logPageError(pageIndex, `Lát ${sl.s + 1}: ${sliceErr?.message || sliceErr}`, modelForWorker);
         }
       }
     });
@@ -789,7 +890,7 @@
     const enabledRaw =
       Array.isArray(state.settings.enabledModels) && state.settings.enabledModels.length > 0
         ? state.settings.enabledModels
-        : [state.settings.geminiModel || "gemma-4-31b-it", "gemma-4-26b-a4b-it", "gemini-3.5-flash-lite"];
+        : [state.settings.geminiModel || "gemma-4-26b-a4b-it", "gemma-4-31b-it", "gemini-3.5-flash-lite"];
     const orderRaw =
       Array.isArray(state.settings.modelOrder) && state.settings.modelOrder.length > 0
         ? state.settings.modelOrder
@@ -824,7 +925,11 @@
             const dataUrl = await getPageDataUrl(p.img, p.url);
             const im = await loadImageFromDataUrl(dataUrl);
             const isColor = isColorPage(im);
-            loadedItems[idx] = { p, idx, dataUrl, im, isColor };
+            const aiDataUrl =
+              mode === "long_strip" && im.naturalHeight > 2800 && im.naturalHeight / Math.max(1, im.naturalWidth) > 3.0
+                ? ""
+                : compressForAI(im, 584, 0.58, 824);
+            loadedItems[idx] = { p, idx, dataUrl, im, isColor, aiDataUrl };
           } catch (err) {
             logPageError(idx + 1, `Lỗi tải ảnh: ${err?.message || err}`);
           }
@@ -840,69 +945,26 @@
       stepFetch.pct = 100;
       stepFetch.sec = Math.max(1, Math.round((Date.now() - stepFetch.startAt) / 1000));
 
-      // STEP 3: Check CHAPTER-level cache first (works even for MangaDex blob: URLs!)
+      // STEP 3: Check CHAPTER-level & PAGE-level cache (supports partial resume so reruns ONLY translate missing pages!)
       stepFilter.status = "running";
       stepFilter.startAt = Date.now();
       emitPipeline(pipe, true);
 
       const validLoaded = loadedItems.filter(Boolean);
-      const chapCacheResp = !bypassCache
-        ? await sendBg({ type: "GET_CHAPTER_CACHE", pageUrl: window.location.href }).catch(() => null)
-        : null;
-      const chapEntry = chapCacheResp?.entry || null;
-
-      if (chapEntry && chapEntry.pagesByIndex && Object.keys(chapEntry.pagesByIndex).length > 0) {
-        let restored = 0;
-        for (const it of validLoaded) {
-          const saved = chapEntry.pagesByIndex[String(it.idx)];
-          if (!saved || !Array.isArray(saved.bubbles)) continue;
-          cachedCount++;
-          const rec = ensureCanvasForPage(it.p.img, it.p.url);
-          rec.bubbles = saved.bubbles;
-          rec.context_summary = saved.context_summary || "";
-          rec.sourceDataUrl = it.dataUrl;
-          totalBubbles += rec.bubbles.length;
-          if (rec.bubbles.length > 0) {
-            await window.CTHRenderer.renderOverlayForPage({
-              canvas: rec.canvas,
-              sourceDataUrl: rec.sourceDataUrl,
-              bubbles: rec.bubbles,
-              settings: state.settings
-            });
-            syncCanvasPosition(rec);
-          }
-          restored++;
-        }
-
-        if (restored > 0) {
-          stepFilter.status = "done";
-          stepFilter.pct = 100;
-          stepFilter.detail = `Đã có cache chap (${restored} trang = 0 token)`;
-          stepTrans.status = "done";
-          stepTrans.pct = 100;
-          stepTrans.detail = `Dùng lại ${totalBubbles} vùng chữ (0 token)`;
-          stepRender.status = "done";
-          stepRender.pct = 100;
-          stepRender.detail = `Xong ${restored}/${pages.length} trang`;
-          stepDone.status = "done";
-          stepDone.pct = 100;
-          stepDone.sec = Math.max(1, Math.round((Date.now() - pipe.startedAt) / 1000));
-          stepDone.detail = `Đã nạp từ cache (không dịch lại)`;
-          pipe.active = false;
-          emitPipeline(pipe, true);
-
-          setStatus(
-            `✓ Truyện/chap này đã được dịch trước đó — đã nạp lại ${restored} trang từ cache (0 token). Muốn dịch mới: Hub → Lịch sử → Xóa bản dịch chap.`
-          );
-          return;
-        }
-      }
-
       const bwSamples = validLoaded.slice(0, 4).filter((it) => !it.isColor).length;
       state.chapterIsGrayscale =
         state.settings.skipColorCreditInManga !== false &&
         validLoaded.length >= 3 &&
         bwSamples / Math.min(4, validLoaded.length) >= 0.75;
+
+      const chapCacheResp = !bypassCache
+        ? await sendBg({ type: "GET_CHAPTER_CACHE", pageUrl: window.location.href }).catch(() => null)
+        : null;
+      const chapEntry = chapCacheResp?.entry || null;
+      const savedPagesByIndex =
+        chapEntry && chapEntry.pagesByIndex && typeof chapEntry.pagesByIndex === "object"
+          ? { ...chapEntry.pagesByIndex }
+          : {};
 
       const urlsToCheck = validLoaded.map((it) => it.p.url).filter((u) => u && !u.startsWith("blob:"));
       const cacheResp =
@@ -912,6 +974,7 @@
       const cacheHits = cacheResp?.hits || {};
 
       const contextByPageIdx = new Map();
+      const completedPageIndices = new Set();
       const getForwardPageContext = (targetIdx) => {
         let bestK = -1;
         let bestV = "";
@@ -930,21 +993,42 @@
           skippedCount++;
           continue;
         }
-        if (!bypassCache && cacheHits[it.p.url] && Array.isArray(cacheHits[it.p.url].bubbles)) {
+        const savedChapPage = !bypassCache ? savedPagesByIndex[String(it.idx)] : null;
+        const savedUrlPage = !bypassCache && cacheHits[it.p.url] ? cacheHits[it.p.url] : null;
+        const cachedData =
+          savedChapPage && Array.isArray(savedChapPage.bubbles)
+            ? savedChapPage
+            : savedUrlPage && Array.isArray(savedUrlPage.bubbles)
+              ? savedUrlPage
+              : null;
+
+        if (cachedData) {
           cachedCount++;
+          completedPageIndices.add(it.idx);
           const rec = ensureCanvasForPage(it.p.img, it.p.url);
-          rec.bubbles = cacheHits[it.p.url].bubbles;
-          rec.context_summary = cacheHits[it.p.url].context_summary || "";
-          if (rec.context_summary) contextByPageIdx.set(it.idx, rec.context_summary);
+          rec.bubbles = cachedData.bubbles;
+          rec.context_summary = cachedData.context_summary || "";
+          if (rec.context_summary) {
+            prevContext = rec.context_summary;
+            contextByPageIdx.set(it.idx, rec.context_summary);
+          }
           rec.sourceDataUrl = it.dataUrl;
           totalBubbles += rec.bubbles.length;
           if (rec.bubbles.length > 0) {
-            await window.CTHRenderer.renderOverlayForPage({
+            const renderRes = await window.CTHRenderer.renderOverlayForPage({
               canvas: rec.canvas,
               sourceDataUrl: rec.sourceDataUrl,
               bubbles: rec.bubbles,
               settings: state.settings
             });
+            if (renderRes?.overflowBubbles?.length) {
+              console.info("[CTH][OverflowBubbles]", {
+                pageIndex: it.idx + 1,
+                fromCache: true,
+                count: renderRes.overflowBubbles.length,
+                bubbles: renderRes.overflowBubbles
+              });
+            }
             syncCanvasPosition(rec);
           }
           renderedCount++;
@@ -953,12 +1037,35 @@
         toTranslate.push(it);
       }
 
+      if (toTranslate.length === 0 && cachedCount > 0) {
+        stepFilter.status = "done";
+        stepFilter.pct = 100;
+        stepFilter.detail = `Đã có đủ cache chap (${cachedCount} trang = 0 token)`;
+        stepTrans.status = "done";
+        stepTrans.pct = 100;
+        stepTrans.detail = `Dùng lại ${totalBubbles} vùng chữ (0 token)`;
+        stepRender.status = "done";
+        stepRender.pct = 100;
+        stepRender.detail = `Xong ${renderedCount}/${pages.length} trang`;
+        stepDone.status = "done";
+        stepDone.pct = 100;
+        stepDone.sec = Math.max(1, Math.round((Date.now() - pipe.startedAt) / 1000));
+        stepDone.detail = `Đã nạp từ cache (không dịch lại)`;
+        pipe.active = false;
+        emitPipeline(pipe, true);
+
+        setStatus(
+          `✓ Truyện/chap này đã được dịch đủ ${cachedCount} trang — đã nạp từ cache (0 token). Muốn dịch mới: Hub → Lịch sử → Xóa bản dịch chap.`
+        );
+        return;
+      }
+
       stepFilter.status = "done";
       stepFilter.pct = 100;
       stepFilter.sec = Math.max(1, Math.round((Date.now() - stepFilter.startAt) / 1000));
       stepFilter.detail = `Cần dịch ${toTranslate.length} • Cache ${cachedCount} • Bỏ trang màu ${skippedCount}`;
 
-      // STEP 4 & 5: Translate in parallel across 4 capacity-weighted workers over top-3 primary models!
+      // STEP 4 & 5: 3 parallel workers pinned 1-to-1 to the 3 primary models (work-stealing + viewport-first!)
       stepTrans.status = toTranslate.length ? "running" : "done";
       stepTrans.startAt = Date.now();
       stepTrans.detail = `Đã dịch ${totalBubbles} vùng chữ`;
@@ -968,155 +1075,205 @@
       emitPipeline(pipe, true);
 
       let translatedCount = 0;
-      let dispatchStep = 0;
-      const transQueue = [...toTranslate];
-      const workerSlots = buildWeightedWorkerSlots(workerModels);
+      // Rotate queue so the currently visible page is translated first
+      let transQueue = [...toTranslate];
+      const visPage = window.CTHScanner.findVisiblePage(pages);
+      if (visPage) {
+        const visPos = toTranslate.findIndex(
+          (it) => it.p.img === visPage.img || (visPage.url && it.p.url === visPage.url)
+        );
+        if (visPos > 0) {
+          transQueue = [...toTranslate.slice(visPos), ...toTranslate.slice(0, visPos)];
+        }
+      }
 
-      const concurrency = Math.min(4, Math.max(1, workerSlots.length), toTranslate.length);
+      // Put fastest primary (flash-lite) at Worker 0 so the visible page finishes in ~3-4s, followed by Gemma 4 models
+      const rawSlots = workerModels.length
+        ? workerModels.slice(0, 3)
+        : ["gemma-4-26b-a4b-it", "gemma-4-31b-it", "gemini-3.5-flash-lite"];
+      const workerSlots = [
+        ...rawSlots.filter((m) => m.includes("flash-lite")),
+        ...rawSlots.filter((m) => !m.includes("flash-lite"))
+      ].slice(0, 3);
+      const concurrency = Math.min(3, Math.max(1, workerSlots.length), transQueue.length);
+
       const transWorkers = Array.from({ length: concurrency }, async (_, workerIdx) => {
         if (workerIdx > 0) {
-          // Light stagger so 4 workers don't fire on the exact same millisecond
-          await new Promise((r) => setTimeout(r, workerIdx * 180));
+          await new Promise((r) => setTimeout(r, workerIdx * 350));
         }
+        const pinnedModel = workerSlots[workerIdx];
+
         while (transQueue.length > 0 && !state.cancelRequested && !limitHit) {
           const it = transQueue.shift();
-          const preferredModel = resolveWorkerModel(workerSlots, workerIdx, dispatchStep++, workerModels);
-          const forwardContext = getForwardPageContext(it.idx);
+          if (!it) break;
+          const forwardContext = getForwardPageContext(it.idx) || prevContext;
           const p = it.p;
           const rec = ensureCanvasForPage(p.img, p.url);
-          setPageBadge(rec, `Đang dịch (${preferredModel.replace("gemini-", "")})...`);
+          let pageCompleted = false;
 
-          try {
-            let resp;
-            if (mode === "long_strip") {
-              resp = await translateTallLongStripImage({
-                p,
-                rec,
-                pageIndex: it.idx + 1,
-                totalPages: pages.length,
-                prevContext: forwardContext,
-                bypassCache,
-                preferredModel,
-                preloadedDataUrl: it.dataUrl,
-                workerModels
-              });
-            } else {
-              const aiDataUrl = compressForAI(it.im, 584, 0.58, 824);
-              const r = await sendBg({
-                type: "TRANSLATE_PAGE",
-                imageUrl: p.url.startsWith("blob:") ? "" : p.url,
-                inlineDataUrl: aiDataUrl,
-                pageTitle: document.title,
-                pageUrl: window.location.href,
-                pageIndex: it.idx + 1,
-                totalPages: pages.length,
-                prevContext: forwardContext,
-                bypassCache,
-                preferredModel
-              });
-              resp = { ...r, imageDataUrl: it.dataUrl };
-            }
+          for (let pageAttempt = 0; pageAttempt < 2 && !pageCompleted && !state.cancelRequested && !limitHit; pageAttempt++) {
+            const preferredModel =
+              pageAttempt === 0 ? pinnedModel : workerSlots[(workerIdx + 1) % workerSlots.length];
+            setPageBadge(rec, `Đang dịch (${preferredModel.replace("gemini-", "")})...`);
 
-            if (resp.limitReached) {
-              setPageBadge(rec, "");
-              limitHit = true;
-              const q = resp.quota;
-              const usedRpd = Number(q.usedRequests || 0).toLocaleString("vi-VN");
-              const limRpd = Number(q.dailyRpdLimit || 0).toLocaleString("vi-VN");
-              const usedTok = Number(q.usedTokens || 0).toLocaleString("vi-VN");
-              setStatus(`⛔ Đã hết hạn mức RPD hôm nay (${usedRpd}/${limRpd} lượt • ${usedTok} tok) — đã dừng.`, "error");
-              if (!stopNoticeShown) {
-                stopNoticeShown = true;
-                await showStopNoticeModal({
-                  title: "⛔ Đã hết hạn mức hôm nay (đã dừng dịch)",
-                  message:
-                    `Bạn đã dùng ${usedRpd}/${limRpd} lượt RPD (${usedTok} token) trong chu kỳ PT hôm nay.\n` +
-                    `Đã dịch xong ${renderedCount}/${pages.length} trang. Bạn có thể chuyển sang tài khoản Google khác trong tab AI & Hạn mức hoặc chờ reset lúc ${q.resetHourLocal || "15:00"} giờ VN.`,
-                  level: "error",
-                  confirmStop: false
+            try {
+              let resp;
+              if (mode === "long_strip") {
+                resp = await translateTallLongStripImage({
+                  p,
+                  rec,
+                  pageIndex: it.idx + 1,
+                  totalPages: pages.length,
+                  prevContext: forwardContext,
+                  bypassCache,
+                  preferredModel,
+                  preloadedDataUrl: it.dataUrl,
+                  workerModels: workerSlots
                 });
+              } else {
+                const aiDataUrl = it.aiDataUrl || compressForAI(it.im, 584, 0.58, 824);
+                const r = await sendBg({
+                  type: "TRANSLATE_PAGE",
+                  imageUrl: p.url.startsWith("blob:") ? "" : p.url,
+                  inlineDataUrl: aiDataUrl,
+                  pageTitle: document.title,
+                  pageUrl: window.location.href,
+                  pageIndex: it.idx + 1,
+                  totalPages: pages.length,
+                  prevContext: forwardContext,
+                  bypassCache,
+                  preferredModel
+                });
+                resp = { ...r, imageDataUrl: it.dataUrl };
               }
-              break;
-            }
 
-            state.quota = resp.quota;
-            if (resp.context_summary) {
-              prevContext = resp.context_summary;
-              contextByPageIdx.set(it.idx, resp.context_summary);
-            }
-            rec.bubbles = resp.bubbles || [];
-            rec.context_summary = resp.context_summary || forwardContext || prevContext;
-            rec.sourceDataUrl = resp.imageDataUrl || it.dataUrl;
-            totalBubbles += rec.bubbles.length;
-            translatedCount++;
-
-            stepTrans.detail = `Đã dịch ${totalBubbles} vùng chữ (${translatedCount}/${toTranslate.length} trang)`;
-            stepTrans.pct = toTranslate.length ? Math.round((translatedCount / toTranslate.length) * 100) : 100;
-            stepTrans.sec = Math.max(1, Math.round((Date.now() - stepTrans.startAt) / 1000));
-
-            if (rec.sourceDataUrl && rec.bubbles.length > 0) {
-              await window.CTHRenderer.renderOverlayForPage({
-                canvas: rec.canvas,
-                sourceDataUrl: rec.sourceDataUrl,
-                bubbles: rec.bubbles,
-                settings: state.settings
-              });
-              syncCanvasPosition(rec);
-            } else {
-              const ctx = rec.canvas.getContext("2d");
-              ctx.clearRect(0, 0, rec.canvas.width, rec.canvas.height);
-            }
-            renderedCount++;
-            stepRender.detail = `Xong ${renderedCount}/${pages.length} trang`;
-            stepRender.pct = Math.round((renderedCount / pages.length) * 100);
-            stepRender.sec = Math.max(1, Math.round((Date.now() - stepRender.startAt) / 1000));
-            setPageBadge(rec, "");
-            setStatus(`⚡ Song song ${concurrency} luồng: ${renderedCount}/${pages.length} trang • ${totalBubbles} vùng chữ...`);
-            emitPipeline(pipe);
-
-            if (!resp.fromCache && state.quota?.isWarning && !warned80) {
-              warned80 = true;
-              const usedRpd = Number(state.quota.usedRequests || 0).toLocaleString("vi-VN");
-              const limRpd = Number(state.quota.dailyRpdLimit || 0).toLocaleString("vi-VN");
-              const pct = state.quota.percent || 80;
-              setStatus(`⚠ Sắp hết hạn mức RPD (${usedRpd}/${limRpd} lượt — ${pct}%).`, "warn");
-              const shouldStop = await showStopNoticeModal({
-                title: `⚠ Sắp hết hạn mức (${pct}%)`,
-                message:
-                  `Bạn đã dùng ${usedRpd}/${limRpd} lượt RPD hôm nay (${Number(state.quota.usedTokens || 0).toLocaleString("vi-VN")} token).\n` +
-                  `Đã dịch xong ${renderedCount}/${pages.length} trang. Bạn muốn dừng lại ngay hay tiếp tục dịch các trang còn lại?`,
-                level: "warn",
-                confirmStop: true
-              });
-              if (shouldStop) {
+              if (resp.limitReached) {
+                setPageBadge(rec, "");
                 limitHit = true;
-                setStatus(`⏸ Đã dừng theo lựa chọn của bạn (${renderedCount}/${pages.length} trang).`, "warn");
+                const q = resp.quota;
+                const usedRpd = Number(q.usedRequests || 0).toLocaleString("vi-VN");
+                const limRpd = Number(q.dailyRpdLimit || 0).toLocaleString("vi-VN");
+                const usedTok = Number(q.usedTokens || 0).toLocaleString("vi-VN");
+                setStatus(`⛔ Đã hết hạn mức RPD hôm nay (${usedRpd}/${limRpd} lượt • ${usedTok} tok) — đã dừng.`, "error");
+                if (!stopNoticeShown) {
+                  stopNoticeShown = true;
+                  await showStopNoticeModal({
+                    title: "⛔ Đã hết hạn mức hôm nay (đã dừng dịch)",
+                    message:
+                      `Bạn đã dùng ${usedRpd}/${limRpd} lượt RPD (${usedTok} token) trong chu kỳ PT hôm nay.\n` +
+                      `Đã dịch xong ${renderedCount}/${pages.length} trang. Bạn có thể chuyển sang tài khoản Google khác trong tab AI & Hạn mức hoặc chờ reset lúc ${q.resetHourLocal || "15:00"} giờ VN.`,
+                    level: "error",
+                    confirmStop: false
+                  });
+                }
                 break;
               }
-            }
-          } catch (pageErr) {
-            const errMsg = pageErr?.message || String(pageErr);
-            logPageError(it.idx + 1, errMsg, preferredModel);
-            setPageBadge(rec, "Bỏ qua trang lỗi");
-            console.warn("[CTH] Bỏ qua trang lỗi:", it.idx + 1, pageErr);
-            const isOverloadOrLimit =
-              Boolean(pageErr?.quotaExceeded) || /quá tải|503|429|chạm giới hạn|hết lượt/i.test(errMsg);
-            if (isOverloadOrLimit) {
-              limitHit = true;
-              setStatus(`⏳ Đã tạm dừng: ${errMsg}`, "warn");
-              if (!stopNoticeShown) {
-                stopNoticeShown = true;
-                const is503 = /quá tải|503/i.test(errMsg);
-                await showStopNoticeModal({
-                  title: is503
-                    ? "⏳ Server AI đang quá tải (503) — Đã dừng lại"
-                    : "⏳ Đã chạm giới hạn / hết lượt tạm thời — Đã dừng lại",
-                  message:
-                    `${errMsg}\n\n` +
-                    `Đã lưu xong ${renderedCount}/${pages.length} trang đã dịch. Hãy đợi khoảng 1 phút rồi bấm dịch tiếp để tránh gửi lỗi liên tục.`,
-                  level: "warn",
-                  confirmStop: false
+
+              state.quota = resp.quota;
+              if (resp.context_summary) {
+                prevContext = resp.context_summary;
+                contextByPageIdx.set(it.idx, resp.context_summary);
+              }
+              rec.bubbles = resp.bubbles || [];
+              rec.context_summary = resp.context_summary || forwardContext || prevContext;
+              rec.sourceDataUrl = resp.imageDataUrl || it.dataUrl;
+              completedPageIndices.add(it.idx);
+              totalBubbles += rec.bubbles.length;
+              translatedCount++;
+              pageCompleted = true;
+
+              stepTrans.detail = `Đã dịch ${totalBubbles} vùng chữ (${translatedCount}/${toTranslate.length} trang mới)`;
+              stepTrans.pct = toTranslate.length ? Math.round((translatedCount / toTranslate.length) * 100) : 100;
+              stepTrans.sec = Math.max(1, Math.round((Date.now() - stepTrans.startAt) / 1000));
+
+              if (rec.sourceDataUrl && rec.bubbles.length > 0) {
+                const renderRes = await window.CTHRenderer.renderOverlayForPage({
+                  canvas: rec.canvas,
+                  sourceDataUrl: rec.sourceDataUrl,
+                  bubbles: rec.bubbles,
+                  settings: state.settings
                 });
+                if (renderRes?.overflowBubbles?.length) {
+                  console.info("[CTH][OverflowBubbles]", {
+                    pageIndex: it.idx + 1,
+                    usedModel: resp.usedModel || preferredModel,
+                    count: renderRes.overflowBubbles.length,
+                    bubbles: renderRes.overflowBubbles
+                  });
+                }
+                syncCanvasPosition(rec);
+              } else {
+                const ctx = rec.canvas.getContext("2d");
+                ctx.clearRect(0, 0, rec.canvas.width, rec.canvas.height);
+              }
+              renderedCount++;
+              stepRender.detail = `Xong ${renderedCount}/${pages.length} trang`;
+              stepRender.pct = Math.round((renderedCount / pages.length) * 100);
+              stepRender.sec = Math.max(1, Math.round((Date.now() - stepRender.startAt) / 1000));
+              setPageBadge(rec, "");
+              setStatus(`⚡ ${concurrency} luồng riêng (3 AI chính): ${renderedCount}/${pages.length} trang • ${totalBubbles} vùng chữ...`);
+              emitPipeline(pipe);
+
+              if (!resp.fromCache && state.quota?.isWarning && !warned80) {
+                warned80 = true;
+                const usedRpd = Number(state.quota.usedRequests || 0).toLocaleString("vi-VN");
+                const limRpd = Number(state.quota.dailyRpdLimit || 0).toLocaleString("vi-VN");
+                const pct = state.quota.percent || 80;
+                setStatus(`⚠ Sắp hết hạn mức RPD (${usedRpd}/${limRpd} lượt — ${pct}%).`, "warn");
+                const shouldStop = await showStopNoticeModal({
+                  title: `⚠ Sắp hết hạn mức (${pct}%)`,
+                  message:
+                    `Bạn đã dùng ${usedRpd}/${limRpd} lượt RPD hôm nay (${Number(state.quota.usedTokens || 0).toLocaleString("vi-VN")} token).\n` +
+                    `Đã dịch xong ${renderedCount}/${pages.length} trang. Bạn muốn dừng lại ngay hay tiếp tục dịch các trang còn lại?`,
+                  level: "warn",
+                  confirmStop: true
+                });
+                if (shouldStop) {
+                  limitHit = true;
+                  setStatus(`⏸ Đã dừng theo lựa chọn của bạn (${renderedCount}/${pages.length} trang).`, "warn");
+                  break;
+                }
+              }
+            } catch (pageErr) {
+              const errMsg = pageErr?.message || String(pageErr);
+              const isFatalConfig = /API Key không hợp lệ|Khu vực mạng không được/i.test(errMsg);
+              const isOverloadOrLimit =
+                Boolean(pageErr?.quotaExceeded) || /quá tải|503|429|chạm giới hạn|hết lượt/i.test(errMsg);
+              const isTransientRetryable =
+                !isFatalConfig &&
+                isOverloadOrLimit &&
+                !/hết hạn mức token\/RPD hôm nay|NGÀY/i.test(errMsg);
+
+              if (pageAttempt === 0 && isTransientRetryable && !state.cancelRequested) {
+                setPageBadge(rec, "⏳ Đợi 10s thử lại...");
+                setStatus(`⏳ Server AI đang bận ở trang ${it.idx + 1}, tự nghỉ 10s rồi thử lại bằng model kế tiếp...`, "warn");
+                await new Promise((r) => setTimeout(r, 10000));
+                continue;
+              }
+
+              logPageError(it.idx + 1, errMsg, preferredModel);
+              setPageBadge(rec, "Bỏ qua trang lỗi");
+              console.warn("[CTH] Bỏ qua trang lỗi:", it.idx + 1, pageErr);
+              if (isOverloadOrLimit || isFatalConfig) {
+                limitHit = true;
+                setStatus(`⏳ Đã tạm dừng: ${errMsg}`, "warn");
+                if (!stopNoticeShown) {
+                  stopNoticeShown = true;
+                  const is503 = /quá tải|503/i.test(errMsg);
+                  await showStopNoticeModal({
+                    title: isFatalConfig
+                      ? "⛔ Lỗi cấu hình API Key / Khu vực — Đã dừng lại"
+                      : is503
+                        ? "⏳ Server AI đang quá tải (503) — Đã dừng lại"
+                        : "⏳ Đã chạm giới hạn / hết lượt tạm thời — Đã dừng lại",
+                    message:
+                      `${errMsg}\n\n` +
+                      `Đã lưu cache ${renderedCount}/${pages.length} trang đã dịch — khi bấm dịch lại sẽ tự bỏ qua các trang này và chỉ dịch phần còn thiếu.`,
+                    level: isFatalConfig ? "error" : "warn",
+                    confirmStop: false
+                  });
+                }
+                break;
               }
               break;
             }
@@ -1126,28 +1283,27 @@
 
       await Promise.all(transWorkers);
 
-      // Save full chapter cache by page index (so MangaDex blob: pages ALSO hit cache with 0 token!)
-      if (!limitHit) {
-        const pagesByIndex = {};
-        for (const it of validLoaded) {
-          const rec = state.pageRecords.get(it.p.img);
-          if (rec && Array.isArray(rec.bubbles) && rec.bubbles.length > 0) {
-            pagesByIndex[String(it.idx)] = {
-              bubbles: rec.bubbles,
-              context_summary: rec.context_summary || ""
-            };
-          }
+      // Always persist partial or full chapter cache by page index (so reruns resume cleanly even on MangaDex blob: URLs!)
+      const pagesByIndex = { ...savedPagesByIndex };
+      for (const it of validLoaded) {
+        if (!completedPageIndices.has(it.idx)) continue;
+        const rec = state.pageRecords.get(it.p.img);
+        if (rec && Array.isArray(rec.bubbles)) {
+          pagesByIndex[String(it.idx)] = {
+            bubbles: rec.bubbles,
+            context_summary: rec.context_summary || ""
+          };
         }
-        if (Object.keys(pagesByIndex).length > 0) {
-          await sendBg({
-            type: "SAVE_CHAPTER_CACHE",
-            pageUrl: window.location.href,
-            title: document.title,
-            pagesByIndex,
-            totalPages: pages.length,
-            totalBubbles
-          }).catch(() => {});
-        }
+      }
+      if (Object.keys(pagesByIndex).length > 0) {
+        await sendBg({
+          type: "SAVE_CHAPTER_CACHE",
+          pageUrl: window.location.href,
+          title: document.title,
+          pagesByIndex,
+          totalPages: pages.length,
+          totalBubbles
+        }).catch(() => {});
       }
 
       stepTrans.status = limitHit ? "error" : "done";
@@ -1484,7 +1640,7 @@
       state.settings.readingOrder || "RTL"
     );
     for (const p of pages) {
-      const r = p.img.getBoundingClientRect();
+      const r = getRenderedImageRect(p.img);
       if (cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom) {
         return p;
       }
@@ -1499,7 +1655,7 @@
       return;
     }
 
-    const r = page.img.getBoundingClientRect();
+    const r = getRenderedImageRect(page.img);
     const rx1 = Math.max(r.left, clientRect.left);
     const ry1 = Math.max(r.top, clientRect.top);
     const rx2 = Math.min(r.right, clientRect.right);

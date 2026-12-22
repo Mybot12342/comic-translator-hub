@@ -144,22 +144,24 @@ const COMIC_PRONOUN_ANCHORS = {
 function buildAutoScanPrompt({ comicType, genre, readingOrder, sourceLang, glossary, prevContext, pageIndex, totalPages }) {
   const glossaryLines = (glossary || [])
     .filter((g) => g.source && g.target)
-    .slice(-8)
+    .slice(-30)
     .map((g) => `${g.source}=${g.target}`)
     .join(",");
 
   const typeKey = comicType || "manga";
   const pronounHint = COMIC_PRONOUN_ANCHORS[typeKey] || COMIC_PRONOUN_ANCHORS.manga;
-  const shortCtx = String(prevContext || "").slice(0, 75);
+  const shortCtx = String(prevContext || "").slice(0, 220);
   const orderLabel = readingOrder === "RTL" ? "R→L" : "L→R";
 
-  // Compact high-accuracy prompt: locks pronouns/meaning while cutting input & summary output tokens
-  return `Dịch thoại ${typeKey} (${genre}, ${sourceLang}, đọc ${orderLabel}, p${pageIndex}/${totalPages}) sang TIẾNG VIỆT sát nghĩa, tự nhiên (${pronounHint}; cấm giữ chữ gốc).
-Bối cảnh:${shortCtx || "đầu"}. Tên:${glossaryLines || "nhất quán"}.
-Dịch thoại, suy nghĩ, chiêu thức, dẫn truyện. Bỏ SFX (boom,clank,ドン,んっ,두근...), watermark, credit/Ko-fi.
-r=[ymin,xmin,ymax,xmax] (0..1000) ôm đúng chữ trong bong bóng; khung nối 2 nhánh (Z/L/2 bầu dính nhau) BẮT BUỘC tách 2 phần tử riêng theo chiều đọc ${orderLabel}.
+  return `Dịch thoại ${typeKey} (${genre}, ${sourceLang}, đọc ${orderLabel}, p${pageIndex}/${totalPages}) sang TIẾNG VIỆT sát nghĩa, súc tích đúng nhịp thoại manga (${pronounHint}; cấm giữ chữ gốc).
+Bối cảnh:${shortCtx || "đầu"}. Từ điển tên:${glossaryLines || "nhất quán"}.
+Nối liền từ bị gạch nối ngắt dòng (vd SUBTE-RRÁNEOS→SUBTERRÁNEOS, DEVO-RAHOMBRES→DEVORAHOMBRES) trước khi dịch.
+Nếu lời thoại chính là tiếng Anh/Latinh, chỉ dịch thoại và dẫn truyện tiếng Anh/Latinh; BỎ QUA tiêu đề tiếng Nhật, số chương tiếng Nhật, tên tác giả/credits, banner quảng cáo tập mới (話, 巻, 発売, 原作, 漫画, キャラクター原案, Manga:, Story:, Art:).
+Bỏ qua bóng chỉ có dấu câu (..., !?, ?, !), SFX (boom,clank,ドン,んっ,두근...), watermark, credit/Ko-fi.
+r=[ymin,xmin,ymax,xmax] (0..1000) bao trọn TOÀN BỘ LÒNG TRẮNG bên trong từng bong bóng thoại (từ mép viền đen này sang mép viền đen kia, không chỉ ôm dòng chữ).
+Mỗi bong bóng trắng tách biệt = 1 phần tử riêng trong "b"; TUYỆT ĐỐI không gộp 2 bong bóng sát nhau thành 1 câu dịch. Khung nối 2 nhánh (Z/L/2 bầu dính nhau) BẮT BUỘC tách 2 phần tử riêng theo chiều đọc ${orderLabel}.
 s:d(thoại)|a(hét)|k(chiêu)|n(dẫn). g:s(bong bóng trắng kín)|o(chữ suy nghĩ/dẫn trên nền tối KHÔNG viền kín)|n(khung vuông).
-JSON duy nhất (dùng ' trong câu): {"b":[{"r":[y1,x1,y2,x2],"s":"d","g":"s","t":"..."}],"c":"tên+xưng hô ≤10 từ"}`;
+JSON duy nhất (dùng ' trong câu; "u" chỉ ghi khi có tên riêng mới): {"b":[{"r":[y1,x1,y2,x2],"s":"d","g":"s","t":"..."}],"c":"tên+diễn biến ≤15 từ","u":[["TênGốc","TênViệt"]]}`;
 }
 
 const STYLE_SHORT_MAP = { d: "dialogue", a: "action", k: "skill", n: "narration" };
@@ -274,10 +276,29 @@ export async function translateComicImage({
     };
   }
 
+  const rawGlossary = Array.isArray(parsed.u)
+    ? parsed.u
+        .map((pair) =>
+          Array.isArray(pair) && pair.length >= 2
+            ? { source: String(pair[0] || "").trim(), target: String(pair[1] || "").trim() }
+            : pair && typeof pair === "object" && pair.source && pair.target
+              ? { source: String(pair.source).trim(), target: String(pair.target).trim() }
+              : null
+        )
+        .filter((g) => g && g.source && g.target)
+    : Array.isArray(parsed.glossary_updates)
+      ? parsed.glossary_updates
+      : [];
+
+  const finalBubbles = normalizeBubbles(parsed.b || parsed.bubbles).filter(
+    (b) => !/^[\s.…!?؟¡¿,\-~—–·•]+$/.test(String(b.text_vi || ""))
+  );
+  console.debug("[CTH] Page", pageIndex, "model:", result.usedModel || "", "bubbles:", finalBubbles);
+
   return {
-    bubbles: normalizeBubbles(parsed.b || parsed.bubbles),
+    bubbles: finalBubbles,
     context_summary: String(parsed.c ?? parsed.context_summary ?? prevContext ?? "").trim(),
-    glossary_updates: Array.isArray(parsed.glossary_updates) ? parsed.glossary_updates : [],
+    glossary_updates: rawGlossary,
     tokensUsed: result.tokensUsed || 0,
     usageMeta: result.usageMeta || { totalTokens: result.tokensUsed || 0, promptTokens: 0, candidatesTokens: 0, thoughtsTokens: 0, requests: 1 },
     usedModel: result.usedModel || ""
@@ -285,8 +306,8 @@ export async function translateComicImage({
 }
 
 const FREE_MODEL_POOL = [
-  "gemma-4-31b-it",
   "gemma-4-26b-a4b-it",
+  "gemma-4-31b-it",
   "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
   "gemini-helium",
@@ -324,7 +345,8 @@ function buildModelChain(settings, preferredModel = "", exhaustedModels = new Se
       ? settings.modelOrder
       : enabledList;
 
-  // Ordered enabled models: top 3 are primary, the rest are fallback
+  // Ordered enabled models: #1–#3 are PRIMARY (+ gemini-3.1-flash-lite 500-RPD safety net if enabled);
+  // 20-RPD models (Helium, Hydrogen, 3.x Flash) are strictly last-resort when ALL high-quota models are exhausted.
   const orderedEnabled = [];
   const enabledSet = new Set(enabledList);
   for (const m of orderList) {
@@ -334,41 +356,49 @@ function buildModelChain(settings, preferredModel = "", exhaustedModels = new Se
     if (m && !orderedEnabled.includes(m)) orderedEnabled.push(m);
   }
 
-  const primary = (preferredModel || orderedEnabled[0] || settings.geminiModel || FREE_MODEL_POOL[0]).trim();
-  const rawFallbacks = String(settings.geminiFallbackModel || "")
-    .split(/[,;\n]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const top3 = orderedEnabled.slice(0, 3);
+  const highQuotaTier = [...top3];
+  if (enabledSet.has("gemini-3.1-flash-lite") && !highQuotaTier.includes("gemini-3.1-flash-lite")) {
+    highQuotaTier.push("gemini-3.1-flash-lite");
+  }
+  const highQuotaSet = new Set(highQuotaTier);
+  const lowQuotaFallbackTier = orderedEnabled.filter((m) => !highQuotaSet.has(m));
+  const preferred = (preferredModel || top3[0] || settings.geminiModel || "").trim();
 
   const seen = new Set();
-  const chain = [];
-  // Priority 1: preferredModel (if enabled), then orderedEnabled (ignoring stale legacy fallback names not in enabledSet)
-  for (const m of [primary, ...orderedEnabled, ...rawFallbacks.filter((fb) => enabledSet.has(fb))]) {
-    if (!m || seen.has(m) || exhaustedModels.has(m)) continue;
+  const addUnique = (target, m) => {
+    if (!m || seen.has(m) || exhaustedModels.has(m)) return;
     seen.add(m);
-    chain.push(m);
+    target.push(m);
+  };
+
+  const primaryChain = [];
+  if (preferred && highQuotaSet.has(preferred)) addUnique(primaryChain, preferred);
+  for (const m of highQuotaTier) addUnique(primaryChain, m);
+
+  if (primaryChain.length > 0) {
+    return primaryChain;
   }
-  // Priority 2: remaining free pool models (only if not exhausted) as last-resort safety fallback
-  for (const m of FREE_MODEL_POOL) {
-    if (!m || seen.has(m) || exhaustedModels.has(m)) continue;
-    seen.add(m);
-    chain.push(m);
-  }
-  return chain;
+
+  // Only spill into 20-RPD fallback models when ALL high-quota models (top 3 + 3.1-flash-lite) are daily-exhausted
+  const fallbackChain = [];
+  if (preferred && !highQuotaSet.has(preferred) && enabledSet.has(preferred)) addUnique(fallbackChain, preferred);
+  for (const m of lowQuotaFallbackTier) addUnique(fallbackChain, m);
+  return fallbackChain;
 }
 
 function getModelRpmCap(model) {
-  // Tuned for MINIMAL thinking (~450 tok/page -> fits ~28 req/min inside Gemma 4's 16K TPM & 30 RPM)
-  if (/^gemma-4-/i.test(model)) return 24; // AI Studio cap: 30 RPM
-  if (model.includes("flash-lite")) return 12; // AI Studio cap: 15 RPM
-  return 3; // AI Studio cap: 5 RPM
+  // Safe steady caps to prevent 429 TPM (16K on Gemma 4) & RPM bursts across 40-chapter/day runs
+  if (/^gemma-4-/i.test(model)) return 10; // AI Studio cap: 30 RPM, 16K TPM
+  if (model.includes("flash-lite")) return 12; // AI Studio cap: 15 RPM, 250K TPM
+  return 4; // AI Studio cap: 5 RPM
 }
 
 function getModelMinGapMs(model) {
-  // Snappy spacing between requests to the SAME model (40% faster while still preventing burst 429/503)
-  if (/^gemma-4-/i.test(model)) return 1050;
-  if (model.includes("flash-lite")) return 2500;
-  return 8500;
+  // Lowered Gemma 4 min-gap to 3.5s (vs Flash Lite 4.3s) so 14.4K-RPD Gemma 4 carries ~65% of load while staying safe from 429/503
+  if (/^gemma-4-/i.test(model)) return 3500;
+  if (model.includes("flash-lite")) return 4300;
+  return 12500;
 }
 
 async function paceModelRequest(apiKey, model) {
@@ -410,10 +440,21 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function parseRetrySeconds(rawText) {
+function parseRetrySeconds(rawText, retryAfterHeader = "") {
+  const hdr = String(retryAfterHeader || "").trim();
+  if (hdr) {
+    if (/^\d+(?:\.\d+)?$/.test(hdr)) {
+      return Math.min(3600, Math.max(10, Math.ceil(parseFloat(hdr)) + 1));
+    }
+    const parsedDate = Date.parse(hdr);
+    if (Number.isFinite(parsedDate)) {
+      const diffSec = Math.ceil((parsedDate - Date.now()) / 1000);
+      if (diffSec > 0) return Math.min(3600, Math.max(10, diffSec + 1));
+    }
+  }
   const m =
     String(rawText || "").match(/retry\s+in\s+(\d+(?:\.\d+)?)s/i) ||
-    String(rawText || "").match(/"retryDelay"\s*:\s*"(\d+)s"/i);
+    String(rawText || "").match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
   if (m) {
     return Math.min(3600, Math.max(15, Math.ceil(parseFloat(m[1])) + 2));
   }
@@ -469,20 +510,25 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
         _modelCooldownUntil.set(rk, Date.now() + 300 * 1000);
         continue;
       }
+      if (err?.isSafetyBlocked) {
+        // Content itself was blocked by Google safety filter; rotating across 9 models wastes RPD
+        throw err;
+      }
       if (err?.isEmptyOrBadJson) {
-        // Model returned empty content (e.g. MAX_TOKENS eaten by thinking) or invalid JSON -> try next model in chain!
+        // Model returned empty content or malformed JSON -> try next model in chain!
         continue;
       }
       if (err?.isOverloaded) {
-        // Rotate immediately on 503 / timeout / network blip; keep cooldown <= 14s so Pass 2 can safely recover when few models remain
-        _modelCooldownUntil.set(rk, Date.now() + (err?.isTimeout ? 14000 : 12000));
+        // Rotate on 503/500/timeout with 14–19s jittered cooldown so Pass 2 doesn't immediately hammer the same model
+        const backoffMs = (err?.isTimeout ? 15000 : 14000) + Math.floor(Math.random() * 5000);
+        _modelCooldownUntil.set(rk, Date.now() + backoffMs);
         continue;
       }
       throw err;
     }
   }
 
-  // Pass 2: safely try up to 2 soonest-recovering models (<=22s, under MV3 idle cutoff) with jitter & full try/catch
+  // Pass 2: safely try up to 2 soonest-recovering models (<=22s, under MV3 idle cutoff) with backoff + jitter
   const sortedByCooldown = [...chain].sort(
     (a, b) =>
       (_modelCooldownUntil.get(modelRateKey(apiKey, a)) || 0) -
@@ -493,21 +539,24 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     const until = _modelCooldownUntil.get(rk) || 0;
     const waitMs = until - Date.now();
     if (waitMs > 22000) break;
-    const jitter = 800 + Math.floor(Math.random() * 1200);
-    await sleep(Math.min(22000, Math.max(1500, waitMs + jitter)));
+    const jitter = 1200 + Math.floor(Math.random() * 1800);
+    await sleep(Math.min(22000, Math.max(2000, waitMs + jitter)));
     try {
       await paceModelRequest(apiKey, cand);
       recordModelRequest(apiKey, cand);
       return await callGeminiSingle(apiKey, cand, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt);
     } catch (retryErr) {
       lastError = retryErr;
+      if (retryErr?.isSafetyBlocked) {
+        throw retryErr;
+      }
       if (retryErr instanceof QuotaExceededError) {
         _modelCooldownUntil.set(rk, Date.now() + (retryErr.retrySeconds || 65) * 1000);
         if (retryErr.isDailyQuota) {
           dailyExhausted.push({ model: cand, reason: retryErr.dailyReason || "Chạm RPD Google AI Studio" });
         }
       } else {
-        _modelCooldownUntil.set(rk, Date.now() + 35000);
+        _modelCooldownUntil.set(rk, Date.now() + 30000 + Math.floor(Math.random() * 6000));
       }
     }
   }
@@ -523,8 +572,8 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
   throw finalErr;
 }
 
-// Per-model learned capabilities (persisted across MV3 SW restarts to prevent repeat 400 errors!)
-const CAPS_CACHE_VERSION = 2;
+// Per-model learned capabilities (persisted across MV3 SW restarts; v3 purges poisoned v1/v2 cache)
+const CAPS_CACHE_VERSION = 3;
 const _modelThinkingMode = new Map();
 const _noMediaResModels = new Set();
 const _noJsonMimeModels = new Set();
@@ -575,7 +624,17 @@ function persistModelCapabilities() {
   }
 }
 
-async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble = false, onRawUsage = null, onRequestAttempt = null) {
+async function callGeminiSingle(
+  apiKey,
+  model,
+  prompt,
+  mimeType,
+  base64Data,
+  singleBubble = false,
+  onRawUsage = null,
+  onRequestAttempt = null,
+  retriedCaps = new Set()
+) {
   if (!base64Data || typeof base64Data !== "string") {
     throw new TranslationError("Dữ liệu ảnh trống, bỏ qua để tránh lỗi 400.");
   }
@@ -584,15 +643,14 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
 
   const isGemma = /^gemma-/i.test(model);
   // Both Gemma 4 and Gemini 3+ support thinkingLevel: "MINIMAL" (0 thought tokens, 2-3x faster!).
-  // Gemma 4 defaults to slow HIGH thinking if thinkingConfig is omitted, and rejects thinkingBudget with 400.
   const thinkMode = _modelThinkingMode.get(model) || "level_minimal";
   const useMediaRes = !isGemma && !_noMediaResModels.has(model);
   const useJsonMime = !_noJsonMimeModels.has(model);
 
   const generationConfig = {
     temperature: 0.2,
-    // With 0 thought tokens under MINIMAL, compact output cap finishes fast without truncating JSON
-    maxOutputTokens: singleBubble ? 280 : (thinkMode === "none" && isGemma ? 1500 : 1100)
+    // Generous output cap prevents JSON truncation on dense 20+ bubble manga/manhwa pages
+    maxOutputTokens: singleBubble ? 450 : (isGemma ? 3072 : 2400)
   };
   if (useJsonMime) {
     generationConfig.responseMimeType = "application/json";
@@ -606,13 +664,13 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
     generationConfig.mediaResolution = singleBubble ? "MEDIA_RESOLUTION_LOW" : "MEDIA_RESOLUTION_MEDIUM";
   }
 
-  // Fast-fail 16s timeout (11s single bubble) so a stalled Google server rotates immediately instead of hanging 28s
-  const timeoutMs = singleBubble ? 11000 : 16000;
+  // Adequate timeout (38s Gemma 4 / 25s Gemini / 16s single bubble) avoids aborting live requests into fake 503s
+  const timeoutMs = singleBubble ? 16000 : (isGemma ? 38000 : 25000);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-  // Google AI Studio counts EVERY generateContent request sent to the server (including 429/503/400/timeouts!)
-  if (typeof onRequestAttempt === "function") {
+  // Count +1 request attempt once per logical call (don't double-count internal 400 capability-downgrade retries)
+  if (retriedCaps.size === 0 && typeof onRequestAttempt === "function") {
     try {
       await onRequestAttempt({ model });
     } catch {
@@ -654,52 +712,89 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
 
   const text = await res.text();
   if (res.status === 400) {
-    if (useMediaRes && /mediaResolution/i.test(text)) {
+    // 1. Fatal/shared 400 errors (bad API key, unsupported region, corrupt image): stop immediately without rotating or poisoning capabilities!
+    if (/API_KEY_INVALID|API key not valid/i.test(text)) {
+      throw new TranslationError(`API Key không hợp lệ (400): ${text.slice(0, 200)}`);
+    }
+    if (/location is not supported/i.test(text)) {
+      throw new TranslationError(`Khu vực mạng không được Gemini API hỗ trợ (400): ${text.slice(0, 200)}`);
+    }
+    if (/unable to process.*image|invalid.*image|Provided image is not valid/i.test(text)) {
+      throw new TranslationError(`Ảnh trang truyện không hợp lệ hoặc bị hỏng (400): ${text.slice(0, 200)}`);
+    }
+
+    // 2. Targeted, once-only capability downgrades ONLY when response text explicitly cites that field
+    if (useMediaRes && !retriedCaps.has("mediaResolution") && /mediaResolution|media_resolution/i.test(text)) {
       _noMediaResModels.add(model);
       persistModelCapabilities();
-      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt);
+      const nextCaps = new Set(retriedCaps);
+      nextCaps.add("mediaResolution");
+      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt, nextCaps);
     }
-    if (thinkMode === "level_minimal" && /think/i.test(text)) {
-      // Gemma 4 rejects thinkingBudget with 400 -> skip straight to "none" only if thinkingLevel itself was rejected
+    if (
+      thinkMode === "level_minimal" &&
+      !retriedCaps.has("thinkingLevel") &&
+      /thinkingLevel|thinking_level|thinkingConfig|thinking_config/i.test(text)
+    ) {
       _modelThinkingMode.set(model, isGemma ? "none" : "budget_zero");
       persistModelCapabilities();
-      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt);
+      const nextCaps = new Set(retriedCaps);
+      nextCaps.add("thinkingLevel");
+      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt, nextCaps);
     }
-    if (thinkMode === "budget_zero") {
+    if (
+      thinkMode === "budget_zero" &&
+      !retriedCaps.has("thinkingBudget") &&
+      /thinkingBudget|thinking_budget|thinkingConfig|thinking_config/i.test(text)
+    ) {
       _modelThinkingMode.set(model, "none");
       persistModelCapabilities();
-      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt);
+      const nextCaps = new Set(retriedCaps);
+      nextCaps.add("thinkingBudget");
+      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt, nextCaps);
     }
-    if (useMediaRes) {
-      _noMediaResModels.add(model);
-      persistModelCapabilities();
-      return callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt);
-    }
-    if (useJsonMime && /json|mime/i.test(text)) {
+    if (
+      useJsonMime &&
+      !retriedCaps.has("responseMimeType") &&
+      /responseMimeType|response_mime_type|json.*mime|mime.*json/i.test(text)
+    ) {
       _noJsonMimeModels.add(model);
       persistModelCapabilities();
-      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt);
+      const nextCaps = new Set(retriedCaps);
+      nextCaps.add("responseMimeType");
+      return callGeminiSingle(apiKey, model, prompt, safeMime, base64Data, singleBubble, onRawUsage, onRequestAttempt, nextCaps);
     }
-    const badReqErr = new TranslationError(`Model ${model} từ chối yêu cầu (400), tự chuyển model khác...`);
+
+    const badReqErr = new TranslationError(`Model ${model} từ chối yêu cầu (${res.status}): ${text.slice(0, 240)}`);
     badReqErr.isBadRequest = true;
     throw badReqErr;
   }
-  if (res.status === 429 || text.includes("RESOURCE_EXHAUSTED")) {
-    const isZeroQuota = /limit:\s*0\b|quota.*0\b/i.test(text);
-    const isDailyQuota = /PerDay|RequestsPerDay|TokensPerDay|generate_requests_per_model_per_day|\bRPD\b/i.test(text);
+  if (!res.ok && (res.status === 429 || text.includes("RESOURCE_EXHAUSTED"))) {
     const metricMatch = text.match(/"quotaMetric"\s*:\s*"([^"]+)"/i);
+    const idMatch = text.match(/"quotaId"\s*:\s*"([^"]+)"/i);
     const valueMatch = text.match(/"quotaValue"\s*:\s*"?(\d+)"?/i);
-    const shortMetric = metricMatch ? metricMatch[1].split("/").pop() : "";
-    const detailLabel = valueMatch ? `${shortMetric} (max ${valueMatch[1]})` : shortMetric;
+    const metricStr = metricMatch ? metricMatch[1] : "";
+    const idStr = idMatch ? idMatch[1] : "";
+    const metricOrId = `${metricStr} ${idStr}`.trim();
+
+    const isZeroQuota =
+      /\blimit:\s*0\b/i.test(text) || Boolean(valueMatch && valueMatch[1] === "0");
+    const isDailyQuota = metricOrId
+      ? /PerDay|Daily|\bRPD\b/i.test(metricOrId)
+      : /PerDay|RequestsPerDay|TokensPerDay|generate_requests_per_model_per_day|\bRPD\b/i.test(text);
+
+    const shortMetric = metricStr ? metricStr.split("/").pop() : idStr;
+    const detailLabel = valueMatch ? `${shortMetric || "quota"} (max ${valueMatch[1]})` : shortMetric;
+    const retryAfterHdr = res.headers?.get?.("Retry-After") || "";
+
     const err = new QuotaExceededError(
       isZeroQuota
-        ? `Model ${model} không có quota miễn phí (0/0). Tự bỏ qua sang model khác...`
+        ? `Model ${model} không có quota miễn phí (limit 0). Tự bỏ qua sang model khác...`
         : isDailyQuota
           ? `Model ${model} đã chạm giới hạn NGÀY trên Google AI Studio (${detailLabel || "RPD"}).`
           : `Model ${model} đã chạm giới hạn phút (${detailLabel || "RPM/TPM"}). Đang chuyển model dự phòng...`
     );
-    // If a model has 0/0 free quota or hit daily RPD cap, park it longer
-    err.retrySeconds = isZeroQuota || isDailyQuota ? 3600 : parseRetrySeconds(text);
+    err.retrySeconds = isZeroQuota || isDailyQuota ? 3600 : parseRetrySeconds(text, retryAfterHdr);
     err.isDailyQuota = isZeroQuota || isDailyQuota;
     err.dailyReason = isZeroQuota
       ? "Quota 0/0 (không có gói miễn phí)"
@@ -713,8 +808,8 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
     err.isNotFound = true;
     throw err;
   }
-  if (res.status === 503 || res.status === 500 || text.includes("UNAVAILABLE")) {
-    const err = new TranslationError(`Model ${model} đang quá tải (503).`);
+  if (!res.ok && (res.status === 503 || res.status === 500 || text.includes("UNAVAILABLE"))) {
+    const err = new TranslationError(`Model ${model} đang quá tải (${res.status}): ${text.slice(0, 180)}`);
     err.isOverloaded = true;
     throw err;
   }
@@ -723,15 +818,16 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
   }
 
   const json = JSON.parse(text);
-  const parts = json?.candidates?.[0]?.content?.parts || [];
-  // Prefer non-thought text parts (Gemma 4 / Gemini reasoning models may put thought in parts[0])
-  const out =
-    parts.filter((p) => p && !p.thought && typeof p.text === "string").map((p) => p.text).join("\n").trim() ||
-    parts[0]?.text ||
-    "";
+  const candidate = json?.candidates?.[0];
+  const parts = candidate?.content?.parts || [];
+  // Strictly exclude thought parts — never fall back to raw first part (prevents feeding thought blocks into extractJson)
+  const out = parts
+    .filter((p) => p && !p.thought && typeof p.text === "string")
+    .map((p) => p.text)
+    .join("\n")
+    .trim();
 
   // Immediately record exact AI Studio usageMetadata on EVERY HTTP 200 response
-  // (even if JSON parsing later fails or content is empty/blocked, Google already counted it!)
   const usage = json?.usageMetadata || {};
   const promptTokens = Number(usage.promptTokenCount || 0);
   const candidatesTokens = Number(usage.candidatesTokenCount || 0);
@@ -746,7 +842,6 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
     candidatesTokens,
     thoughtsTokens,
     totalTokens: tokensUsed,
-    // If onRequestAttempt already counted +1 RPD before fetch, don't double-count requests here!
     requests: typeof onRequestAttempt === "function" ? 0 : 1,
     isEstimated
   };
@@ -759,8 +854,22 @@ async function callGeminiSingle(apiKey, model, prompt, mimeType, base64Data, sin
   }
 
   if (!out) {
-    const emptyErr = new TranslationError("Gemini không trả về nội dung (có thể bị bộ lọc an toàn chặn trang này).");
-    emptyErr.isEmptyOrBadJson = true;
+    const blockReason = json?.promptFeedback?.blockReason || "";
+    const finishReason = candidate?.finishReason || "";
+    const reasonTag = [blockReason && `blockReason=${blockReason}`, finishReason && `finishReason=${finishReason}`]
+      .filter(Boolean)
+      .join(", ");
+    const isSafety =
+      Boolean(blockReason) ||
+      /SAFETY|PROHIBITED|BLOCKLIST|SPII|RECITATION|IMAGE_SAFETY/i.test(String(finishReason));
+    const emptyErr = new TranslationError(
+      `Gemini không trả về nội dung văn bản${reasonTag ? ` (${reasonTag})` : ""}.`
+    );
+    if (isSafety) {
+      emptyErr.isSafetyBlocked = true;
+    } else {
+      emptyErr.isEmptyOrBadJson = true;
+    }
     throw emptyErr;
   }
 
@@ -834,7 +943,7 @@ async function callOpenAI(settings, prompt, mimeType, base64Data, onRawUsage = n
     candidatesTokens,
     thoughtsTokens: 0,
     totalTokens: tokensUsed,
-    requests: 1,
+    requests: typeof onRequestAttempt === "function" ? 0 : 1,
     isEstimated: !exactTotal
   };
   if (typeof onRawUsage === "function") {
