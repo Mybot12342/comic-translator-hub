@@ -7,6 +7,7 @@
 
   async function ensureFontsLoaded(settings = {}) {
     if (!fontsLoaded) {
+      if (typeof chrome === "undefined" || !chrome.runtime?.id) return;
       const specs = [
         { name: "ComicSkill", file: "assets/fonts/ComicSkill.ttf", weight: "700", style: "italic" },
         { name: "ComicAction", file: "assets/fonts/ComicAction.ttf", weight: "800", style: "italic" },
@@ -23,7 +24,9 @@
             const loaded = await face.load();
             document.fonts.add(loaded);
           } catch (e) {
-            console.warn("[CTH] Không tải được font:", f.name, e);
+            if (!/Extension context invalidated/i.test(String(e?.message || e))) {
+              console.warn("[CTH] Không tải được font:", f.name, e);
+            }
           }
         })
       );
@@ -1537,6 +1540,131 @@
     }
   }
 
+  /**
+   * Snap displaced translations (whose AI box_2d missed the bubble and landed on hair/chin/open gap
+   * with no mask or very few dark interior text pixels) onto the nearest unclaimed white speech bubble
+   * that actually contains dark text strokes.
+   */
+  function snapDisplacedItemsToUnclaimedBubbles(items, srcData, imgW, imgH) {
+    const inkDensity = (m) => {
+      if (!m || !m.filledArea) return 0;
+      return Number(m.darkInteriorPixels || 0) / Math.max(1, Number(m.filledArea));
+    };
+    const isValidBubbleMask = (it) => {
+      if (!it || it.skipPass2 || !it.mask || it.bgType === "action_overlay") return false;
+      const darkPx = Number(it.mask.darkInteriorPixels || 0);
+      if (darkPx < 25) return false;
+      const dens = inkDensity(it.mask);
+      // Real speech bubbles have moderate ink density (text strokes on white).
+      // Extremely sparse (<0.008) = blank face/white gap; extremely heavy (>0.34) = hair/screentone.
+      if (dens < 0.008 || dens > 0.34) return false;
+      return true;
+    };
+
+    const claimed = items.filter((it) => isValidBubbleMask(it));
+    for (const it of items) {
+      if (!it || it.skipPass2) continue;
+      if (it.bgType === "narration_box") continue;
+      if (isValidBubbleMask(it)) continue;
+
+      const anchor = it.seedBox || it.box;
+      if (!anchor || anchor.w < 12 || anchor.h < 12) continue;
+
+      const snap = findUnclaimedCavityByShape(srcData, imgW, imgH, anchor, false, claimed);
+      if (snap && Number(snap.darkInteriorPixels || 0) >= 28 && Number(snap.fillLuma || 0) >= 210) {
+        const sdens = inkDensity(snap);
+        if (sdens >= 0.01 && sdens <= 0.32) {
+          // Ensure the snapped bubble isn't absurdly far away (> 42% of page dimension)
+          const acx = anchor.x + anchor.w / 2;
+          const acy = anchor.y + anchor.h / 2;
+          const dist = Math.hypot(snap.centroidX - acx, snap.centroidY - acy);
+          if (dist <= Math.max(imgW, imgH) * 0.42) {
+            it.bgType = "solid_bubble";
+            it.mask = snap;
+            it.box = { x: snap.x, y: snap.y, w: snap.w, h: snap.h };
+            it.useEllipseOverride = false;
+            it.softEdge = false;
+            claimed.push(it);
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Suppress hallucinated / duplicated open-text & monologue fragments across a page
+   * (e.g. "TỚ CÓ THỂ KHIẾN MỌI NGƯỜI" appearing both on the chin and duplicated on the boy's shirt,
+   * or "CHẮC CHẮN" duplicated under "CHẮC CHẮN LÀ...").
+   * Skips very short natural exclamations (< 8 normalized chars like "Hả?", "Ừ.", "Này!").
+   */
+  function suppressDuplicateMonologueItems(items) {
+    const norm = (t) =>
+      String(t || "")
+        .toLowerCase()
+        .replace(/[.,!?;:'"“”‘’…\-–—()\[\]]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+    const tokenize = (t) => norm(t).split(" ").filter(Boolean);
+    const candidateScore = (it) => {
+      let s = 0;
+      if (it.mask && it.bgType !== "action_overlay") {
+        const dens = Number(it.mask.darkInteriorPixels || 0) / Math.max(1, Number(it.mask.filledArea || 1));
+        if (dens >= 0.01 && dens <= 0.32) s += 100;
+        else s += 40;
+      }
+      // Prefer the more complete sentence
+      s += Math.min(80, norm(it.rawText).length);
+      // Slight preference for tighter boxes over huge oversized boxes
+      const area = Math.max(1, (it.box?.w || 1) * (it.box?.h || 1));
+      s -= Math.min(20, area / 20000);
+      return s;
+    };
+
+    for (let i = 0; i < items.length; i++) {
+      const a = items[i];
+      if (!a || a.skipPass2) continue;
+      const na = norm(a.rawText);
+      const compactA = na.replace(/ /g, "");
+      if (compactA.length < 8) continue;
+      const wa = tokenize(a.rawText);
+      if (wa.length < 2) continue;
+
+      for (let j = i + 1; j < items.length; j++) {
+        const b = items[j];
+        if (!b || b.skipPass2) continue;
+        const nb = norm(b.rawText);
+        const compactB = nb.replace(/ /g, "");
+        if (compactB.length < 8) continue;
+        const wb = tokenize(b.rawText);
+        if (wb.length < 2) continue;
+
+        let isDup = false;
+        if (compactA === compactB) {
+          isDup = true;
+        } else {
+          const shortWords = wa.length <= wb.length ? wa : wb;
+          const longSet = new Set(wa.length <= wb.length ? wb : wa);
+          let overlap = 0;
+          for (const w of shortWords) {
+            if (longSet.has(w)) overlap++;
+          }
+          // Duplicate if >= 85% of the shorter text's words appear inside the longer text
+          if (shortWords.length >= 2 && overlap / shortWords.length >= 0.85) {
+            isDup = true;
+          }
+        }
+        if (!isDup) continue;
+
+        const scoreA = candidateScore(a);
+        const scoreB = candidateScore(b);
+        const loser = scoreA >= scoreB ? b : a;
+        loser.skipPass1 = true;
+        loser.skipPass2 = true;
+        if (loser === a) break;
+      }
+    }
+  }
+
   function partitionSharedMasks(items) {
     const maskItems = items.filter((it) => it.mask && !it.skipPass2);
     for (const it of maskItems) {
@@ -1912,16 +2040,19 @@
         while (wi < words.length) {
           const w = words[wi];
           if (!line && !fits(w)) {
-            let take = 0;
-            for (let i = 1; i <= w.length; i++) {
-              if (fits(w.slice(0, i))) take = i;
-              else break;
+            // Prefer shrinking font slightly (return null) over chopping a word/honorific mid-syllable.
+            // Only split a hyphenated token cleanly right AFTER the hyphen (e.g. "HOUJOU-" / "SAN,").
+            const dashIdx = w.indexOf("-");
+            if (dashIdx > 0 && dashIdx < w.length - 1) {
+              const left = w.slice(0, dashIdx + 1);
+              if (fits(left)) {
+                line = left;
+                carry = w.slice(dashIdx + 1);
+                wi++;
+                break;
+              }
             }
-            if (take === 0) return null;
-            line = w.slice(0, take);
-            carry = w.slice(take);
-            wi++;
-            break;
+            return null;
           }
           const cand = line ? `${line} ${w}` : w;
           if (fits(cand)) {
@@ -2747,6 +2878,38 @@
       }
     }
 
+    // Safety fallback: if a mask squeezed text into a tiny 1-line string or failed near hardMin inside a roomy bubble,
+    // re-evaluate with a smooth ellipse over the full box and pick whichever fit is more readable.
+    const maskLooksCollapsed =
+      mask &&
+      maxW >= 65 &&
+      maxH >= 50 &&
+      text.length >= 10 &&
+      (!bestFit || bestFit.size <= preferredMin * 0.72 || (bestFit.lines.length === 1 && bestFit.size <= 13));
+    if (maskLooksCollapsed) {
+      let elo = hardMin;
+      let ehi = Math.max(hardMin, roundedStart);
+      if (maxSizeCap && Number.isFinite(maxSizeCap)) {
+        ehi = Math.max(hardMin, Math.min(ehi, Math.round(maxSizeCap)));
+      }
+      let bestEllipse = null;
+      while (elo <= ehi) {
+        const emid = (elo + ehi) >> 1;
+        ctx.font = makeFontString(spec, emid);
+        const elineH = emid * (emid < preferredMin ? lineHeightTight : lineHeightSoft);
+        const eres = tryWrapInEllipse(ctx, text, emid, elineH, maxW * 0.9, maxH * 0.88, emid < preferredMin);
+        if (eres.fits) {
+          bestEllipse = { size: emid, lines: eres.lines, lineH: elineH, lineCxs: null, startY: null, overflow: false };
+          elo = emid + 1;
+        } else {
+          ehi = emid - 1;
+        }
+      }
+      if (bestEllipse && (!bestFit || bestEllipse.size > bestFit.size + 1)) {
+        return bestEllipse;
+      }
+    }
+
     if (bestFit) {
       return bestFit;
     }
@@ -2853,7 +3016,9 @@
         const roughBg = sampleBorderColor(srcCtx, rawX, rawY, rawW, rawH, imgW, imgH);
         const seedWhiteRatio = whiteRatioInRect(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH);
         const seedDarkRatio = darkRatioInRect(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH, 110);
-        const darkCandidate = seedDarkRatio >= 0.28 || (roughBg.luma < 125 && seedWhiteRatio < 0.18);
+        const darkCandidate =
+          (roughBg.luma < 125 && seedWhiteRatio < 0.20) ||
+          (seedDarkRatio >= 0.52 && seedDarkRatio > seedWhiteRatio * 1.4 && roughBg.luma < 145);
         __ds("seed", {
           luma: Math.round(roughBg.luma),
           sw: +seedWhiteRatio.toFixed(2),
@@ -2965,8 +3130,12 @@
         } else {
           // Dark uniform bubble with white text mislabeled as action_overlay: keep it in place as a solid dark bubble
           const roughBg = sampleBorderColor(srcCtx, rawX, rawY, rawW, rawH, imgW, imgH);
+          const seedWhiteRatio = whiteRatioInRect(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH);
           const seedDarkRatio = darkRatioInRect(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH, 110);
-          if (roughBg.luma < 145 || seedDarkRatio >= 0.28) {
+          if (
+            (roughBg.luma < 130 && seedWhiteRatio < 0.22) ||
+            (seedDarkRatio >= 0.52 && seedDarkRatio > seedWhiteRatio * 1.4 && roughBg.luma < 145)
+          ) {
             const darkMask = detectFullWhiteBubbleMask(srcImgData, imgW, imgH, seedBox, {
               dark: true,
               maxAreaRatio: 0.10
@@ -3080,6 +3249,12 @@
     // Resolve shape mismatches (narration_box vs oval solid_bubble) & suppress duplicate overlapping text
     resolveShapeAndDuplicateCollisions(items, srcImgData, imgW, imgH);
 
+    // Auto-snap displaced translations (AI box_2d shifted off the bubble onto hair/chin/open gap) into the nearest unclaimed white bubble
+    snapDisplacedItemsToUnclaimedBubbles(items, srcImgData, imgW, imgH);
+
+    // Deduplicate hallucinated / repeated open-text & monologue fragments across the same page
+    suppressDuplicateMonologueItems(items);
+
     // Split any connected multi-lobe masks into disjoint Voronoi text sub-masks (3px gutter, Lloyd-centered)
     partitionSharedMasks(items);
 
@@ -3158,6 +3333,10 @@
         const padY = Math.max(1, basePadY * pf);
         const maxW = Math.max(16, box.w - padX * 2);
         const maxH = Math.max(14, box.h - padY * 2);
+        const overlaySizeCap =
+          bgType === "action_overlay" && !isEmphasis && box.w > imgW * 0.28
+            ? Math.max(16, Math.round(imgW * 0.032))
+            : null;
         const fitted = fitTextToBox(
           ctx,
           displayText,
@@ -3170,7 +3349,7 @@
           isEmphasis,
           isOvalManga,
           activeMask,
-          null,
+          overlaySizeCap,
           pcMinSize
         );
         if (!chosenFit || fitted.size > chosenFit.size) {

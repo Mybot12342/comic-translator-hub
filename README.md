@@ -1,4 +1,4 @@
-# Comic Translator Hub (v3.0.11 — Chrome Extension + Windows Desktop)
+# Comic Translator Hub (v3.0.12 — Chrome Extension + Windows Desktop)
 
 Công cụ dịch truyện tranh (**Manga, Manga 4-koma, Manhwa, Manhua, Comic**) sang tiếng Việt **đúng ngữ cảnh**, hoàn toàn **miễn phí 100%** qua GitHub Releases.
 
@@ -10,8 +10,8 @@ Công cụ dịch truyện tranh (**Manga, Manga 4-koma, Manhwa, Manhua, Comic**
 👉 **Link tải trực tiếp:** [https://github.com/Mybot12342/comic-translator-hub/releases/latest](https://github.com/Mybot12342/comic-translator-hub/releases/latest)
 
 Mỗi bản phát hành có gắn rõ đuôi phiên bản:
-1. **`ComicTranslator-ChromeExtension-v3.0.11.zip`** — Tiện ích Chrome / Edge / Brave (đọc trực tiếp trên web)
-2. **`ComicTranslatorHub-Windows-v3.0.11.zip`** — App Windows `.exe` độc lập (kèm **thanh dịch nổi trên màn hình/web** + tải ảnh truyện lên)
+1. **`ComicTranslator-ChromeExtension-v3.0.12.zip`** — Tiện ích Chrome / Edge / Brave (đọc trực tiếp trên web)
+2. **`ComicTranslatorHub-Windows-v3.0.12.zip`** — App Windows `.exe` độc lập (kèm **thanh dịch nổi trên màn hình/web** + tải ảnh truyện lên)
 
 ---
 
@@ -33,7 +33,7 @@ Mỗi bản phát hành có gắn rõ đuôi phiên bản:
 
 ---
 
-## Tính năng chính (v3.0.11)
+## Tính năng chính (v3.0.12)
 - **Skill dịch chuyên biệt theo loại truyện:**
   - **`MANGA_TRANSLATION_SKILL`** (cho `Manga` & `Manga 4-koma`): thích ứng văn phong theo thể loại (Shonen, Fantasy/Isekai, Hài hước, Shoujo, Seinen, Sci-fi), đọc sắc thái viền bóng thoại & biểu cảm, quy tắc đọc 4-koma.
   - **`MANHWA_TRANSLATION_SKILL`** (cho `Manhwa` / Webtoon màu): quy trình đọc 2 bước (bóng thoại trước → môi trường sau), nhận diện màu/viền bóng thoại (gồm cả **Lãng mạn / Tình cảm — Romance / Drama**, Hệ thống, Murim, Rofan), phân biệt kính ngữ Hàn.
@@ -45,7 +45,7 @@ Mỗi bản phát hành có gắn rõ đuôi phiên bản:
 ---
 
 ## Hướng dẫn cài Chrome Extension trong 30 giây
-1. Tải **`ComicTranslator-ChromeExtension-v3.0.11.zip`** tại [Releases](https://github.com/Mybot12342/comic-translator-hub/releases/latest) và giải nén.
+1. Tải **`ComicTranslator-ChromeExtension-v3.0.12.zip`** tại [Releases](https://github.com/Mybot12342/comic-translator-hub/releases/latest) và giải nén.
 2. Mở Chrome (hoặc Edge / Brave) → gõ **`chrome://extensions`**.
 3. Bật **Chế độ dành cho nhà phát triển (Developer mode)** ở góc trên bên phải.
 4. Bấm **Tải tiện ích đã giải nén (Load unpacked)** → chọn thư mục vừa giải nén.

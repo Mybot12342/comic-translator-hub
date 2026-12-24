@@ -103,6 +103,28 @@ function updateSeriesFilterButtons(mangaCount, manhwaCount) {
   }
 }
 
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function formatChapterShortTitle(rawTitle, seriesTitle) {
+  const t = String(rawTitle || "").trim();
+  if (!t) return "Chapter";
+  const st = String(seriesTitle || "").trim();
+  if (st && t.toLowerCase().startsWith(st.toLowerCase())) {
+    const rest = t.slice(st.length).replace(/^[\s\-–—:|•]+/, "").trim();
+    if (rest) return rest;
+  }
+  const m = t.match(/(?:chapter|chap|ch\.?)\s*\d+(?:\.\d+)?/i);
+  if (m) return m[0];
+  return t;
+}
+
 function buildSeriesCard(s) {
   const chaps = Object.values(s.chapters || {});
   const withPages = chaps.filter((c) => Number(c?.translatedPages || 0) > 0).length;
@@ -152,7 +174,13 @@ function buildSeriesCard(s) {
     <div class="card-actions" style="flex-wrap:wrap;">
       <button type="button" class="btn btn-primary btn-small open-btn">Đọc tiếp</button>
       <button type="button" class="btn btn-small toggle-drawer-btn">${isExpanded ? "Thu gọn" : `Chap & Hồ sơ (${translatedChaps})`}</button>
-      <button type="button" class="btn btn-small move-group-btn">${group === "manhwa_manhua" ? "→ Manga" : "→ Manhwa/Manhua"}</button>
+      <select class="series-type-select" title="Loại truyện chi tiết" style="padding:3px 6px;font-size:11px;border-radius:6px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;">
+        <option value="manga" ${String(s.comicType || "manga").toLowerCase() === "manga" ? "selected" : ""}>Manga</option>
+        <option value="4koma" ${String(s.comicType || "").toLowerCase() === "4koma" ? "selected" : ""}>4-koma</option>
+        <option value="manhwa" ${String(s.comicType || "").toLowerCase() === "manhwa" ? "selected" : ""}>Manhwa</option>
+        <option value="manhua" ${String(s.comicType || "").toLowerCase() === "manhua" ? "selected" : ""}>Manhua</option>
+        <option value="comic" ${String(s.comicType || "").toLowerCase() === "comic" ? "selected" : ""}>Comic</option>
+      </select>
       <button type="button" class="btn btn-small del-btn">Xóa</button>
     </div>
     <div class="series-drawer${isExpanded ? " open" : ""}">
@@ -162,9 +190,13 @@ function buildSeriesCard(s) {
         <input type="text" class="bible-protagonist" placeholder="vd: Sung Jin-Woo (anh/em với Cha Hae-In, gọi Hệ thống)" />
         <label>Môi trường / Bối cảnh</label>
         <input type="text" class="bible-setting" placeholder="vd: Thế giới thợ săn hiện đại, hầm ngục quái vật" />
+        <label>Thể loại riêng của bộ (cách nhau bởi dấu phẩy, tối đa 5)</label>
+        <input type="text" class="bible-genres" placeholder="vd: Học đường, Hài hước, Lãng mạn" />
         <div class="series-notes-preview"></div>
+        <div class="series-learned-extra" style="font-size:10.5px;color:#cbd5e1;margin-top:5px;line-height:1.45;"></div>
         <div style="display:flex;gap:5px;margin-top:7px;flex-wrap:wrap;">
           <button type="button" class="btn btn-primary btn-small bible-save-btn">Lưu hồ sơ</button>
+          <button type="button" class="btn btn-small bible-consolidate-btn" title="Gọi AI chưng cất thế giới, xưng hô & thuật ngữ từ lịch sử dịch">✨ AI tự tổng hợp</button>
           <button type="button" class="btn btn-small bible-mode-btn" ${!fastModeActive && !hasUsableMemory ? 'disabled title="Cần dịch ít nhất 1 chap để có bộ nhớ ngữ cảnh trước"' : ""}>${fastModeActive ? "🔄 Học thêm ngữ cảnh" : "⚡ Bật Dịch Nhanh sớm"}</button>
         </div>
         <div class="hint bible-msg" style="margin:4px 0 0;font-size:10.5px;"></div>
@@ -177,12 +209,37 @@ function buildSeriesCard(s) {
   card.querySelector(".card-title").textContent = s.title;
   const protInput = card.querySelector(".bible-protagonist");
   const setInput = card.querySelector(".bible-setting");
+  const genresInput = card.querySelector(".bible-genres");
   protInput.value = String(bible.protagonist || "");
   setInput.value = String(bible.setting || "");
+  genresInput.value = Array.isArray(s.genres) ? s.genres.join(", ") : "";
   const notesEl = card.querySelector(".series-notes-preview");
   notesEl.textContent = notes.length
     ? `AI đã ghi nhớ (${notes.length}): ${notes.slice(-3).join(" • ")}`
     : "Chưa có ghi chú tự động — hãy dịch thêm vài chap để AI tự tổng hợp.";
+
+  const extraEl = card.querySelector(".series-learned-extra");
+  const extraParts = [];
+  if (bible.worldSummary) {
+    extraParts.push(`<b>Thế giới:</b> ${escapeHtml(String(bible.worldSummary))}`);
+  }
+  const pRules = Array.isArray(bible.pronounRules) ? bible.pronounRules.filter(Boolean) : [];
+  if (pRules.length) {
+    extraParts.push(`<b>Xưng hô (${pRules.length}):</b> ${pRules.slice(0, 5).map((r) => escapeHtml(String(r))).join(" • ")}`);
+  }
+  const glList = Array.isArray(s.glossary) ? s.glossary : [];
+  if (glList.length) {
+    const topGl = [...glList]
+      .sort((a, b) => (b?.pinned ? 1 : 0) - (a?.pinned ? 1 : 0) || (b?.hits || 0) - (a?.hits || 0))
+      .slice(0, 8)
+      .map((g) => `${g?.pinned ? "📌 " : ""}${escapeHtml(String(g?.source || ""))}=${escapeHtml(String(g?.target || ""))}`);
+    extraParts.push(`<b>Thuật ngữ (${glList.length}):</b> ${topGl.join(", ")}${glList.length > 8 ? "..." : ""}`);
+  }
+  const corrs = Array.isArray(bible.corrections) ? bible.corrections : [];
+  if (corrs.length) {
+    extraParts.push(`<b>Đã học sửa tay (${corrs.length}):</b> ${corrs.slice(-2).map((c) => `${escapeHtml(String(c.before || "").slice(0, 18))} → ${escapeHtml(String(c.after || "").slice(0, 18))}`).join(" • ")}`);
+  }
+  extraEl.innerHTML = extraParts.join("<br/>");
 
   const chapListEl = card.querySelector(".series-chap-list");
   if (!chaps.length) {
@@ -198,7 +255,9 @@ function buildSeriesCard(s) {
         </div>
         <button type="button" class="btn btn-small chap-open-btn">Mở</button>
       `;
-      row.querySelector(".series-chap-title").textContent = c.title || "Chapter";
+      const titleEl = row.querySelector(".series-chap-title");
+      titleEl.textContent = formatChapterShortTitle(c.title, s.title);
+      titleEl.title = c.title || "";
       row.querySelector(".series-chap-meta").textContent = `${c.translatedPages || 0} lượt dịch • ${c.updatedAt || ""}`;
       row.querySelector(".chap-open-btn").addEventListener("click", () => {
         if (c.url) chrome.tabs.create({ url: c.url });
@@ -220,8 +279,8 @@ function buildSeriesCard(s) {
     toggleBtn.textContent = open ? "Thu gọn" : `Chap & Hồ sơ (${translatedChaps})`;
   });
 
-  card.querySelector(".move-group-btn").addEventListener("click", async () => {
-    const nextType = group === "manhwa_manhua" ? "manga" : "manhwa";
+  card.querySelector(".series-type-select").addEventListener("change", async (e) => {
+    const nextType = e.currentTarget.value || "manga";
     const resp = await sendBg({
       type: "UPDATE_SERIES_META",
       seriesTitle: s.title,
@@ -233,12 +292,18 @@ function buildSeriesCard(s) {
   card.querySelector(".bible-save-btn").addEventListener("click", async () => {
     const msg = card.querySelector(".bible-msg");
     try {
+      const genres = genresInput.value
+        .split(",")
+        .map((g) => g.trim())
+        .filter(Boolean)
+        .slice(0, 5);
       const resp = await sendBg({
         type: "UPDATE_SERIES_META",
         seriesTitle: s.title,
         patch: {
           protagonist: protInput.value.trim(),
-          setting: setInput.value.trim()
+          setting: setInput.value.trim(),
+          genres
         }
       });
       latestSeriesLibrary = resp.seriesLibrary || latestSeriesLibrary;
@@ -251,6 +316,30 @@ function buildSeriesCard(s) {
         msg.style.color = "#fca5a5";
         msg.textContent = `⚠ ${err.message}`;
       }
+    }
+  });
+
+  card.querySelector(".bible-consolidate-btn")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const msg = card.querySelector(".bible-msg");
+    btn.disabled = true;
+    const oldTxt = btn.textContent;
+    btn.textContent = "Đang tổng hợp...";
+    try {
+      const resp = await sendBg({ type: "CONSOLIDATE_SERIES_MEMORY", seriesTitle: s.title });
+      if (resp?.seriesLibrary) renderSeries(resp.seriesLibrary);
+      if (msg) {
+        msg.style.color = "#86efac";
+        msg.textContent = "✓ AI đã chưng cất xong hồ sơ bộ truyện!";
+      }
+    } catch (err) {
+      if (msg) {
+        msg.style.color = "#fca5a5";
+        msg.textContent = `⚠ ${err.message}`;
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldTxt;
     }
   });
 

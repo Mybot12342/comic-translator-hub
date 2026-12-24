@@ -191,6 +191,8 @@ const MANGA_TRANSLATION_SKILL = `Bạn là biên dịch viên MANGA (truyện tr
 - Câu chốt (punchline) ô 4 phải gọn, bất ngờ, giữ nguyên chất hài; chữ nền/ghi chú nhỏ dịch cực ngắn để vừa khung hẹp.
 
 5. ĐẦU RA:
+- Không bỏ sót câu thoại ngắn/tiếng cười/chú thích viết tay trong bóng (vd: "HEHE!", "Like this!"), đặt r=[y1,x1,y2,x2] ôm đúng LÒNG TRẮNG bong bóng chứa chữ (không lệch sang khoảng trắng cạnh nhân vật).
+- Với chữ độc thoại không viền (open text trên nền trắng/halftone/tóc đen): mỗi câu = ĐÚNG 1 phần tử trong b; TUYỆT ĐỐI không lặp lại hoặc cắt 1 câu thành nhiều hộp rời, đặt r ôm sát cụm chữ gốc (không kéo rộng sang mặt/người nhân vật).
 - Không tự bịa ý, không thêm giải thích hay markdown ngoài JSON.
 - Giữ nguyên định dạng JSON mà extension yêu cầu.`;
 

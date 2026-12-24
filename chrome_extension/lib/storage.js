@@ -1104,6 +1104,9 @@ export function updateSeriesMeta(seriesTitle, patch = {}) {
     if (patch.comicType && validTypes.has(String(patch.comicType).toLowerCase())) {
       existing.comicType = String(patch.comicType).toLowerCase();
     }
+    if (Array.isArray(patch.genres)) {
+      existing.genres = patch.genres.map((g) => String(g || "").trim()).filter(Boolean).slice(0, 5);
+    }
 
     const nextBible = normalizeSeriesBible(existing.bible);
     if (patch.protagonist !== undefined) {
