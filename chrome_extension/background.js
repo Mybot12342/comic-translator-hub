@@ -337,7 +337,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({
         ok: false,
         error: err?.message || String(err),
-        quotaExceeded: err instanceof QuotaExceededError
+        quotaExceeded: err instanceof QuotaExceededError,
+        attemptDurationMs: Number(err?.attemptDurationMs || 0),
+        triedModels: Array.isArray(err?.triedModels) ? err.triedModels : []
       });
     });
   return true; // keep channel open for async response
@@ -354,6 +356,48 @@ async function handleMessage(msg, sender) {
       const discoveredModels = await getDiscoveredModels();
       const memoryStats = await getMemoryStats();
       return { settings, quota, seriesLibrary, history, errorLogs, discoveredModels, memoryStats };
+    }
+
+    case "EXPORT_DIAGNOSTIC_REPORT": {
+      const settings = await getSettings();
+      const quota = await getQuotaStatus(settings, getTpmSnapshot());
+      const errorLogs = await getErrorLogs();
+      const caps = await chrome.storage.local.get(["modelCapabilitiesCache", "lastManhwaStats"]);
+      const redact = (v) => {
+        if (typeof v === "string") return v.replace(/AIza[0-9A-Za-z_\-]{20,}/g, "[REDACTED]");
+        if (Array.isArray(v)) return v.map(redact);
+        if (v && typeof v === "object") {
+          const o = {};
+          for (const [k, val] of Object.entries(v)) {
+            o[k] = /api.?key|secret|token$/i.test(k) && typeof val === "string" ? "[REDACTED]" : redact(val);
+          }
+          return o;
+        }
+        return v;
+      };
+      const logs = (errorLogs || []).slice(0, 50);
+      const durations = logs.map((l) => Number(l.attemptDurationMs) || 0).filter(Boolean);
+      return {
+        report: redact({
+          generatedAt: new Date().toISOString(),
+          version: chrome.runtime.getManifest().version,
+          summary: {
+            totalLogs: logs.length,
+            count503: logs.filter((l) => /503|UNAVAILABLE/i.test(JSON.stringify(l))).length,
+            count429: logs.filter((l) => /429|RESOURCE_EXHAUSTED/i.test(JSON.stringify(l))).length,
+            count400: logs.filter((l) => /\b400\b/.test(JSON.stringify(l))).length,
+            emptyOrBadJson: logs.filter((l) => /tr\u1ed1ng|empty|json/i.test(JSON.stringify(l))).length,
+            avgAttemptMs: durations.length ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length) : 0,
+            maxAttemptMs: durations.length ? Math.max(...durations) : 0
+          },
+          settings,
+          quota,
+          tpmSnapshot: getTpmSnapshot(),
+          modelCapabilitiesCache: caps.modelCapabilitiesCache || null,
+          lastManhwaStats: caps.lastManhwaStats || null,
+          errorLogs: logs
+        })
+      };
     }
 
     case "SET_MODEL_USAGE_OVERRIDE": {
@@ -987,6 +1031,7 @@ async function handleMessage(msg, sender) {
       const consolidateThreshold = effectiveFastMode ? 40 : 10;
       if (
         !singleBubble &&
+        !msg.suppressConsolidation &&
         Number(updatedSeries?.bible?.pagesSinceConsolidation || 0) >= consolidateThreshold &&
         !_consolidatingSeries.has(seriesTitle)
       ) {

@@ -598,8 +598,10 @@ function buildModelChain(settings, preferredModel = "", exhaustedModels = new Se
 
   const top3 = orderedEnabled.slice(0, 3);
   let highQuotaTier = [...top3];
-  if (enabledSet.has("gemini-3.1-flash-lite") && !highQuotaTier.includes("gemini-3.1-flash-lite")) {
-    highQuotaTier.push("gemini-3.1-flash-lite");
+  for (const extraHigh of ["gemini-3.1-flash-lite", "gemini-3.1-flash-lite-preview"]) {
+    if (enabledSet.has(extraHigh) && !highQuotaTier.includes(extraHigh)) {
+      highQuotaTier.push(extraHigh);
+    }
   }
   const highQuotaSet = new Set(highQuotaTier);
   const lowQuotaFallbackTier = orderedEnabled.filter((m) => !highQuotaSet.has(m));
@@ -992,20 +994,22 @@ async function callGeminiSingle(
   } else if (thinkMode === "budget_zero" && !isGemma) {
     generationConfig.thinkingConfig = { thinkingBudget: 0 };
   }
+  // Keep MEDIA_RESOLUTION_MEDIUM on Manhwa/Long Strip bundles even in Fast Mode so white-gutter bubbles are never skipped
+  const isManhwaSkill = systemInstruction === MANHWA_TRANSLATION_SKILL;
   if (useMediaRes) {
-    // Keep MEDIA_RESOLUTION_MEDIUM on Manhwa/Long Strip bundles even in Fast Mode so white-gutter bubbles are never skipped
-    const isManhwaSkill = systemInstruction === MANHWA_TRANSLATION_SKILL;
     generationConfig.mediaResolution =
       singleBubble || (fastMode && !isManhwaSkill)
         ? "MEDIA_RESOLUTION_LOW"
         : "MEDIA_RESOLUTION_MEDIUM";
   }
 
-  // Adequate timeout (38s Gemma 4 / 25s Gemini / 16s single bubble) avoids aborting live requests into fake 503s
+  // Adequate timeout avoids aborting live requests into fake 503s (Manhwa Fast Mode uses MEDIUM res -> needs slightly longer timeout)
   const timeoutMs = singleBubble
     ? 14000
     : fastMode
-      ? (isGemma ? 18000 : 13000)
+      ? (isManhwaSkill
+          ? (isGemma ? 28000 : 22000)
+          : (isGemma ? 18000 : 13000))
       : (isGemma ? 38000 : 25000);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);

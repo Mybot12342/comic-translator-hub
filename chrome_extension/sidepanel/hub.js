@@ -373,6 +373,28 @@ function renderHistory(history) {
   }
 }
 
+function renderManhwaStats(stats) {
+  const bar = document.getElementById("manhwa-stats-bar");
+  const txt = document.getElementById("manhwa-stats-text");
+  const btn = document.getElementById("btn-retry-failed");
+  if (!bar || !txt || !btn) return;
+  if (!stats || !stats.totalPages) {
+    bar.style.display = "none";
+    return;
+  }
+  bar.style.display = "flex";
+  const failList = Array.isArray(stats.failedPageNumbers) && stats.failedPageNumbers.length
+    ? ` [${stats.failedPageNumbers.slice(0, 15).join(", ")}${stats.failedPageNumbers.length > 15 ? "..." : ""}]`
+    : "";
+  txt.textContent = `Manhwa: tổng ${stats.totalPages} → hàng đợi ${stats.queuedPages} → đã dịch ${stats.translatedPages} • trống ${stats.emptyPages} • dịch bù ${stats.retriedPages} • lỗi ${stats.failedPages}${failList}`;
+  if (stats.failedPages > 0) {
+    btn.style.display = "inline-flex";
+    btn.textContent = `Dịch bù các trang lỗi (${stats.failedPages})`;
+  } else {
+    btn.style.display = "none";
+  }
+}
+
 function renderErrorLogs(errorLogs) {
   const list = document.getElementById("error-log-list");
   if (!list) return;
@@ -903,6 +925,7 @@ async function refreshAll() {
   renderHistory(data.history);
   renderMemoryStats(data.memoryStats);
   renderErrorLogs(data.errorLogs);
+  chrome.storage.local.get("lastManhwaStats").then((r) => renderManhwaStats(r.lastManhwaStats)).catch(() => {});
   populateSettings(data.settings);
   renderGoogleAccounts(data.settings);
   renderAiModelsTab(data.settings, data.quota);
@@ -1292,6 +1315,36 @@ document.getElementById("input-import-memory")?.addEventListener("change", (e) =
   reader.readAsText(file, "utf-8");
 });
 
+document.getElementById("btn-retry-failed")?.addEventListener("click", async () => {
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (tab?.id) chrome.tabs.sendMessage(tab.id, { type: "CMD_SCAN_ALL" });
+  } catch {}
+});
+
+document.getElementById("btn-export-diag").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  const old = btn.textContent;
+  try {
+    const resp = await sendBg({ type: "EXPORT_DIAGNOSTIC_REPORT" });
+    const text = JSON.stringify(resp.report, null, 2);
+    try {
+      await navigator.clipboard.writeText(text);
+      btn.textContent = "Đã sao chép!";
+    } catch (_) {
+      const blob = new Blob([text], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "cth-diagnostic.json";
+      a.click();
+      btn.textContent = "Đã tải file";
+    }
+  } catch (err) {
+    btn.textContent = "Lỗi xuất";
+  }
+  setTimeout(() => (btn.textContent = old), 2000);
+});
+
 attachInlineConfirm(
   document.getElementById("btn-clear-logs"),
   "Xóa log",
@@ -1304,6 +1357,9 @@ attachInlineConfirm(
 
 // Auto-refresh quota/history/pipeline when storage changes
 chrome.storage.onChanged.addListener((changes) => {
+  if (changes.lastManhwaStats) {
+    renderManhwaStats(changes.lastManhwaStats.newValue);
+  }
   if (changes.pipelineStatus) {
     renderPipeline(changes.pipelineStatus.newValue);
     if (Object.keys(changes).length === 1) return;

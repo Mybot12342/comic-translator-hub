@@ -63,6 +63,8 @@
           if (!resp.ok) {
             const err = new Error(resp.error || "Lỗi không xác định");
             err.quotaExceeded = Boolean(resp.quotaExceeded);
+            err.attemptDurationMs = Number(resp.attemptDurationMs || 0);
+            err.triedModels = Array.isArray(resp.triedModels) ? resp.triedModels : [];
             reject(err);
             return;
           }
@@ -146,8 +148,52 @@
     if (rec) rec.bakedUrl = "";
   }
 
+  const virtualBakedByUrl = new Map();
+  let virtualStripObserver = null;
+  function ensureVirtualStripObserver() {
+    if (virtualStripObserver) return;
+    const strip = document.querySelector(".reader-strip");
+    if (!strip) return;
+    virtualStripObserver = new MutationObserver((mutations) => {
+      for (const mut of mutations) {
+        for (const node of mut.addedNodes) {
+          if (!node || node.nodeType !== 1) continue;
+          const imgs = node.tagName === "IMG" ? [node] : node.querySelectorAll ? Array.from(node.querySelectorAll("img")) : [];
+          for (const im of imgs) {
+            const rawUrl = im.getAttribute("src") || im.currentSrc || im.src || "";
+            const rec = virtualBakedByUrl.get(rawUrl);
+            if (rec && rec.bakedUrl) {
+              rec.img = im;
+              if (state.overlaysVisible) {
+                if (im.hasAttribute("srcset")) im.removeAttribute("srcset");
+                if (im.src !== rec.bakedUrl) im.src = rec.bakedUrl;
+                rec.appliedBaked = true;
+              } else {
+                rec.appliedBaked = false;
+              }
+            }
+          }
+        }
+      }
+    });
+    virtualStripObserver.observe(strip, { childList: true, subtree: true });
+  }
+
   function applyBakedImage(rec) {
-    if (!rec || !rec.img || !document.body.contains(rec.img)) return;
+    if (!rec) return;
+    if (rec.url && rec.bakedUrl) {
+      virtualBakedByUrl.set(rec.url, rec);
+      ensureVirtualStripObserver();
+    }
+    if ((!rec.img || !document.body.contains(rec.img)) && rec.slotEl) {
+      const liveImg = rec.slotEl.querySelector("img");
+      if (liveImg) rec.img = liveImg;
+    }
+    if (!rec.img || !document.body.contains(rec.img)) return;
+    const safeOrigSrc =
+      rec.origSrc && rec.origSrc !== rec.bakedUrl && !(rec.bakedUrl && rec.origSrc.startsWith("blob:") && rec.url && !rec.url.startsWith("blob:"))
+        ? rec.origSrc
+        : rec.url || rec.origSrc || "";
     if (state.overlaysVisible && rec.bakedUrl) {
       if (rec.origSrcset && rec.img.hasAttribute("srcset")) {
         rec.img.removeAttribute("srcset");
@@ -156,12 +202,12 @@
         rec.img.src = rec.bakedUrl;
       }
       rec.appliedBaked = true;
-    } else if (rec.appliedBaked) {
+    } else if (rec.appliedBaked || (rec.bakedUrl && rec.img.src === rec.bakedUrl)) {
       if (rec.origSrcset) {
         rec.img.setAttribute("srcset", rec.origSrcset);
       }
-      if (rec.origSrc && rec.img.src !== rec.origSrc) {
-        rec.img.src = rec.origSrc;
+      if (safeOrigSrc && rec.img.src !== safeOrigSrc) {
+        rec.img.src = safeOrigSrc;
       }
       rec.appliedBaked = false;
     }
@@ -190,14 +236,20 @@
   function getRenderedImageRect(img) {
     const rect = img.getBoundingClientRect();
     const cs = window.getComputedStyle(img);
-    const bl = parseFloat(cs.borderLeftWidth) || 0;
-    const br = parseFloat(cs.borderRightWidth) || 0;
-    const bt = parseFloat(cs.borderTopWidth) || 0;
-    const bb = parseFloat(cs.borderBottomWidth) || 0;
-    const pl = parseFloat(cs.paddingLeft) || 0;
-    const pr = parseFloat(cs.paddingRight) || 0;
-    const pt = parseFloat(cs.paddingTop) || 0;
-    const pb = parseFloat(cs.paddingBottom) || 0;
+    // getBoundingClientRect() already includes CSS transforms/zoom on the img or its ancestors,
+    // while computed border/padding remain in untransformed CSS px -> rescale them into rendered px.
+    const ow = img.offsetWidth || 0;
+    const oh = img.offsetHeight || 0;
+    const sx = ow > 0 && rect.width > 0 ? rect.width / ow : 1;
+    const sy = oh > 0 && rect.height > 0 ? rect.height / oh : 1;
+    const bl = (parseFloat(cs.borderLeftWidth) || 0) * sx;
+    const br = (parseFloat(cs.borderRightWidth) || 0) * sx;
+    const bt = (parseFloat(cs.borderTopWidth) || 0) * sy;
+    const bb = (parseFloat(cs.borderBottomWidth) || 0) * sy;
+    const pl = (parseFloat(cs.paddingLeft) || 0) * sx;
+    const pr = (parseFloat(cs.paddingRight) || 0) * sx;
+    const pt = (parseFloat(cs.paddingTop) || 0) * sy;
+    const pb = (parseFloat(cs.paddingBottom) || 0) * sy;
 
     const contentLeft = rect.left + bl + pl;
     const contentTop = rect.top + bt + pt;
@@ -215,7 +267,9 @@
         width: contentW,
         height: contentH,
         right: contentLeft + contentW,
-        bottom: contentTop + contentH
+        bottom: contentTop + contentH,
+        scaleX: sx,
+        scaleY: sy
       };
     }
 
@@ -226,8 +280,8 @@
       drawnW = natW * scale;
       drawnH = natH * scale;
     } else if (fit === "none") {
-      drawnW = natW;
-      drawnH = natH;
+      drawnW = natW * sx;
+      drawnH = natH * sy;
     }
 
     const posTokens = String(cs.objectPosition || "50% 50%").trim().split(/\s+/);
@@ -236,7 +290,7 @@
       if ((isX && tok === "left") || (!isX && tok === "top")) return 0;
       if ((isX && tok === "right") || (!isX && tok === "bottom")) return freeSpace;
       if (tok.endsWith("%")) return (parseFloat(tok) / 100) * freeSpace;
-      if (tok.endsWith("px")) return parseFloat(tok) || 0;
+      if (tok.endsWith("px")) return (parseFloat(tok) || 0) * (isX ? sx : sy);
       return freeSpace * 0.5;
     };
 
@@ -251,14 +305,43 @@
       width: drawnW,
       height: drawnH,
       right: left + drawnW,
-      bottom: top + drawnH
+      bottom: top + drawnH,
+      scaleX: sx,
+      scaleY: sy
     };
+  }
+
+  // ResizeObserver keeps badge/overlay anchored when reader resizes containers without firing window resize
+  const _resizeObservedEls = new WeakSet();
+  let _layoutResizeObserver = null;
+  function observeLayoutResize(el) {
+    if (!el || typeof ResizeObserver === "undefined") return;
+    if (_resizeObservedEls.has(el)) return;
+    if (!_layoutResizeObserver) {
+      _layoutResizeObserver = new ResizeObserver(() => scheduleSyncPositions());
+    }
+    try {
+      _layoutResizeObserver.observe(el);
+      _resizeObservedEls.add(el);
+    } catch {
+      /* ignore non-element */
+    }
   }
 
   function syncCanvasPosition(rec) {
     if (!rec.img || !document.body.contains(rec.img)) {
-      removePageRecord(rec.img);
-      return;
+      if (rec.slotEl) {
+        const liveImg = rec.slotEl.querySelector("img");
+        if (liveImg) {
+          rec.img = liveImg;
+        } else {
+          if (rec.badge) rec.badge.style.display = "none";
+          return;
+        }
+      } else {
+        removePageRecord(rec.img);
+        return;
+      }
     }
     // In Single/Double Page readers, the same <img> element may have its src swapped on Next Page
     const liveUrl = window.CTHScanner.resolveImageUrl(rec.img);
@@ -277,6 +360,8 @@
     if (rec.bakedUrl) {
       applyBakedImage(rec);
     }
+    observeLayoutResize(rec.img);
+    if (rec.slotEl) observeLayoutResize(rec.slotEl);
 
     if (rec.badge) {
       const rect = getRenderedImageRect(rec.img);
@@ -289,7 +374,15 @@
   }
 
   function syncAllPositions() {
+    const seen = new Set();
     for (const rec of Array.from(state.pageRecords.values())) {
+      if (!rec || seen.has(rec)) continue;
+      seen.add(rec);
+      syncCanvasPosition(rec);
+    }
+    for (const rec of Array.from(virtualBakedByUrl.values())) {
+      if (!rec || seen.has(rec)) continue;
+      seen.add(rec);
       syncCanvasPosition(rec);
     }
   }
@@ -1789,9 +1882,9 @@
             const dataUrl = await getPageDataUrl(p.img, p.url);
             const im = await loadImageFromDataUrl(dataUrl);
             const isColor = isColorPage(im);
-            const isManhwaInput =
-              state.settings.comicType === "manhwa" || state.settings.comicType === "manhua";
-            const isBlank = isBlankImage(im) || (isManhwaInput && isLikelyNoTextArtSlice(im));
+            const isManhuaInput = state.settings.comicType === "manhua";
+            // For Manhwa: never aggressively drop slices via isLikelyNoTextArtSlice (keep 100% of pages with any art/text!)
+            const isBlank = isBlankImage(im) || (isManhuaInput && isLikelyNoTextArtSlice(im));
             const { hash: imageHash, aspect: imageAspect } = computeImageDHash(im);
             const aiDataUrl =
               isBlank || (mode === "long_strip" && im.naturalHeight > 2800 && im.naturalHeight / Math.max(1, im.naturalWidth) > 3.0)
@@ -1960,6 +2053,7 @@
           if (cachedSource === "dhash") hashCachedCount++;
           completedPageIndices.add(it.idx);
           const rec = ensureCanvasForPage(it.p.img, it.p.url);
+          if (it.p.slotEl && !rec.slotEl) rec.slotEl = it.p.slotEl;
           rec.bubbles = cachedData.bubbles;
           rec.context_summary = cachedData.context_summary || "";
           rec.imageHash = it.imageHash || "";
@@ -2020,7 +2114,55 @@
 
       // STEP 4 & 5: Up to 4 parallel workers pinned 1-to-1 to high-quota models (with Manhwa bundling & optional Fast Mode 2-up manga stitch!)
       const cType = state.settings.comicType || "manga";
+      const isManhwaStrict = cType === "manhwa";
       const isManhwaType = cType === "manhwa" || cType === "manhua";
+      // Manhwa 100%-completeness retry & throttle state (strictly scoped to manhwa!)
+      const manhwaRetryQueue = [];
+      const manhwaRetriedSet = new Set();
+      const manhwaEmptySet = new Set();
+      const manhwaFailedMap = new Map(); // itemIdx -> lastErrMsg
+      let manhwaConsecutive503 = 0;
+      let manhwaConcurrencyCap = 4;
+      const pushManhwaRetry = (failedBundle, nextLevel) => {
+        if (!failedBundle?.items?.length) return;
+        for (const m of failedBundle.items) manhwaRetriedSet.add(m.idx);
+        if (failedBundle.items.length > 1) {
+          const mid = Math.ceil(failedBundle.items.length / 2);
+          const leftItems = failedBundle.items.slice(0, mid);
+          const rightItems = failedBundle.items.slice(mid);
+          for (const part of [leftItems, rightItems]) {
+            if (!part.length) continue;
+            if (part.length === 1) {
+              manhwaRetryQueue.push({
+                items: part,
+                compactedList: [],
+                isBundled: false,
+                is2Up: false,
+                isTallSingle: false,
+                retryLevel: nextLevel
+              });
+            } else {
+              manhwaRetryQueue.push({
+                items: part,
+                compactedList: part.map((it) => extractCompactedSlice(it.im, 400)),
+                isBundled: true,
+                is2Up: false,
+                isTallSingle: false,
+                retryLevel: nextLevel
+              });
+            }
+          }
+        } else {
+          manhwaRetryQueue.push({
+            items: failedBundle.items,
+            compactedList: [],
+            isBundled: false,
+            is2Up: false,
+            isTallSingle: false,
+            retryLevel: nextLevel
+          });
+        }
+      };
       const useManhwaStitching = isManhwaType && toTranslate.length >= 2;
       const use2UpStitch =
         state.runFastMode === true &&
@@ -2081,12 +2223,20 @@
         const pinnedModel = workerSlots[workerIdx];
 
         while (workQueue.length > 0 && !state.cancelRequested && !limitHit) {
+          if (isManhwaStrict && workerIdx >= manhwaConcurrencyCap) {
+            await new Promise((r) => setTimeout(r, 800));
+            continue;
+          }
           const bundle = workQueue.shift();
           if (!bundle || !bundle.items?.length) break;
           const it = bundle.items[0];
           const forwardContext = getForwardPageContext(it.idx) || prevContext;
           const p = it.p;
-          const recs = bundle.items.map((item) => ensureCanvasForPage(item.p.img, item.p.url));
+          const recs = bundle.items.map((item) => {
+            const rr = ensureCanvasForPage(item.p.img, item.p.url);
+            if (item.p.slotEl && !rr.slotEl) rr.slotEl = item.p.slotEl;
+            return rr;
+          });
           const rec = recs[0];
           let pageCompleted = false;
 
@@ -2117,10 +2267,21 @@
                   prevContext: forwardContext,
                   bypassCache: true,
                   preferredModel,
-                  forceFastMode: state.runFastMode
+                  forceFastMode: state.runFastMode,
+                  suppressConsolidation: isManhwaStrict
                 });
                 if (!r.limitReached) {
-                  const splitMap = splitBundleBubblesToSlices(r.bubbles || [], stitched.segments, stitched.totalH);
+                  const rawBubbles = Array.isArray(r.bubbles) ? r.bubbles : [];
+                  if (isManhwaStrict && rawBubbles.length === 0) {
+                    const nextLv = (bundle.retryLevel || 0) + 1;
+                    pushManhwaRetry(bundle, nextLv);
+                    for (const rr of recs) setPageBadge(rr, `⏳ Lô trống — sẽ tách nhỏ dịch bù`);
+                    pageCompleted = true;
+                    resp = r;
+                    break;
+                  }
+                  if (isManhwaStrict) manhwaConsecutive503 = Math.max(0, manhwaConsecutive503 - 1);
+                  const splitMap = splitBundleBubblesToSlices(rawBubbles, stitched.segments, stitched.totalH);
                   state.quota = r.quota;
                   if (r.fastModeUsed) fastModeUsedAny = true;
                   if (typeof r.translatedChaptersCount === "number") {
@@ -2346,7 +2507,8 @@
                   prevContext: forwardContext,
                   bypassCache,
                   preferredModel,
-                  forceFastMode: state.runFastMode
+                  forceFastMode: state.runFastMode,
+                  suppressConsolidation: isManhwaStrict
                 });
                 resp = { ...r, imageDataUrl: it.dataUrl };
               }
@@ -2391,6 +2553,10 @@
                     continue;
                   }
                   // Still 0 bubbles on a non-blank page after retry: DO NOT cache it silently!
+                  if (isManhwaStrict) {
+                    manhwaEmptySet.add(it.idx);
+                    manhwaFailedMap.delete(it.idx);
+                  }
                   failedOrEmptyCount++;
                   rec.bubbles = [];
                   setPageBadge(rec, "⚠ Không thấy chữ (thử dịch lại)");
@@ -2483,14 +2649,33 @@
                 continue;
               }
 
+              if (isManhwaStrict && !isFatalConfig && !/hết hạn mức token\/RPD hôm nay|NGÀY/i.test(errMsg)) {
+                const is503Now = /503|quá tải|UNAVAILABLE|timeout|quá chậm/i.test(errMsg);
+                if (is503Now) {
+                  manhwaConsecutive503++;
+                  if (manhwaConsecutive503 >= 3) manhwaConcurrencyCap = 1;
+                  else if (manhwaConsecutive503 >= 1) manhwaConcurrencyCap = Math.min(manhwaConcurrencyCap, 2);
+                }
+                const nextLv = (bundle.retryLevel || 0) + 1;
+                if (bundle.items.length > 1 || nextLv <= 3) {
+                  pushManhwaRetry(bundle, nextLv);
+                  for (const rr of recs) {
+                    setPageBadge(rr, bundle.items.length > 1 ? `⏳ Tách nhỏ dịch bù (${nextLv})` : `⏳ Chờ dịch bù (${nextLv}/3)`);
+                  }
+                  setStatus(`⏳ Lô trang ${it.idx + 1} gặp lỗi tạm (${errMsg.slice(0, 60)}) — hạ còn ${manhwaConcurrencyCap} luồng & đưa vào hàng đợi dịch bù...`, "warn");
+                  break;
+                }
+                for (const m of bundle.items) manhwaFailedMap.set(m.idx, errMsg);
+              }
               failedOrEmptyCount++;
               logPageError(it.idx + 1, errMsg, preferredModel, {
                 attemptDurationMs: pageErr?.attemptDurationMs || 0,
                 triedModels: Array.isArray(pageErr?.triedModels) ? pageErr.triedModels : []
               });
-              setPageBadge(rec, "Bỏ qua trang lỗi");
+              for (const rr of recs) setPageBadge(rr, "Bỏ qua trang lỗi");
               console.warn("[CTH] Bỏ qua trang lỗi:", it.idx + 1, pageErr);
-              if (isOverloadOrLimit || isFatalConfig) {
+              const isDailyHardStop = isFatalConfig || /hết hạn mức token\/RPD hôm nay|NGÀY/i.test(errMsg);
+              if (isDailyHardStop || (!isManhwaStrict && isOverloadOrLimit)) {
                 limitHit = true;
                 setStatus(`⏳ Đã tạm dừng: ${errMsg}`, "warn");
                 if (!stopNoticeShown) {
@@ -2518,6 +2703,168 @@
       });
 
       await Promise.all(transWorkers);
+
+      // Manhwa automatic retry queue: drain split/failed bundles with 3s -> 6s -> 12s backoff (never drops pages silently!)
+      if (isManhwaStrict && manhwaRetryQueue.length > 0 && !state.cancelRequested && !limitHit) {
+        const backoffs = [3000, 6000, 12000];
+        let retryCursor = 0;
+        while (manhwaRetryQueue.length > 0 && !state.cancelRequested && !limitHit) {
+          const rb = manhwaRetryQueue.shift();
+          if (!rb || !rb.items?.length) continue;
+          const lv = Math.max(1, rb.retryLevel || 1);
+          const waitMs = backoffs[Math.min(backoffs.length - 1, lv - 1)];
+          const rRecs = rb.items.map((item) => ensureCanvasForPage(item.p.img, item.p.url));
+          const rIt = rb.items[0];
+          const rModel = workerSlots[retryCursor % workerSlots.length];
+          retryCursor++;
+          for (const rr of rRecs) {
+            setPageBadge(rr, `🔄 Dịch bù lần ${lv} (chờ ${Math.round(waitMs / 1000)}s)...`);
+          }
+          setStatus(`🔄 Hàng đợi dịch bù Manhwa: còn ${manhwaRetryQueue.length + 1} mục (trang ${rIt.idx + 1}, chờ ${Math.round(waitMs / 1000)}s)...`, "warn");
+          await new Promise((r) => setTimeout(r, waitMs));
+          if (state.cancelRequested || limitHit) break;
+          try {
+            let rrResp;
+            if (rb.isBundled && rb.items.length > 1) {
+              const stitched = stitchCompactedBundleForAI(rb, 0.58);
+              rrResp = await sendBg({
+                type: "TRANSLATE_PAGE",
+                imageUrl: "",
+                inlineDataUrl: stitched.dataUrl,
+                pageTitle: document.title,
+                pageUrl: window.location.href,
+                pageIndex: rIt.idx + 1,
+                totalPages: pages.length,
+                prevContext: getForwardPageContext(rIt.idx) || prevContext,
+                bypassCache: true,
+                preferredModel: rModel,
+                forceFastMode: state.runFastMode,
+                suppressConsolidation: true
+              });
+              if (rrResp.limitReached) {
+                limitHit = true;
+                break;
+              }
+              const rawB = Array.isArray(rrResp.bubbles) ? rrResp.bubbles : [];
+              if (rawB.length === 0) {
+                pushManhwaRetry(rb, lv + 1);
+                continue;
+              }
+              const splitMap = splitBundleBubblesToSlices(rawB, stitched.segments, stitched.totalH);
+              state.quota = rrResp.quota;
+              if (rrResp.context_summary) prevContext = rrResp.context_summary;
+              for (let mi = 0; mi < rb.items.length; mi++) {
+                const m = rb.items[mi];
+                const mRec = rRecs[mi];
+                const mB = splitMap.get(m.idx) || [];
+                mRec.bubbles = mB;
+                mRec.context_summary = rrResp.context_summary || prevContext;
+                mRec.sourceDataUrl = m.dataUrl;
+                mRec.imageHash = m.imageHash || "";
+                mRec.imageAspect = m.imageAspect || 0;
+                completedPageIndices.add(m.idx);
+                manhwaFailedMap.delete(m.idx);
+                if (mB.length === 0) manhwaEmptySet.add(m.idx);
+                else manhwaEmptySet.delete(m.idx);
+                totalBubbles += mB.length;
+                translatedCount++;
+                renderedCount++;
+                if (mRec.sourceDataUrl && mB.length > 0) {
+                  pagesToBake.push({ rec: mRec, pageIndex: m.idx + 1, fromCache: false, cacheSource: "retry_bundle", usedModel: rrResp.usedModel || rModel });
+                  setPageBadge(mRec, "✓ Đã dịch bù (chờ xuất)");
+                } else {
+                  setPageBadge(mRec, "");
+                }
+              }
+            } else {
+              const aiUrl = compressForAI(rIt.im, 540, 0.58, 768);
+              rrResp = await sendBg({
+                type: "TRANSLATE_PAGE",
+                imageUrl: rIt.p.url.startsWith("blob:") ? "" : rIt.p.url,
+                inlineDataUrl: aiUrl,
+                imageHash: rIt.imageHash || "",
+                imageAspect: rIt.imageAspect || 0,
+                pageTitle: document.title,
+                pageUrl: window.location.href,
+                pageIndex: rIt.idx + 1,
+                totalPages: pages.length,
+                prevContext: getForwardPageContext(rIt.idx) || prevContext,
+                bypassCache: true,
+                preferredModel: rModel,
+                forceFastMode: false,
+                suppressConsolidation: true
+              });
+              if (rrResp.limitReached) {
+                limitHit = true;
+                break;
+              }
+              state.quota = rrResp.quota;
+              if (rrResp.context_summary) prevContext = rrResp.context_summary;
+              const bList = Array.isArray(rrResp.bubbles) ? rrResp.bubbles : [];
+              const mRec = rRecs[0];
+              mRec.bubbles = bList;
+              mRec.context_summary = rrResp.context_summary || prevContext;
+              mRec.sourceDataUrl = rIt.dataUrl;
+              mRec.imageHash = rIt.imageHash || "";
+              mRec.imageAspect = rIt.imageAspect || 0;
+              completedPageIndices.add(rIt.idx);
+              manhwaFailedMap.delete(rIt.idx);
+              if (bList.length === 0) {
+                manhwaEmptySet.add(rIt.idx);
+                setPageBadge(mRec, "");
+              } else {
+                manhwaEmptySet.delete(rIt.idx);
+                totalBubbles += bList.length;
+                pagesToBake.push({ rec: mRec, pageIndex: rIt.idx + 1, fromCache: false, cacheSource: "retry_single", usedModel: rrResp.usedModel || rModel });
+                setPageBadge(mRec, "✓ Đã dịch bù (chờ xuất)");
+              }
+              translatedCount++;
+              renderedCount++;
+            }
+          } catch (retryErr) {
+            const rMsg = retryErr?.message || String(retryErr);
+            const isDailyStop = /API Key không hợp lệ|Khu vực mạng không được|hết hạn mức token\/RPD hôm nay|NGÀY/i.test(rMsg);
+            if (isDailyStop) {
+              limitHit = true;
+              for (const m of rb.items) manhwaFailedMap.set(m.idx, rMsg);
+              logPageError(rIt.idx + 1, rMsg, rModel, {
+                attemptDurationMs: retryErr?.attemptDurationMs || 0,
+                triedModels: Array.isArray(retryErr?.triedModels) ? retryErr.triedModels : []
+              });
+              break;
+            }
+            if (rb.items.length > 1 || lv < 3) {
+              pushManhwaRetry(rb, lv + 1);
+            } else {
+              manhwaFailedMap.set(rIt.idx, rMsg);
+              logPageError(rIt.idx + 1, rMsg, rModel, {
+                attemptDurationMs: retryErr?.attemptDurationMs || 0,
+                triedModels: Array.isArray(retryErr?.triedModels) ? retryErr.triedModels : []
+              });
+              setPageBadge(rRecs[0], "⚠ Lỗi dịch bù");
+            }
+          }
+        }
+      }
+
+      if (isManhwaStrict) {
+        const failedPageNumbers = Array.from(manhwaFailedMap.keys()).map((i) => i + 1).sort((a, b) => a - b);
+        const manhwaStats = {
+          totalPages: pages.length,
+          queuedPages: toTranslate.length,
+          translatedPages: completedPageIndices.size,
+          emptyPages: manhwaEmptySet.size,
+          retriedPages: manhwaRetriedSet.size,
+          failedPages: failedPageNumbers.length,
+          failedPageNumbers,
+          pageUrl: window.location.href,
+          updatedAt: new Date().toISOString()
+        };
+        try {
+          if (chrome?.storage?.local) chrome.storage.local.set({ lastManhwaStats: manhwaStats });
+        } catch {}
+        console.info("[CTH][ManhwaStats]", manhwaStats);
+      }
 
       // STEP 5: Bake & apply ALL finished pages together into permanent images (zero scroll drift!)
       stepTrans.status = limitHit ? "error" : "done";
@@ -2580,10 +2927,14 @@
           : seriesChapCount > 0 && seriesChapCount < 10
             ? ` • 🧠 Ngữ cảnh bộ ${seriesChapCount}/10 chap`
             : "";
-        const warnEmptyNote = failedOrEmptyCount > 0 ? ` • ⚠ ${failedOrEmptyCount} trang bỏ qua/trống` : "";
+        const warnEmptyNote = isManhwaStrict
+          ? ` • Đủ ${completedPageIndices.size}/${pages.length} (trống ${manhwaEmptySet.size}, dịch bù ${manhwaRetriedSet.size}, lỗi ${manhwaFailedMap.size})`
+          : failedOrEmptyCount > 0
+            ? ` • ⚠ ${failedOrEmptyCount} trang bỏ qua/trống`
+            : "";
         setStatus(
           `✓ Xong ${renderedCount}/${pages.length} trang (${totalBubbles} vùng chữ) trong ${stepDone.sec}s!${cacheNote}${modeNote}${warnEmptyNote}${qText}`,
-          q?.isWarning || failedOrEmptyCount > 0 ? "warn" : "info"
+          q?.isWarning || (isManhwaStrict ? manhwaFailedMap.size > 0 : failedOrEmptyCount > 0) ? "warn" : "info"
         );
       }
     } catch (err) {
@@ -3065,7 +3416,17 @@
 
     for (let i = 0; i < pendingPages.length; i++) {
       const p = pendingPages[i];
-      const pageIdx = pages.indexOf(p);
+      // Virtualized long-strip readers (MangaFire) mount only a window of .reader-page slots,
+      // so pages.indexOf(p) is the ordinal among MOUNTED pages, not the chapter page index.
+      // Always read the real slot index from data-index / slotIndex when available.
+      const slotElIdx = p?.img?.closest?.(".reader-page[data-index]");
+      const rawSlotAttr = slotElIdx ? slotElIdx.getAttribute("data-index") : p?.slotEl?.getAttribute?.("data-index");
+      const pageIdx =
+        rawSlotAttr !== null && rawSlotAttr !== undefined && Number.isFinite(Number(rawSlotAttr))
+          ? Number(rawSlotAttr)
+          : Number.isFinite(Number(p?.slotIndex))
+            ? Number(p.slotIndex)
+            : pages.indexOf(p);
       const chapHit = pageIdx >= 0 ? chapPagesByIdx[String(pageIdx)] : null;
       const urlHit = urlHits[p.url] || null;
       const hit =

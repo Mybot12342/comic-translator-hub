@@ -4,6 +4,8 @@
   const AD_HINT_RE = /(ads|banner|logo|avatar|icon|emoji|thumb|sponsor|promo|button|badge|comment|cover|recommend|related|sidebar|widget)/i;
 
   const READER_SELECTORS = [
+    ".reader-strip",
+    ".reader-surface",
     ".md--pages",
     ".md--reader-pages",
     "[class*='reader-pages']",
@@ -277,6 +279,76 @@
         onProgress(100);
       }
       return scanComicPages("wide_strip", readingOrder);
+    }
+
+    // Virtualized long-strip reader (e.g. MangaFire: div.reader-page[data-index] mounts/unmounts <img> by viewport window!)
+    const virtualSlots = Array.from(document.querySelectorAll(".reader-page[data-index]"));
+    if (virtualSlots.length >= 2) {
+      const startY = window.scrollY;
+      const collected = new Map();
+      const collectMounted = () => {
+        for (const slot of virtualSlots) {
+          const idxRaw = slot.getAttribute("data-index");
+          const slotIdx = Number.isFinite(Number(idxRaw)) ? Number(idxRaw) : -1;
+          if (slotIdx < 0) continue;
+          const img = slot.querySelector("img");
+          if (!img) continue;
+          const url = resolveImageUrl(img);
+          if (!url) continue;
+          const prev = collected.get(slotIdx);
+          if (!prev || prev.url !== url || !document.body.contains(prev.img)) {
+            collected.set(slotIdx, {
+              img,
+              url,
+              slotEl: slot,
+              slotIndex: slotIdx,
+              isVirtualized: true
+            });
+          }
+        }
+      };
+
+      collectMounted();
+      const stepStride = Math.max(4, Math.floor((window.innerHeight * 2.2) / Math.max(400, virtualSlots[0]?.getBoundingClientRect().height || 1000)));
+      for (let i = 0; i < virtualSlots.length; i += stepStride) {
+        const slot = virtualSlots[i];
+        if (!collected.has(Number(slot.getAttribute("data-index")))) {
+          slot.scrollIntoView({ behavior: "instant", block: "center" });
+          await new Promise((r) => setTimeout(r, 140));
+          collectMounted();
+          if (onProgress) onProgress(Math.round(((i + 1) / virtualSlots.length) * 100));
+        }
+      }
+      // Second targeted pass for any slots that hadn't mounted an <img> yet
+      for (const slot of virtualSlots) {
+        const slotIdx = Number(slot.getAttribute("data-index"));
+        if (!collected.has(slotIdx)) {
+          slot.scrollIntoView({ behavior: "instant", block: "center" });
+          for (let tries = 0; tries < 5; tries++) {
+            await new Promise((r) => setTimeout(r, 120));
+            collectMounted();
+            if (collected.has(slotIdx)) break;
+          }
+        }
+      }
+      if (onProgress) onProgress(100);
+      window.scrollTo({ top: startY, behavior: "instant" });
+      await new Promise((r) => setTimeout(r, 180));
+      collectMounted();
+
+      if (collected.size > 0) {
+        const orderedPages = Array.from(collected.values())
+          .sort((a, b) => a.slotIndex - b.slotIndex)
+          .map((it, idx) => ({
+            img: it.img,
+            url: it.url,
+            index: idx + 1,
+            slotEl: it.slotEl,
+            slotIndex: it.slotIndex,
+            isVirtualized: true
+          }));
+        return { mode: "long_strip", pages: orderedPages };
+      }
     }
 
     // Long strip: vertical scroll
