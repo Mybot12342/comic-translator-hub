@@ -43,11 +43,147 @@ import {
   QuotaExceededError,
   consolidateSeriesMemory,
   resetRuntimeRateState,
-  translateComicImage
+  translateComicImage,
+  translateLocalBlocksTextOnly
 } from "./lib/translator.js";
 
 // Prevent duplicate background memory consolidation jobs per series across parallel workers
 const _consolidatingSeries = new Set();
+// Persistent ring buffer of recent per-page bubble coordinate debug traces (survives MV3 SW sleep)
+const COORD_DEBUG_KEY = "recentBubbleCoords";
+const COORD_DEBUG_MAX = 10;
+let _coordDebugChain = Promise.resolve();
+
+function sanitizeCoordDebugEntry(entry) {
+  if (!entry || typeof entry !== "object") return null;
+  const rawBubbles = Array.isArray(entry.bubbles) ? entry.bubbles.slice(0, 60) : [];
+  return {
+    time: entry.time || new Date().toISOString(),
+    pageIndex: Number(entry.pageIndex ?? entry.pageIdx ?? 0) || 0,
+    usedModel: String(entry.usedModel ?? entry.model ?? ""),
+    fromCache: Boolean(entry.fromCache),
+    cacheSource: String(entry.cacheSource || ""),
+    imgW: Number(entry.imgW || 0) || 0,
+    imgH: Number(entry.imgH || 0) || 0,
+    bubbles: rawBubbles.map((b) => ({
+      id: String(b?.id || ""),
+      rawBox: Array.isArray(b?.rawBox) ? b.rawBox.slice(0, 4) : null,
+      normBox: Array.isArray(b?.normBox) ? b.normBox.slice(0, 4) : null,
+      finalBox: Array.isArray(b?.finalBox) ? b.finalBox.slice(0, 4) : null,
+      wasSplit: Boolean(b?.wasSplit),
+      maskType: String(b?.maskType || ""),
+      bgType: String(b?.bgType || ""),
+      snapped: Boolean(b?.snapped),
+      narrowGuard: Boolean(b?.narrowGuard),
+      skippedReason: String(b?.skippedReason || ""),
+      text_vi: String(b?.text_vi || "").slice(0, 80)
+    }))
+  };
+}
+
+async function readRecentCoordDebug() {
+  try {
+    if (chrome.storage?.session) {
+      const s = await chrome.storage.session.get(COORD_DEBUG_KEY);
+      if (Array.isArray(s?.[COORD_DEBUG_KEY]) && s[COORD_DEBUG_KEY].length > 0) {
+        return s[COORD_DEBUG_KEY].slice(-COORD_DEBUG_MAX);
+      }
+    }
+  } catch {
+    // fallback to storage.local
+  }
+  try {
+    const l = await chrome.storage.local.get(COORD_DEBUG_KEY);
+    if (Array.isArray(l?.[COORD_DEBUG_KEY])) {
+      return l[COORD_DEBUG_KEY].slice(-COORD_DEBUG_MAX);
+    }
+  } catch {
+    // non-fatal
+  }
+  return [];
+}
+
+function appendRecentCoordDebug(entry) {
+  const clean = sanitizeCoordDebugEntry(entry);
+  if (!clean) return Promise.resolve([]);
+  _coordDebugChain = _coordDebugChain
+    .catch(() => {})
+    .then(async () => {
+      const list = await readRecentCoordDebug();
+      list.push(clean);
+      const trimmed = list.slice(-COORD_DEBUG_MAX);
+      if (chrome.storage?.session) {
+        await chrome.storage.session.set({ [COORD_DEBUG_KEY]: trimmed }).catch(() => {});
+      }
+      await chrome.storage.local.set({ [COORD_DEBUG_KEY]: trimmed }).catch(() => {});
+      return trimmed;
+    });
+  return _coordDebugChain;
+}
+
+async function mirrorErrorLogsToSession(logs) {
+  try {
+    if (chrome.storage?.session && Array.isArray(logs)) {
+      await chrome.storage.session.set({ errorLogs: logs.slice(0, 80) });
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+async function getPersistentErrorLogs() {
+  try {
+    const localLogs = await getErrorLogs();
+    if (Array.isArray(localLogs) && localLogs.length > 0) return localLogs;
+  } catch {
+    // fallback to session
+  }
+  try {
+    if (chrome.storage?.session) {
+      const s = await chrome.storage.session.get("errorLogs");
+      if (Array.isArray(s?.errorLogs)) return s.errorLogs;
+    }
+  } catch {
+    // non-fatal
+  }
+  return [];
+}
+
+async function recordModelAttemptErrors({
+  attemptErrors,
+  seriesTitle = "",
+  chapterTitle = "",
+  pageIndex = 0,
+  pageUrl = "",
+  finalModel = ""
+}) {
+  if (!Array.isArray(attemptErrors) || attemptErrors.length === 0) return;
+  for (const ae of attemptErrors.slice(0, 6)) {
+    const model = String(ae?.model || "");
+    const code = String(ae?.reasonCode || "err");
+    const statusTag = ae?.status ? `HTTP ${ae.status}` : code;
+    const suffix = finalModel && finalModel !== model ? ` → fallback ${finalModel}` : "";
+    const detail = String(ae?.detail || "").slice(0, 200);
+    const logs = await addErrorLog({
+      seriesTitle: seriesTitle || "Model fallback",
+      chapterTitle: chapterTitle || "",
+      pageIndex: Number(pageIndex) || 0,
+      pageUrl: String(pageUrl || ""),
+      reason: `[${statusTag}/${code}] ${detail || code}${suffix}`,
+      model,
+      attemptDurationMs: Number(ae?.durationMs || 0),
+      triedModels: [model, ...(finalModel && finalModel !== model ? [finalModel] : [])],
+      finishReason: String(ae?.finishReason || ""),
+      blockReason: String(ae?.blockReason || ""),
+      rawPreview: String(ae?.rawPreview || "").slice(0, 200),
+      partsCount: Number(ae?.partsCount || 0),
+      thoughtParts: Number(ae?.thoughtParts || 0),
+      parseFailed: Boolean(ae?.parseFailed),
+      failureNotes: [`${model}:${code}`]
+    });
+    await mirrorErrorLogsToSession(logs);
+  }
+}
 
 async function runSeriesConsolidation(seriesTitle, { auto = false } = {}) {
   const cleanTitle = String(seriesTitle || "").trim();
@@ -338,8 +474,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         ok: false,
         error: err?.message || String(err),
         quotaExceeded: err instanceof QuotaExceededError,
+        isSafetyBlocked: Boolean(err?.isSafetyBlocked),
         attemptDurationMs: Number(err?.attemptDurationMs || 0),
-        triedModels: Array.isArray(err?.triedModels) ? err.triedModels : []
+        triedModels: Array.isArray(err?.triedModels) ? err.triedModels : [],
+        failureNotes: Array.isArray(err?.failureNotes) ? err.failureNotes : [],
+        finishReason: String(err?.finishReason || ""),
+        blockReason: String(err?.blockReason || ""),
+        rawPreview: String(err?.rawPreview || ""),
+        partsCount: Number(err?.partsCount || 0),
+        thoughtParts: Number(err?.thoughtParts || 0),
+        parseFailed: Boolean(err?.parseFailed)
       });
     });
   return true; // keep channel open for async response
@@ -352,7 +496,7 @@ async function handleMessage(msg, sender) {
       const quota = await getQuotaStatus(settings, getTpmSnapshot());
       const seriesLibrary = await getSeriesLibrary();
       const history = await getHistory();
-      const errorLogs = await getErrorLogs();
+      const errorLogs = await getPersistentErrorLogs();
       const discoveredModels = await getDiscoveredModels();
       const memoryStats = await getMemoryStats();
       return { settings, quota, seriesLibrary, history, errorLogs, discoveredModels, memoryStats };
@@ -361,8 +505,9 @@ async function handleMessage(msg, sender) {
     case "EXPORT_DIAGNOSTIC_REPORT": {
       const settings = await getSettings();
       const quota = await getQuotaStatus(settings, getTpmSnapshot());
-      const errorLogs = await getErrorLogs();
-      const caps = await chrome.storage.local.get(["modelCapabilitiesCache", "lastManhwaStats"]);
+      const errorLogs = await getPersistentErrorLogs();
+      const recentBubbleCoords = await readRecentCoordDebug();
+      const caps = await chrome.storage.local.get(["modelCapabilitiesCache", "lastChapterStats", "lastManhwaStats"]);
       const redact = (v) => {
         if (typeof v === "string") return v.replace(/AIza[0-9A-Za-z_\-]{20,}/g, "[REDACTED]");
         if (Array.isArray(v)) return v.map(redact);
@@ -377,6 +522,10 @@ async function handleMessage(msg, sender) {
       };
       const logs = (errorLogs || []).slice(0, 50);
       const durations = logs.map((l) => Number(l.attemptDurationMs) || 0).filter(Boolean);
+      const activeChapterStats = caps.lastChapterStats || caps.lastManhwaStats || null;
+      const isManhwaActive =
+        activeChapterStats?.comicType === "manhwa" ||
+        (!caps.lastChapterStats && settings.comicType === "manhwa" && Boolean(caps.lastManhwaStats));
       return {
         report: redact({
           generatedAt: new Date().toISOString(),
@@ -386,7 +535,19 @@ async function handleMessage(msg, sender) {
             count503: logs.filter((l) => /503|UNAVAILABLE/i.test(JSON.stringify(l))).length,
             count429: logs.filter((l) => /429|RESOURCE_EXHAUSTED/i.test(JSON.stringify(l))).length,
             count400: logs.filter((l) => /\b400\b/.test(JSON.stringify(l))).length,
-            emptyOrBadJson: logs.filter((l) => /tr\u1ed1ng|empty|json/i.test(JSON.stringify(l))).length,
+            countSafety: logs.filter((l) =>
+              Boolean(l.blockReason) ||
+              /SAFETY|PROHIBITED|BLOCKLIST|IMAGE_SAFETY|bộ lọc an toàn/i.test(`${l.finishReason || ""} ${l.reason || ""}`)
+            ).length,
+            countMaxTokens: logs.filter((l) =>
+              l.finishReason === "MAX_TOKENS" || /MAX_TOKENS/i.test(String(l.reason || ""))
+            ).length,
+            emptyOrBadJson: logs.filter((l) =>
+              Boolean(l.parseFailed) ||
+              (typeof l.parsedCount === "number" && l.parsedCount === 0) ||
+              (Number(l.partsCount || 0) > 0 && Number(l.thoughtParts || 0) >= Number(l.partsCount || 0)) ||
+              /trống|rỗng|empty|bad_json|bad_schema|thought_only|json|0 vùng chữ|không trả về nội dung/i.test(JSON.stringify(l))
+            ).length,
             avgAttemptMs: durations.length ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length) : 0,
             maxAttemptMs: durations.length ? Math.max(...durations) : 0
           },
@@ -394,7 +555,9 @@ async function handleMessage(msg, sender) {
           quota,
           tpmSnapshot: getTpmSnapshot(),
           modelCapabilitiesCache: caps.modelCapabilitiesCache || null,
-          lastManhwaStats: caps.lastManhwaStats || null,
+          lastChapterStats: activeChapterStats,
+          lastManhwaStats: isManhwaActive ? (caps.lastManhwaStats || activeChapterStats) : null,
+          recentBubbleCoords: recentBubbleCoords.slice(-COORD_DEBUG_MAX),
           errorLogs: logs
         })
       };
@@ -554,13 +717,24 @@ async function handleMessage(msg, sender) {
         reason: msg.reason,
         model: msg.model || "",
         attemptDurationMs: msg.attemptDurationMs || 0,
-        triedModels: Array.isArray(msg.triedModels) ? msg.triedModels : []
+        triedModels: Array.isArray(msg.triedModels) ? msg.triedModels : [],
+        finishReason: msg.finishReason || "",
+        blockReason: msg.blockReason || "",
+        rawPreview: msg.rawPreview || "",
+        partsCount: Number(msg.partsCount || 0),
+        thoughtParts: Number(msg.thoughtParts || 0),
+        parseFailed: Boolean(msg.parseFailed),
+        parsedCount: typeof msg.parsedCount === "number" ? msg.parsedCount : null,
+        filteredCount: typeof msg.filteredCount === "number" ? msg.filteredCount : null,
+        failureNotes: Array.isArray(msg.failureNotes) ? msg.failureNotes : []
       });
+      await mirrorErrorLogsToSession(errorLogs);
       return { errorLogs };
     }
 
     case "CLEAR_ERROR_LOGS": {
       const errorLogs = await clearErrorLogs();
+      await mirrorErrorLogsToSession([]);
       return { errorLogs };
     }
 
@@ -779,9 +953,203 @@ async function handleMessage(msg, sender) {
       return { saved: true };
     }
 
+    case "REPORT_COORD_DEBUG": {
+      if (msg.entry && typeof msg.entry === "object") {
+        await appendRecentCoordDebug(msg.entry);
+      }
+      return { saved: true };
+    }
+
     case "GET_PIPELINE": {
       const { pipelineStatus = null } = await chrome.storage.local.get("pipelineStatus");
       return { pipelineStatus };
+    }
+
+    case "CHECK_LOCAL_AI_HEALTH": {
+      const settings = await getSettings();
+      const baseUrl = String(settings.localAiUrl || "http://127.0.0.1:8765").replace(/\/+$/, "");
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 1800);
+      try {
+        const res = await fetch(`${baseUrl}/health`, { method: "GET", signal: controller.signal });
+        clearTimeout(timer);
+        if (!res.ok) return { online: false, status: res.status };
+        const data = await res.json();
+        const allowedProfiles = new Set(["weak", "medium", "strong"]);
+        const detected = String(data?.active_profile || "").trim().toLowerCase();
+        const validDetected = allowedProfiles.has(detected) ? detected : "";
+        if (validDetected && validDetected !== settings.localAiProfile) {
+          await saveSettings({ localAiProfile: validDetected });
+        }
+        return {
+          online: Boolean(data?.ok),
+          device: String(data?.device || "GPU"),
+          modelsLoaded: Boolean(data?.models_loaded),
+          activeProfile: validDetected || settings.localAiProfile || "",
+          profiles: data?.profiles || null,
+          detector: String(data?.detector || ""),
+          languages: Array.isArray(data?.languages) ? data.languages : []
+        };
+      } catch {
+        clearTimeout(timer);
+        return { online: false, savedProfile: settings.localAiProfile || "" };
+      }
+    }
+
+    case "SET_LOCAL_AI_PROFILE": {
+      const allowed = new Set(["weak", "medium", "strong"]);
+      const raw = String(msg.profile || "").trim().toLowerCase();
+      const profile = allowed.has(raw) ? raw : "medium";
+      const settings = await saveSettings({ localAiProfile: profile });
+      const baseUrl = String(settings.localAiUrl || "http://127.0.0.1:8765").replace(/\/+$/, "");
+      let syncedToServer = false;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 1800);
+      try {
+        const res = await fetch(`${baseUrl}/set_profile`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ profile }),
+          signal: controller.signal
+        });
+        clearTimeout(timer);
+        syncedToServer = res.ok;
+      } catch {
+        clearTimeout(timer);
+      }
+      return { settings, profile, syncedToServer };
+    }
+
+    case "UNLOAD_LOCAL_AI": {
+      const settings = await getSettings();
+      const baseUrl = String(settings.localAiUrl || "http://127.0.0.1:8765").replace(/\/+$/, "");
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2000);
+      try {
+        const res = await fetch(`${baseUrl}/unload`, { method: "POST", signal: controller.signal });
+        clearTimeout(timer);
+        return { unloaded: res.ok };
+      } catch {
+        clearTimeout(timer);
+        return { unloaded: false };
+      }
+    }
+
+    case "LOCAL_AI_ANALYZE_PAGE": {
+      const settings = await getSettings();
+      const baseUrl = String(settings.localAiUrl || "http://127.0.0.1:8765").replace(/\/+$/, "");
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 45000);
+      try {
+        const res = await fetch(`${baseUrl}/analyze_page`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            image_base64: msg.imageDataUrl || "",
+            comic_type: msg.comicType || settings.comicType || "manga",
+            source_lang: msg.sourceLang || settings.sourceLang || "Tự động",
+            reading_order: msg.readingOrder || settings.readingOrder || "RTL",
+            clean_image: msg.cleanImage !== false,
+            filter_sfx: true,
+            profile: msg.profile || settings.localAiProfile || null
+          }),
+          signal: controller.signal
+        });
+        clearTimeout(timer);
+        if (!res.ok) {
+          const errTxt = await res.text().catch(() => "");
+          throw new Error(`Local AI HTTP ${res.status}: ${errTxt.slice(0, 180)}`);
+        }
+        const data = await res.json();
+        return {
+          blocks: Array.isArray(data?.blocks) ? data.blocks : [],
+          cleanedImageDataUrl: String(data?.cleaned_image_data_url || ""),
+          device: String(data?.device || ""),
+          timingsMs: data?.timings_ms || null
+        };
+      } catch (err) {
+        clearTimeout(timer);
+        throw new Error(`Không kết nối được Local AI (${baseUrl}): ${err?.message || err}`);
+      }
+    }
+
+    case "TRANSLATE_LOCAL_BATCH": {
+      const {
+        pagesPayload = [],
+        pageTitle = "",
+        pageUrl = "",
+        prevContext = ""
+      } = msg;
+      const settings = await getSettings();
+      const seriesTitle = normalizeSeriesKey(pageTitle, pageUrl);
+      const quota = await getQuotaStatus(settings, getTpmSnapshot());
+      if (quota.isReached) {
+        return { limitReached: true, quota };
+      }
+      const seriesMem = await getSeriesMemory(seriesTitle);
+      const glossary = seriesMem.glossary || [];
+      const effectivePrevContext = prevContext || seriesMem.lastContext || "";
+      const exhaustedModels = new Set();
+      const modelQuotasList = Object.values(quota.modelQuotas || {});
+      for (const mq of modelQuotasList) {
+        if (mq.isDailyLocked || (mq.rpdLimit > 0 && mq.usedRequests >= mq.rpdLimit)) {
+          exhaustedModels.add(mq.model);
+        }
+      }
+
+      let recordedViaCallback = false;
+      const result = await translateLocalBlocksTextOnly({
+        settings,
+        pagesPayload,
+        comicType: settings.comicType || "manga",
+        genre: settings.defaultGenre,
+        glossary,
+        prevContext: effectivePrevContext,
+        seriesProfile: seriesMem.compactProfile || "",
+        worldSummary: seriesMem.bible?.worldSummary || "",
+        pronounRules: seriesMem.bible?.pronounRules || [],
+        corrections: seriesMem.bible?.corrections || [],
+        exhaustedModels,
+        onRequestAttempt: async ({ model }) => {
+          recordedViaCallback = true;
+          await addTokenUsage({ totalTokens: 0, requests: 1 }, model);
+        },
+        onRawUsage: async ({ model, usageMeta, tokensUsed }) => {
+          recordedViaCallback = true;
+          recordTpmTokens(model, tokensUsed);
+          await addTokenUsage(usageMeta, model);
+        }
+      });
+
+      if (!recordedViaCallback && result.usedModel) {
+        recordTpmTokens(result.usedModel, result.tokensUsed);
+        await addTokenUsage(result.usageMeta || result.tokensUsed, result.usedModel);
+      }
+      const quotaAfter = await getQuotaStatus(settings, getTpmSnapshot());
+      const translatedLines = Object.values(result.translations || {})
+        .map((t) => String(t || "").trim())
+        .filter((t) => t.length >= 6 && t.length <= 110)
+        .slice(0, 8);
+      await upsertSeriesProgress({
+        seriesTitle,
+        chapterTitle: pageTitle || seriesTitle,
+        pageUrl,
+        coverUrl: "",
+        comicType: settings.comicType || "manga",
+        pagesTranslatedDelta: Math.max(1, pagesPayload.length),
+        glossaryUpdates: result.glossary_updates,
+        contextSummary: result.context_summary,
+        recentLines: translatedLines,
+        incrementConsolidation: true
+      }).catch(() => {});
+
+      return {
+        translations: result.translations || {},
+        context_summary: result.context_summary || effectivePrevContext,
+        usedModel: result.usedModel || "",
+        tokensUsed: result.tokensUsed || 0,
+        quota: quotaAfter
+      };
     }
 
     case "TRANSLATE_PAGE": {
@@ -800,7 +1168,9 @@ async function handleMessage(msg, sender) {
         singleBubble = false,
         singleColumn4Koma = false,
         skipProgressIncrement = false,
-        forceFastMode = null
+        forceFastMode = null,
+        somSlots = [],
+        patchMissedOnly = false
       } = msg;
 
       const settings = await getSettings();
@@ -966,6 +1336,8 @@ async function handleMessage(msg, sender) {
           pronounRules: seriesMem.bible?.pronounRules || [],
           corrections: seriesMem.bible?.corrections || [],
           styleExamples: seriesMem.bible?.styleExamples || [],
+          somSlots: Array.isArray(somSlots) ? somSlots : [],
+          patchMissedOnly: Boolean(patchMissedOnly),
           onRequestAttempt: async ({ model }) => {
             recordedViaCallback = true;
             await addTokenUsage({ totalTokens: 0, requests: 1 }, model);
@@ -982,11 +1354,32 @@ async function handleMessage(msg, sender) {
             await markModelDailyExhausted(item.model, item.reason);
           }
         }
+        if (Array.isArray(err?.attemptErrors) && err.attemptErrors.length > 0) {
+          await recordModelAttemptErrors({
+            attemptErrors: err.attemptErrors,
+            seriesTitle,
+            chapterTitle: pageTitle || "",
+            pageIndex,
+            pageUrl: refUrl,
+            finalModel: ""
+          }).catch(() => {});
+        }
         throw err;
       }
 
-      // 5. Save cache (skip empty 0-bubble results so we never poison cache with blank/missed pages!)
-      if (Array.isArray(result.bubbles) && result.bubbles.length > 0) {
+      if (Array.isArray(result?.attemptErrors) && result.attemptErrors.length > 0) {
+        await recordModelAttemptErrors({
+          attemptErrors: result.attemptErrors,
+          seriesTitle,
+          chapterTitle: pageTitle || "",
+          pageIndex,
+          pageUrl: refUrl,
+          finalModel: result.finalModel || result.usedModel || ""
+        }).catch(() => {});
+      }
+
+      // 5. Save cache (skip empty 0-bubble results & targeted missed-bubble patches which overlay_ui merges & saves!)
+      if (!patchMissedOnly && Array.isArray(result.bubbles) && result.bubbles.length > 0) {
         if (imageUrl) {
           await setCachedPage(imageUrl, {
             bubbles: result.bubbles,
@@ -1048,6 +1441,15 @@ async function handleMessage(msg, sender) {
         finalModel: result.finalModel || result.usedModel || "",
         attemptDurationMs: Number(result.attemptDurationMs || 0),
         triedModels: Array.isArray(result.triedModels) ? result.triedModels : [],
+        failureNotes: Array.isArray(result.failureNotes) ? result.failureNotes : [],
+        finishReason: String(result.finishReason || ""),
+        blockReason: String(result.blockReason || ""),
+        rawPreview: String(result.rawPreview || ""),
+        partsCount: Number(result.partsCount || 0),
+        thoughtParts: Number(result.thoughtParts || 0),
+        parseFailed: Boolean(result.parseFailed),
+        parsedCount: typeof result.parsedCount === "number" ? result.parsedCount : 0,
+        filteredCount: typeof result.filteredCount === "number" ? result.filteredCount : 0,
         fastModeUsed: Boolean(result.fastModeUsed),
         translatedChaptersCount: seriesMem.translatedChaptersCount,
         quota: quotaAfter

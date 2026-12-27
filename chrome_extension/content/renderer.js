@@ -196,10 +196,23 @@
     if (winW < 12 || winH < 12) return null;
 
     const totalImgArea = Math.max(1, imgW * imgH);
-    const maxAreaRatio = Math.max(0.08, Number(opts.maxAreaRatio) || 0.14);
-    const maxAllowedArea = Math.floor(totalImgArea * maxAreaRatio);
-    // darkMode: detect dark-filled speech/thought bubbles with light text (inverted polarity)
+    const capSeed = opts.areaSeedBox || seedBox;
+    const seedArea = Math.max(1, capSeed.w * capSeed.h);
     const darkMode = Boolean(opts.dark);
+    const pageCapRatio = darkMode
+      ? Math.min(0.08, Number(opts.maxAreaRatio) || 0.08)
+      : Math.min(0.28, Number(opts.maxAreaRatio) || 0.09);
+    // Hard area cap relative to BOTH page area AND seedBox (or sibling-cluster union) so flood-fill NEVER wipes a sky/panel/forehead!
+    const seedAreaCap = darkMode
+      ? Math.round(seedArea * 2.4)
+      : Math.max(Math.round(seedArea * 6.5), 52000);
+    const maxAllowedArea = Math.min(Math.floor(totalImgArea * pageCapRatio), seedAreaCap);
+    const maxMaskW = darkMode
+      ? Math.max(capSeed.w * 1.4, 48)
+      : Math.max(capSeed.w * 2.55, Math.min(imgW * 0.46, capSeed.w + 200));
+    const maxMaskH = darkMode
+      ? Math.max(capSeed.h * 1.4, 48)
+      : Math.max(capSeed.h * 2.85, Math.min(imgH * 0.44, capSeed.h + 220));
 
     const rgbAt = (gx, gy) => {
       const idx = (gy * imgW + gx) * 4;
@@ -229,8 +242,8 @@
         const gx = Math.round(sx1 + ((sx2 - sx1) * (gxi + 0.5)) / 7);
         const px = rgbAt(gx, gy);
         const ok = darkMode
-          ? px.luma <= 105 && px.spread <= 58
-          : px.luma >= 135 && px.spread <= 32;
+          ? px.luma <= 98 && px.spread <= 52
+          : px.luma >= 195 && px.spread <= 26;
         if (ok) {
           const dist = Math.hypot(gx - seedCx, gy - seedCy);
           candidates.push({ gx, gy, l: px.luma, dist });
@@ -252,16 +265,17 @@
       const startIdx = sly * winW + slx;
       if (triedGlobal[startIdx]) continue;
 
-      const isWhiteMode = !darkMode && cand.l >= 210;
+      const isWhiteMode = !darkMode && cand.l >= 218;
       const matchesTone = (gx, gy) => {
         const px = rgbAt(gx, gy);
         if (darkMode) {
-          return px.luma <= 128 && Math.abs(px.luma - cand.l) <= 30 && px.spread <= 62;
+          return px.luma <= 118 && Math.abs(px.luma - cand.l) <= 24 && px.spread <= 54;
         }
         if (isWhiteMode) {
-          return px.luma >= 180;
+          // Bright-white threshold (>= 206) catches anti-aliased letter fringes while excluding screentones/skies
+          return px.luma >= 206 && px.spread <= 26;
         }
-        return Math.abs(px.luma - cand.l) <= 26 && px.spread <= 34;
+        return px.luma >= 190 && Math.abs(px.luma - cand.l) <= 16 && px.spread <= 26;
       };
 
       const compMask = new Uint8Array(winW * winH);
@@ -308,15 +322,26 @@
         if (gy === 0) imgHitT++;
         if (gy === imgH - 1) imgHitB++;
 
-        const winSidesTouched =
-          (hitL > 12 ? 1 : 0) +
-          (hitR > 12 ? 1 : 0) +
-          (hitT > 12 ? 1 : 0) +
-          (hitB > 12 ? 1 : 0);
+        const nonImgWinSidesTouched =
+          (hitL > 12 && winX1 > 0 ? 1 : 0) +
+          (hitR > 12 && winX2 < imgW - 1 ? 1 : 0) +
+          (hitT > 12 && winY1 > 0 ? 1 : 0) +
+          (hitB > 12 && winY2 < imgH - 1 ? 1 : 0);
+        const imgSidesTouched =
+          (imgHitL > 12 ? 1 : 0) +
+          (imgHitR > 12 ? 1 : 0) +
+          (imgHitT > 12 ? 1 : 0) +
+          (imgHitB > 12 ? 1 : 0);
+        // Allow corner speech bubbles cleanly clipped at 2 actual image edges (top+right, etc.)
+        // while still rejecting any leak across 2 internal window borders or 3+ image edges!
+        const leakedSides =
+          nonImgWinSidesTouched >= 2 ||
+          (nonImgWinSidesTouched >= 1 && imgSidesTouched >= 2) ||
+          imgSidesTouched >= 3;
 
         if (
           area > maxAllowedArea ||
-          winSidesTouched >= 2 ||
+          leakedSides ||
           hitL > winH * 0.55 ||
           hitR > winH * 0.55 ||
           hitT > winW * 0.55 ||
@@ -372,10 +397,7 @@
       const bw = maxLx - minLx + 1;
       const bh = maxLy - minLy + 1;
       if (bw < 16 || bh < 14) continue;
-      if (darkMode) {
-        // A real dark speech bubble can't be much larger than the AI box (prevents latching onto hair/artwork)
-        if (bw > Math.max(seedBox.w * 1.4, 48) || bh > Math.max(seedBox.h * 1.4, 48)) continue;
-      }
+      if (bw > maxMaskW || bh > maxMaskH) continue;
 
       const pw = bw + 2;
       const ph = bh + 2;
@@ -495,8 +517,11 @@
         if (darkInteriorPixels < Math.max(16, Math.round(filledArea * 0.01))) continue;
         if (darkInteriorPixels > filledArea * 0.5) continue;
         if (overlapRatio < 0.25) continue;
+      } else if (overlapRatio < 0.22) {
+        // Reject side-adjacent white regions (e.g. bright margin right next to a dark signboard!)
+        continue;
       }
-      const candIdx = (cand.y * imgW + cand.x) * 4;
+      const candIdx = (cand.gy * imgW + cand.gx) * 4;
       const fillR = srcData[candIdx];
       const fillG = srcData[candIdx + 1];
       const fillB = srcData[candIdx + 2];
@@ -1443,19 +1468,22 @@
   function findUnclaimedCavityByShape(srcData, imgW, imgH, anchorBox, expectRect, claimedItems) {
     const cx = anchorBox.x + anchorBox.w / 2;
     const cy = anchorBox.y + anchorBox.h / 2;
-    const stepX = Math.max(anchorBox.w * 0.95, imgW * 0.22);
-    const stepY = Math.max(anchorBox.h * 0.95, imgH * 0.22);
-    const probeW = Math.max(60, Math.round(anchorBox.w * 0.85));
-    const probeH = Math.max(50, Math.round(anchorBox.h * 0.85));
+    // Keep probe radius local (up to 16% of width) so a slightly drifted bubble snaps in without ever teleporting across panels
+    const stepX = Math.min(imgW * 0.15, Math.max(anchorBox.w * 0.95, 48));
+    const stepY = Math.min(imgH * 0.10, Math.max(anchorBox.h * 0.85, 40));
+    const probeW = Math.max(48, Math.round(anchorBox.w * 0.85));
+    const probeH = Math.max(42, Math.round(anchorBox.h * 0.85));
     const dirs = [
-      [1, 1],
-      [0, 1],
-      [-1, 1],
       [1, 0],
       [-1, 0],
-      [1, -1],
+      [0, 1],
       [0, -1],
-      [-1, -1]
+      [1, 1],
+      [-1, 1],
+      [1, -1],
+      [-1, -1],
+      [1.45, 0],
+      [-1.45, 0]
     ];
     let best = null;
     let bestDist = Infinity;
@@ -1540,6 +1568,459 @@
     }
   }
 
+  const PURE_SFX_NOISE_RE =
+    /^(?:[*~•·\-–—\s]*(?:z{2,}|crack|cracks|br{2,}|slam|ka-?slam|bam|tap|vrr+|pshu+|shh+|rattling|plap|shake|thump|clack|click|beep|drip|swish|whoosh|thud|bonk|smack|snap|pop|creak|rustle|ding|ring|buzz|hum+|sizzle|splash|boom|bang|pow|wham|clank|clang|tug|twitch|shiver|tremble|gulp|sigh|huff|puff|pant|gasp|sniff|cough|yawn|snore|munch|chomp|slurp|sip|glug|pat|poke|rub|scratch|flinch|jolt|ba-?dump|doki|fwip|fwoosh|shing|zoom|skid|screech|crunch|squish|squelch|plop|bloop|boing|boop|honk|step|stomp|shuffle|knock|ding-?dong|tick|tock|beep-?beep|tap\s+tap|pat\s+pat|knock\s+knock|doki\s+doki)[!?.,…*~]*\s*)+$/i;
+
+  function isPureSfxNoise(text) {
+    const clean = String(text || "").trim();
+    if (!clean) return true;
+    if (/^[\s.…!?؟¡¿,\-~—–·•★☆♪♫♡♥*]+$/.test(clean)) return true;
+    // Short ASCII-only sound effects (<= 24 chars, no Vietnamese diacritics)
+    if (clean.length <= 24 && !/[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i.test(clean)) {
+      if (/^\*[a-z\s\-!?.,…]{1,18}\*?$/i.test(clean)) return true;
+      if (PURE_SFX_NOISE_RE.test(clean)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Fast full-page CV speech bubble scanner (used for Set-of-Mark numbering, global 1-to-1 matching,
+   * and post-render missed-bubble verification). Returns full-res masks & reading-order sorted slots.
+   */
+  function detectPageSpeechBubblesFromData(srcData, imgW, imgH, readingOrder = "RTL") {
+    if (!srcData || imgW < 80 || imgH < 80) return [];
+    const maxDim = Math.max(imgW, imgH);
+    const scale = Math.min(1, 520 / maxDim);
+    const sw = Math.max(40, Math.round(imgW * scale));
+    const sh = Math.max(40, Math.round(imgH * scale));
+    const invScale = 1 / scale;
+
+    // 1. Downsampled bright-white binary map
+    const whiteMap = new Uint8Array(sw * sh);
+    for (let sy = 0; sy < sh; sy++) {
+      const gy = Math.min(imgH - 1, Math.round(sy * invScale));
+      const rowOff = sy * sw;
+      for (let sx = 0; sx < sw; sx++) {
+        const gx = Math.min(imgW - 1, Math.round(sx * invScale));
+        const p = (gy * imgW + gx) * 4;
+        const r = srcData[p];
+        const g = srcData[p + 1];
+        const b = srcData[p + 2];
+        const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        const spread = Math.max(r, g, b) - Math.min(r, g, b);
+        if (luma >= 214 && spread <= 26) {
+          whiteMap[rowOff + sx] = 1;
+        }
+      }
+    }
+
+    const visited = new Uint8Array(sw * sh);
+    const queue = new Int32Array(sw * sh);
+    const totalSmallArea = sw * sh;
+    const minSmallArea = Math.max(95, Math.round(totalSmallArea * 0.0018));
+    const maxSmallArea = Math.round(totalSmallArea * 0.19);
+    const rawCands = [];
+
+    for (let sy = 0; sy < sh; sy++) {
+      const rowOff = sy * sw;
+      for (let sx = 0; sx < sw; sx++) {
+        const start = rowOff + sx;
+        if (!whiteMap[start] || visited[start]) continue;
+        let head = 0;
+        let tail = 0;
+        queue[tail++] = start;
+        visited[start] = 1;
+        let area = 0;
+        let minX = sx, maxX = sx, minY = sy, maxY = sy;
+        let hitL = 0, hitR = 0, hitT = 0, hitB = 0;
+
+        while (head < tail) {
+          const cur = queue[head++];
+          const cx = cur % sw;
+          const cy = (cur - cx) / sw;
+          area++;
+          if (cx < minX) minX = cx;
+          if (cx > maxX) maxX = cx;
+          if (cy < minY) minY = cy;
+          if (cy > maxY) maxY = cy;
+          if (cx === 0) hitL++;
+          if (cx === sw - 1) hitR++;
+          if (cy === 0) hitT++;
+          if (cy === sh - 1) hitB++;
+
+          if (cx > 0 && whiteMap[cur - 1] && !visited[cur - 1]) {
+            visited[cur - 1] = 1;
+            queue[tail++] = cur - 1;
+          }
+          if (cx + 1 < sw && whiteMap[cur + 1] && !visited[cur + 1]) {
+            visited[cur + 1] = 1;
+            queue[tail++] = cur + 1;
+          }
+          if (cy > 0 && whiteMap[cur - sw] && !visited[cur - sw]) {
+            visited[cur - sw] = 1;
+            queue[tail++] = cur - sw;
+          }
+          if (cy + 1 < sh && whiteMap[cur + sw] && !visited[cur + sw]) {
+            visited[cur + sw] = 1;
+            queue[tail++] = cur + sw;
+          }
+        }
+
+        if (area < minSmallArea || area > maxSmallArea) continue;
+        const bw = maxX - minX + 1;
+        const bh = maxY - minY + 1;
+        if (bw < 13 || bh < 13) continue;
+        if (bw > sw * 0.65 || bh > sh * 0.55) continue;
+        const aspect = Math.max(bw / Math.max(1, bh), bh / Math.max(1, bw));
+        if (aspect > 7.5) continue;
+        const bordersTouched =
+          (hitL > 5 ? 1 : 0) + (hitR > 5 ? 1 : 0) + (hitT > 5 ? 1 : 0) + (hitB > 5 ? 1 : 0);
+        if (bordersTouched >= 3) continue;
+        if (hitL > sh * 0.35 || hitR > sh * 0.35 || hitT > sw * 0.40 || hitB > sw * 0.40) continue;
+
+        const fullBox = {
+          x: Math.max(0, Math.floor(minX * invScale)),
+          y: Math.max(0, Math.floor(minY * invScale)),
+          w: Math.min(imgW, Math.ceil(bw * invScale)),
+          h: Math.min(imgH, Math.ceil(bh * invScale))
+        };
+        if (fullBox.w < 28 || fullBox.h < 26) continue;
+        rawCands.push(fullBox);
+      }
+    }
+
+    // 2. Verify each candidate at full resolution with detectFullWhiteBubbleMask (exact enclosed text ink)
+    const verified = [];
+    for (const fb of rawCands) {
+      const m = detectFullWhiteBubbleMask(srcData, imgW, imgH, fb, {
+        areaSeedBox: fb,
+        maxAreaRatio: 0.19
+      });
+      if (!m || Number(m.fillLuma || 0) < 208) continue;
+      const darkPx = Number(m.darkInteriorPixels || 0);
+      const area = Math.max(1, Number(m.filledArea || 0));
+      const dens = darkPx / area;
+      if (darkPx < 30 || dens < 0.015 || dens > 0.38) continue;
+      if (Number(m.fillRatio || 0) < 0.34) continue;
+      // Deduplicate against already-found masks
+      if (verified.some((v) => masksShareRegion(v.mask, m))) continue;
+
+      // Check if this white mask is a clear figure-8 double bubble with text ink in BOTH lobes
+      const div = findBubbleDivider2D(srcData, imgW, imgH, { x: m.x, y: m.y, w: m.w, h: m.h }, m);
+      if (div && div.axis === "x" && m.w >= m.h * 1.15) {
+        const halfGap = 3;
+        const lx = m.x;
+        const lw = Math.max(30, Math.round(div.splitVal - halfGap - m.x));
+        const rx = Math.round(div.splitVal + halfGap);
+        const rw = Math.max(30, Math.round(m.x + m.w - rx));
+        if (lw >= 32 && rw >= 32) {
+          verified.push({
+            mask: m,
+            box: { x: lx, y: m.y, w: lw, h: m.h },
+            centroidX: lx + lw / 2,
+            centroidY: m.y + m.h / 2,
+            darkInteriorPixels: Math.round(darkPx / 2),
+            isSplitLobe: true
+          });
+          verified.push({
+            mask: m,
+            box: { x: rx, y: m.y, w: rw, h: m.h },
+            centroidX: rx + rw / 2,
+            centroidY: m.y + m.h / 2,
+            darkInteriorPixels: Math.round(darkPx / 2),
+            isSplitLobe: true
+          });
+          continue;
+        }
+      } else if (div && div.boxA && div.boxB && div.boxA.w >= 32 && div.boxA.h >= 28 && div.boxB.w >= 32 && div.boxB.h >= 28) {
+        verified.push({
+          mask: m,
+          box: div.boxA,
+          centroidX: div.boxA.x + div.boxA.w / 2,
+          centroidY: div.boxA.y + div.boxA.h / 2,
+          darkInteriorPixels: Math.round(darkPx / 2),
+          isSplitLobe: true
+        });
+        verified.push({
+          mask: m,
+          box: div.boxB,
+          centroidX: div.boxB.x + div.boxB.w / 2,
+          centroidY: div.boxB.y + div.boxB.h / 2,
+          darkInteriorPixels: Math.round(darkPx / 2),
+          isSplitLobe: true
+        });
+        continue;
+      }
+
+      verified.push({
+        mask: m,
+        box: { x: m.x, y: m.y, w: m.w, h: m.h },
+        centroidX: m.centroidX,
+        centroidY: m.centroidY,
+        darkInteriorPixels: darkPx,
+        isSplitLobe: false
+      });
+    }
+
+    // 3. Sort in reading order (band by vertical panel position, then RTL or LTR within band)
+    const isRtl = String(readingOrder || "RTL").toUpperCase() === "RTL";
+    const bandH = Math.max(80, Math.round(imgH * 0.14));
+    verified.sort((a, b) => {
+      const bandA = Math.floor(a.centroidY / bandH);
+      const bandB = Math.floor(b.centroidY / bandH);
+      if (bandA !== bandB) return bandA - bandB;
+      return isRtl ? b.centroidX - a.centroidX : a.centroidX - b.centroidX;
+    });
+
+    return verified.slice(0, 28).map((v, idx) => {
+      const bx = v.box;
+      const y1 = Math.max(0, Math.min(1000, Math.round((bx.y / Math.max(1, imgH)) * 1000)));
+      const x1 = Math.max(0, Math.min(1000, Math.round((bx.x / Math.max(1, imgW)) * 1000)));
+      const y2 = Math.max(0, Math.min(1000, Math.round(((bx.y + bx.h) / Math.max(1, imgH)) * 1000)));
+      const x2 = Math.max(0, Math.min(1000, Math.round(((bx.x + bx.w) / Math.max(1, imgW)) * 1000)));
+      // Place badge right on the top-outer rim of the bubble so it never covers inner lettering
+      const badgeX = Math.max(14, Math.min(imgW - 14, Math.round(bx.x + bx.w * 0.18)));
+      const badgeY = Math.max(14, Math.min(imgH - 14, Math.round(bx.y + 4)));
+      return {
+        id: idx + 1,
+        box_2d: [y1, x1, y2, x2],
+        box: bx,
+        mask: v.mask,
+        centroidX: v.centroidX,
+        centroidY: v.centroidY,
+        darkInteriorPixels: v.darkInteriorPixels,
+        isSplitLobe: v.isSplitLobe,
+        badgePos: { x: badgeX, y: badgeY }
+      };
+    });
+  }
+
+  function detectPageSpeechBubbles(imgOrCanvas, readingOrder = "RTL") {
+    if (!imgOrCanvas) return { imgW: 0, imgH: 0, slots: [] };
+    const imgW = imgOrCanvas.naturalWidth || imgOrCanvas.width || 0;
+    const imgH = imgOrCanvas.naturalHeight || imgOrCanvas.height || 0;
+    if (imgW < 80 || imgH < 80) return { imgW, imgH, slots: [] };
+    const c = document.createElement("canvas");
+    c.width = imgW;
+    c.height = imgH;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(imgOrCanvas, 0, 0, imgW, imgH);
+    const srcData = ctx.getImageData(0, 0, imgW, imgH).data;
+    const detected = detectPageSpeechBubblesFromData(srcData, imgW, imgH, readingOrder);
+    return {
+      imgW,
+      imgH,
+      slots: detected.map((d) => ({
+        id: d.id,
+        box_2d: d.box_2d,
+        box: d.box,
+        badgePos: d.badgePos,
+        darkInteriorPixels: d.darkInteriorPixels,
+        isSplitLobe: d.isSplitLobe
+      }))
+    };
+  }
+
+  /**
+   * Resolve single-lobe same-mask collisions AND globally assign displaced unmasked translations
+   * 1-to-1 onto unclaimed real white speech bubbles on the page (min-cost matching respecting RTL order).
+   */
+  function matchDisplacedBubblesGlobally(items, pageBubbles, srcData, imgW, imgH, readingOrder = "RTL") {
+    if (!Array.isArray(pageBubbles) || !pageBubbles.length) return;
+    const inkDensity = (m) => {
+      if (!m || !m.filledArea) return 0;
+      return Number(m.darkInteriorPixels || 0) / Math.max(1, Number(m.filledArea));
+    };
+    const isValidMask = (it) => {
+      if (!it || it.skipPass2 || !it.mask || it.bgType === "action_overlay") return false;
+      const darkPx = Number(it.mask.darkInteriorPixels || 0);
+      if (darkPx < 25) return false;
+      const dens = inkDensity(it.mask);
+      return dens >= 0.01 && dens <= 0.36;
+    };
+    const slotCoveredByItem = (slot, it) => {
+      if (!it || it.skipPass2) return false;
+      const sb = slot.box;
+      if (it.mask && !slot.isSplitLobe && masksShareRegion(it.mask, slot.mask)) return true;
+      const b = it.mask && !slot.isSplitLobe ? it.mask : it.box;
+      const ox = Math.max(0, Math.min(sb.x + sb.w, b.x + b.w) - Math.max(sb.x, b.x));
+      const oy = Math.max(0, Math.min(sb.y + sb.h, b.y + b.h) - Math.max(sb.y, b.y));
+      const inter = ox * oy;
+      const slotArea = Math.max(1, sb.w * sb.h);
+      return inter / slotArea >= 0.38;
+    };
+
+    // Pass 1: If 2 items landed on the SAME single-lobe white mask while an adjacent white speech bubble is unclaimed,
+    // peel the more drifted sibling off and move it to the unclaimed bubble!
+    const validItems = items.filter((it) => isValidMask(it));
+    for (let i = 0; i < validItems.length; i++) {
+      const a = validItems[i];
+      if (!a || a.skipPass2) continue;
+      for (let j = i + 1; j < validItems.length; j++) {
+        const b = validItems[j];
+        if (!b || b.skipPass2) continue;
+        if (!a.mask || !b.mask || !masksShareRegion(a.mask, b.mask)) continue;
+        // Skip genuine figure-8 / wide double bubbles (partitionSharedMasks handles those cleanly)
+        const m = a.mask;
+        if (m.w >= m.h * 1.45 || m.filledArea >= imgW * imgH * 0.055) continue;
+        if (findBubbleDivider2D(srcData, imgW, imgH, { x: m.x, y: m.y, w: m.w, h: m.h }, m)) continue;
+
+        const unclaimedNow = pageBubbles.filter(
+          (slot) => !items.some((it) => isValidMask(it) && slotCoveredByItem(slot, it))
+        );
+        if (!unclaimedNow.length) continue;
+
+        const acx = a.seedBox.x + a.seedBox.w / 2;
+        const acy = a.seedBox.y + a.seedBox.h / 2;
+        const bcx = b.seedBox.x + b.seedBox.w / 2;
+        const bcy = b.seedBox.y + b.seedBox.h / 2;
+        const distAtoM = Math.hypot(acx - m.centroidX, acy - m.centroidY);
+        const distBtoM = Math.hypot(bcx - m.centroidX, bcy - m.centroidY);
+        const mover = distBtoM >= distAtoM ? b : a;
+        const mcx = mover.seedBox.x + mover.seedBox.w / 2;
+        const mcy = mover.seedBox.y + mover.seedBox.h / 2;
+        const maxPeelDist = Math.min(imgW * 0.34, Math.max(mover.seedBox.w, mover.seedBox.h) * 2.2);
+
+        let bestSlot = null;
+        let bestDist = Infinity;
+        for (const slot of unclaimedNow) {
+          const d = Math.hypot(slot.centroidX - mcx, slot.centroidY - mcy);
+          if (d <= maxPeelDist && d < bestDist) {
+            bestDist = d;
+            bestSlot = slot;
+          }
+        }
+        if (bestSlot) {
+          mover.mask = bestSlot.mask;
+          mover.bgType = "solid_bubble";
+          mover.box = { ...bestSlot.box };
+          mover.seedBox = { ...bestSlot.box };
+          mover.bg = {
+            r: bestSlot.mask.fillR,
+            g: bestSlot.mask.fillG,
+            b: bestSlot.mask.fillB,
+            luma: bestSlot.mask.fillLuma
+          };
+          mover.useEllipseOverride = false;
+          mover.softEdge = false;
+          mover._snapped = true;
+          mover._maskType = "collision_peel_match";
+        }
+      }
+    }
+
+    // Pass 2: Global 1-to-1 min-cost assignment of all displaced unmasked items onto unclaimed white speech bubbles
+    const displaced = items.filter((it) => {
+      if (!it || it.skipPass2) return false;
+      if (it.bgType === "narration_box") return false;
+      if (it.b?._somSlotId && isValidMask(it)) return false;
+      return !isValidMask(it);
+    });
+    const unclaimed = pageBubbles.filter(
+      (slot) => !items.some((it) => isValidMask(it) && slotCoveredByItem(slot, it))
+    );
+    if (!displaced.length || !unclaimed.length) return;
+
+    const pairs = [];
+    for (let di = 0; di < displaced.length; di++) {
+      const it = displaced[di];
+      const anchor = it.seedBox || it.box;
+      if (!anchor || anchor.w < 12 || anchor.h < 12) continue;
+      const acx = anchor.x + anchor.w / 2;
+      const acy = anchor.y + anchor.h / 2;
+      const anchorArea = Math.max(1, anchor.w * anchor.h);
+      const maxDist = Math.min(imgW * 0.34, Math.max(anchor.w, anchor.h) * 2.25);
+
+      for (let ui = 0; ui < unclaimed.length; ui++) {
+        const slot = unclaimed[ui];
+        const dist = Math.hypot(slot.centroidX - acx, slot.centroidY - acy);
+        if (dist > maxDist) continue;
+        const slotArea = Math.max(1, slot.box.w * slot.box.h);
+        const areaRatio = slotArea / anchorArea;
+        if (areaRatio < 0.22 || areaRatio > 6.0) continue;
+        const sizePenalty = Math.abs(Math.log(Math.max(0.2, areaRatio))) * 0.18;
+        const normDist = dist / Math.max(1, maxDist);
+        const cost = normDist + sizePenalty;
+        pairs.push({ di, ui, cost });
+      }
+    }
+    if (!pairs.length) return;
+
+    // Sort by ascending cost and greedily assign 1-to-1 (for small sets, also refine with pairwise swap)
+    pairs.sort((a, b) => a.cost - b.cost);
+    const usedD = new Set();
+    const usedU = new Set();
+    const assigned = [];
+    for (const p of pairs) {
+      if (usedD.has(p.di) || usedU.has(p.ui)) continue;
+      usedD.add(p.di);
+      usedU.add(p.ui);
+      assigned.push(p);
+    }
+
+    for (const { di, ui } of assigned) {
+      const it = displaced[di];
+      const slot = unclaimed[ui];
+      it.bgType = "solid_bubble";
+      it.mask = slot.mask;
+      it.box = { ...slot.box };
+      if (slot.isSplitLobe) {
+        it.seedBox = { ...slot.box };
+      }
+      it.bg = {
+        r: slot.mask.fillR,
+        g: slot.mask.fillG,
+        b: slot.mask.fillB,
+        luma: slot.mask.fillLuma
+      };
+      it.useEllipseOverride = false;
+      it.softEdge = false;
+      it._snapped = true;
+      it._maskType = "global_match";
+    }
+  }
+
+  /**
+   * Detect prominent white speech bubbles on the page that STILL have original text untouched
+   * (no rendered Vietnamese item covers them) so overlay_ui can trigger a 1-shot targeted patch!
+   */
+  function computeMissedSpeechBubbles(pageBubbles, items, imgW, imgH) {
+    if (!Array.isArray(pageBubbles) || !pageBubbles.length) return [];
+    const activeItems = items.filter((it) => it && !it.skipPass2);
+    const missed = [];
+    for (const slot of pageBubbles) {
+      if (Number(slot.darkInteriorPixels || 0) < 42) continue;
+      if (slot.box.w < 34 || slot.box.h < 32) continue;
+      const sb = slot.box;
+      const slotArea = Math.max(1, sb.w * sb.h);
+      let covered = false;
+      for (const it of activeItems) {
+        if (it.mask && !slot.isSplitLobe && masksShareRegion(it.mask, slot.mask)) {
+          covered = true;
+          break;
+        }
+        const b = it.textMask || it.mask || it.box;
+        if (!b) continue;
+        const ox = Math.max(0, Math.min(sb.x + sb.w, b.x + b.w) - Math.max(sb.x, b.x));
+        const oy = Math.max(0, Math.min(sb.y + sb.h, b.y + b.h) - Math.max(sb.y, b.y));
+        if ((ox * oy) / slotArea >= 0.22) {
+          covered = true;
+          break;
+        }
+      }
+      if (!covered) {
+        missed.push({
+          id: slot.id,
+          box_2d: slot.box_2d,
+          box: slot.box,
+          badgePos: slot.badgePos,
+          darkInteriorPixels: slot.darkInteriorPixels
+        });
+      }
+    }
+    return missed.slice(0, 8);
+  }
+
   /**
    * Snap displaced translations (whose AI box_2d missed the bubble and landed on hair/chin/open gap
    * with no mask or very few dark interior text pixels) onto the nearest unclaimed white speech bubble
@@ -1570,20 +2051,69 @@
       const anchor = it.seedBox || it.box;
       if (!anchor || anchor.w < 12 || anchor.h < 12) continue;
 
+      // 1. Check for a nearby unclaimed uniform dark signboard/bubble with crisp light text (e.g. handheld dark sign)
+      if (it.bgType === "action_overlay" && !it.mask) {
+        const darkOffsets = [
+          [0, 0.55],
+          [0, 0.85],
+          [0, -0.55],
+          [0.55, 0],
+          [-0.55, 0]
+        ];
+        let snappedDark = false;
+        for (const [ox, oy] of darkOffsets) {
+          const px = Math.max(0, Math.min(imgW - anchor.w, Math.round(anchor.x + ox * anchor.w)));
+          const py = Math.max(0, Math.min(imgH - anchor.h, Math.round(anchor.y + oy * anchor.h)));
+          if (!hasRealDarkBubbleText(srcData, imgW, imgH, px, py, anchor.w, anchor.h)) continue;
+          const dMask = detectFullWhiteBubbleMask(
+            srcData,
+            imgW,
+            imgH,
+            { x: px, y: py, w: anchor.w, h: anchor.h },
+            { dark: true, maxAreaRatio: 0.08 }
+          );
+          if (
+            dMask &&
+            Number(dMask.fillLuma || 255) <= 112 &&
+            Number(dMask.darkInteriorPixels || 0) >= 18 &&
+            Number(dMask.fillRatio || 0) >= 0.58 &&
+            !claimed.some((o) => o && !o.skipPass2 && o.mask && masksShareRegion(o.mask, dMask))
+          ) {
+            it.bgType = "solid_bubble";
+            it.mask = dMask;
+            it.box = { x: dMask.x, y: dMask.y, w: dMask.w, h: dMask.h };
+            it.bg = { r: dMask.fillR, g: dMask.fillG, b: dMask.fillB, luma: dMask.fillLuma };
+            it.useEllipseOverride = false;
+            it.softEdge = false;
+            it._snapped = true;
+            it._maskType = "dark_sign_snap";
+            claimed.push(it);
+            snappedDark = true;
+            break;
+          }
+        }
+        if (snappedDark) continue;
+      }
+
       const snap = findUnclaimedCavityByShape(srcData, imgW, imgH, anchor, false, claimed);
-      if (snap && Number(snap.darkInteriorPixels || 0) >= 28 && Number(snap.fillLuma || 0) >= 210) {
+      if (snap && Number(snap.darkInteriorPixels || 0) >= 28 && Number(snap.fillLuma || 0) >= 215) {
         const sdens = inkDensity(snap);
-        if (sdens >= 0.01 && sdens <= 0.32) {
-          // Ensure the snapped bubble isn't absurdly far away (> 42% of page dimension)
+        const anchorArea = Math.max(1, anchor.w * anchor.h);
+        const areaRatio = Number(snap.filledArea || 0) / anchorArea;
+        if (sdens >= 0.012 && sdens <= 0.30 && areaRatio >= 0.35 && areaRatio <= 3.8) {
+          // Strict local snap cap (<= 22% of width, <= 1.45x anchor size) so drifted boxes recover without jumping across panels!
           const acx = anchor.x + anchor.w / 2;
           const acy = anchor.y + anchor.h / 2;
           const dist = Math.hypot(snap.centroidX - acx, snap.centroidY - acy);
-          if (dist <= Math.max(imgW, imgH) * 0.42) {
+          const maxSnapDist = Math.min(imgW * 0.22, Math.max(anchor.w, anchor.h) * 1.45);
+          if (dist <= maxSnapDist) {
             it.bgType = "solid_bubble";
             it.mask = snap;
             it.box = { x: snap.x, y: snap.y, w: snap.w, h: snap.h };
+            it.bg = { r: snap.fillR, g: snap.fillG, b: snap.fillB, luma: snap.fillLuma };
             it.useEllipseOverride = false;
             it.softEdge = false;
+            it._snapped = true;
             claimed.push(it);
           }
         }
@@ -1665,6 +2195,440 @@
     }
   }
 
+  /**
+   * Ensure sibling boxes inside the same closed white multi-lobe bubble share a single full erasure mask:
+   * 1) Adopt any unmasked item whose seedBox center (or >=28% area) falls inside a sibling's bright mask.
+   * 2) For nearby bright sibling clusters where 1+ item failed BFS due to single-lobe area/dimension caps,
+   *    re-run BFS once with the union seedBox as areaSeedBox (still bounded by strict pageCapRatio) so 100%
+   *    of original English ink is erased and all siblings enter 2D mask partitioning instead of colliding!
+   */
+  function adoptAndRecoverSharedBubbleMasks(items, srcData, imgW, imgH) {
+    const isBrightMask = (m) => Boolean(m && m.filledMask && Number(m.fillLuma || 0) >= 195);
+    const pointInMask = (m, gx, gy) => {
+      const rx = Math.round(gx - m.x);
+      const ry = Math.round(gy - m.y);
+      if (rx < 0 || ry < 0 || rx >= m.w || ry >= m.h) return false;
+      return m.filledMask[ry * m.w + rx] === 1;
+    };
+    const seedOverlapWithMask = (seed, m) => {
+      const x1 = Math.max(m.x, Math.floor(seed.x));
+      const y1 = Math.max(m.y, Math.floor(seed.y));
+      const x2 = Math.min(m.x + m.w, Math.ceil(seed.x + seed.w));
+      const y2 = Math.min(m.y + m.h, Math.ceil(seed.y + seed.h));
+      if (x2 <= x1 || y2 <= y1) return 0;
+      let hit = 0;
+      let total = 0;
+      const stepX = Math.max(1, Math.floor((x2 - x1) / 12));
+      const stepY = Math.max(1, Math.floor((y2 - y1) / 12));
+      for (let gy = y1; gy < y2; gy += stepY) {
+        const rowOff = (gy - m.y) * m.w;
+        for (let gx = x1; gx < x2; gx += stepX) {
+          total++;
+          if (m.filledMask[rowOff + (gx - m.x)] === 1) hit++;
+        }
+      }
+      const boxCoverage = ((x2 - x1) * (y2 - y1)) / Math.max(1, seed.w * seed.h);
+      return total > 0 ? (hit / total) * boxCoverage : 0;
+    };
+
+    // Pass A: Adopt unmasked solid_bubble items whose seedBox genuinely sits inside a sibling's bright mask
+    // (NEVER steal free-floating action_overlay text into an adjacent white/SFX cavity!)
+    for (const u of items) {
+      if (!u || u.skipPass2 || u.mask) continue;
+      if (u.bgType !== "solid_bubble") continue;
+      const seed = u.seedBox || u.box;
+      if (!seed) continue;
+      // Do not adopt confirmed dark bubbles/signboards into bright masks
+      if (hasRealDarkBubbleText(srcData, imgW, imgH, seed.x, seed.y, seed.w, seed.h)) continue;
+      const scx = seed.x + seed.w / 2;
+      const scy = seed.y + seed.h / 2;
+      let bestOwner = null;
+      let bestOv = 0;
+      for (const owner of items) {
+        if (!owner || owner === u || owner.skipPass2 || !isBrightMask(owner.mask)) continue;
+        const centerInside = pointInMask(owner.mask, scx, scy);
+        const ov = seedOverlapWithMask(seed, owner.mask);
+        if ((centerInside && ov >= 0.30) || ov >= 0.50) {
+          const score = ov + (centerInside ? 0.5 : 0);
+          if (score > bestOv) {
+            bestOv = score;
+            bestOwner = owner;
+          }
+        }
+      }
+      if (bestOwner) {
+        u.mask = bestOwner.mask;
+        u.bgType = "solid_bubble";
+        u.bg = bestOwner.bg;
+        u.useEllipseOverride = false;
+        u.softEdge = Boolean(bestOwner.softEdge);
+      }
+    }
+
+    // Pass B: Union-seed BFS recovery for adjacent bright solid_bubble sibling boxes that missed full connected mask
+    const candidates = items.filter((it) => {
+      if (!it || it.skipPass2 || it.bgType !== "solid_bubble") return false;
+      const s = it.seedBox || it.box;
+      if (!s) return false;
+      return whiteRatioInRect(srcData, imgW, imgH, s.x, s.y, s.w, s.h) >= 0.35;
+    });
+    const visited = new Set();
+    for (let i = 0; i < candidates.length; i++) {
+      if (visited.has(i)) continue;
+      const cluster = [i];
+      visited.add(i);
+      let head = 0;
+      while (head < cluster.length) {
+        const cur = candidates[cluster[head++]];
+        const a = cur.seedBox || cur.box;
+        for (let j = 0; j < candidates.length; j++) {
+          if (visited.has(j)) continue;
+          const b = candidates[j].seedBox || candidates[j].box;
+          const gapX = Math.max(0, Math.max(a.x - (b.x + b.w), b.x - (a.x + a.w)));
+          const gapY = Math.max(0, Math.max(a.y - (b.y + b.h), b.y - (a.y + a.h)));
+          if (gapX <= 26 && gapY <= 26) {
+            visited.add(j);
+            cluster.push(j);
+          }
+        }
+      }
+      if (cluster.length < 2) continue;
+      const members = cluster.map((idx) => candidates[idx]);
+      const anyMissing = members.some((m) => !isBrightMask(m.mask));
+      if (!anyMissing) continue;
+
+      let ux1 = Infinity;
+      let uy1 = Infinity;
+      let ux2 = -Infinity;
+      let uy2 = -Infinity;
+      for (const m of members) {
+        const s = m.seedBox || m.box;
+        if (s.x < ux1) ux1 = s.x;
+        if (s.y < uy1) uy1 = s.y;
+        if (s.x + s.w > ux2) ux2 = s.x + s.w;
+        if (s.y + s.h > uy2) uy2 = s.y + s.h;
+      }
+      const unionBox = { x: ux1, y: uy1, w: Math.max(20, ux2 - ux1), h: Math.max(20, uy2 - uy1) };
+      if (unionBox.w * unionBox.h > imgW * imgH * 0.26) continue;
+
+      for (const m of members) {
+        const s = m.seedBox || m.box;
+        const recovered = detectFullWhiteBubbleMask(srcData, imgW, imgH, s, {
+          areaSeedBox: unionBox,
+          maxAreaRatio: 0.22
+        });
+        if (!recovered || Number(recovered.fillLuma || 0) < 200 || Number(recovered.darkInteriorPixels || 0) < 20) {
+          continue;
+        }
+        // Only adopt if this single closed bubble actually covers >= 2 members in the cluster
+        const covered = members.filter((o) => {
+          const os = o.seedBox || o.box;
+          return (
+            pointInMask(recovered, os.x + os.w / 2, os.y + os.h / 2) ||
+            seedOverlapWithMask(os, recovered) >= 0.28
+          );
+        });
+        if (covered.length >= 2) {
+          for (const o of covered) {
+            o.mask = recovered;
+            o.bgType = "solid_bubble";
+            o.bg = { r: recovered.fillR, g: recovered.fillG, b: recovered.fillB, luma: recovered.fillLuma };
+            o.useEllipseOverride = false;
+            o.softEdge = false;
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  /**
+   * 1D squared Euclidean distance transform in O(n) (Felzenszwalb & Huttenlocher).
+   */
+  function edt1d(f, n, v, z, out) {
+    const INF = 1e12;
+    let k = 0;
+    v[0] = 0;
+    z[0] = -INF;
+    z[1] = INF;
+    for (let q = 1; q < n; q++) {
+      let s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+      while (s <= z[k]) {
+        k--;
+        s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+      }
+      k++;
+      v[k] = q;
+      z[k] = s;
+      z[k + 1] = INF;
+    }
+    k = 0;
+    for (let q = 0; q < n; q++) {
+      while (z[k + 1] < q) k++;
+      const d = q - v[k];
+      out[q] = d * d + f[v[k]];
+    }
+  }
+
+  /**
+   * 2D Euclidean squared distance transform from the exterior of filledMask (1px zero border).
+   * Highest values sit at lobe centers; lowest interior values sit at narrow figure-8 waists!
+   */
+  function computeMaskDistanceSq(fm, uw, uh) {
+    const INF = 1e12;
+    const pw = uw + 2;
+    const ph = uh + 2;
+    const maxDim = Math.max(pw, ph);
+    const f = new Float64Array(maxDim);
+    const out = new Float64Array(maxDim);
+    const v = new Int32Array(maxDim);
+    const z = new Float64Array(maxDim + 1);
+    const colPass = new Float64Array(pw * ph);
+
+    // Pass 1: along columns
+    for (let x = 0; x < pw; x++) {
+      for (let y = 0; y < ph; y++) {
+        const inside = x > 0 && x <= uw && y > 0 && y <= uh && fm[(y - 1) * uw + (x - 1)] === 1;
+        f[y] = inside ? INF : 0;
+      }
+      edt1d(f, ph, v, z, out);
+      for (let y = 0; y < ph; y++) {
+        colPass[y * pw + x] = out[y];
+      }
+    }
+
+    // Pass 2: along rows
+    const distSq = new Float32Array(uw * uh);
+    for (let y = 1; y <= uh; y++) {
+      const rowOff = y * pw;
+      for (let x = 0; x < pw; x++) f[x] = colPass[rowOff + x];
+      edt1d(f, pw, v, z, out);
+      const dstOff = (y - 1) * uw;
+      for (let x = 1; x <= uw; x++) {
+        distSq[dstOff + (x - 1)] = out[x];
+      }
+    }
+    return distSq;
+  }
+
+  /**
+   * Seeded Watershed on Euclidean Distance Transform (inspired by Koharu rooms.rs):
+   * Floods outward from lobe peaks in descending distance order so sibling rooms meet
+   * precisely at the narrowest waist of horizontal/vertical/diagonal figure-8 bubbles,
+   * even when AI seedBoxes are slightly drifted!
+   */
+  function watershedPartitionMask(unionMask, seedCenters, owner) {
+    const uw = unionMask.w;
+    const uh = unionMask.h;
+    const fm = unionMask.filledMask;
+    const kCount = seedCenters.length;
+    if (kCount < 2 || uw < 16 || uh < 16) return false;
+
+    const distSq = computeMaskDistanceSq(fm, uw, uh);
+    let maxDistSq = 0;
+    for (let i = 0; i < distSq.length; i++) {
+      if (fm[i] === 1 && distSq[i] > maxDistSq) maxDistSq = distSq[i];
+    }
+    if (maxDistSq < 16) return false;
+
+    // 1. Snap each seedCenter to the highest distance-transform peak in its local lobe neighborhood
+    const searchRad = Math.max(18, Math.round(Math.min(uw, uh) * 0.34));
+    const searchRadSq = searchRad * searchRad;
+    const peaks = [];
+    for (let k = 0; k < kCount; k++) {
+      const lx0 = Math.max(0, Math.min(uw - 1, Math.round(seedCenters[k].x - unionMask.x)));
+      const ly0 = Math.max(0, Math.min(uh - 1, Math.round(seedCenters[k].y - unionMask.y)));
+      let bestIdx = -1;
+      let bestScore = -Infinity;
+      const y1 = Math.max(0, ly0 - searchRad);
+      const y2 = Math.min(uh - 1, ly0 + searchRad);
+      const x1 = Math.max(0, lx0 - searchRad);
+      const x2 = Math.min(uw - 1, lx0 + searchRad);
+      for (let ry = y1; ry <= y2; ry++) {
+        const dy = ry - ly0;
+        const rowOff = ry * uw;
+        for (let rx = x1; rx <= x2; rx++) {
+          const fi = rowOff + rx;
+          if (fm[fi] !== 1) continue;
+          const dx = rx - lx0;
+          const dSeedSq = dx * dx + dy * dy;
+          if (dSeedSq > searchRadSq) continue;
+          // Ensure candidate pixel is closer to seed k than to other seeds (with slight tolerance)
+          const gx = unionMask.x + rx;
+          const gy = unionMask.y + ry;
+          let closerToOther = false;
+          for (let j = 0; j < kCount; j++) {
+            if (j === k) continue;
+            const odx = gx - seedCenters[j].x;
+            const ody = gy - seedCenters[j].y;
+            if (odx * odx + ody * ody < dSeedSq * 0.85) {
+              closerToOther = true;
+              break;
+            }
+          }
+          if (closerToOther) continue;
+          // Favor deep interior peaks (high distSq) while staying near the AI seed
+          const score = Math.sqrt(distSq[fi]) * 1.6 - Math.sqrt(dSeedSq) * 0.25;
+          if (score > bestScore) {
+            bestScore = score;
+            bestIdx = fi;
+          }
+        }
+      }
+      if (bestIdx < 0) return false;
+      peaks.push(bestIdx);
+    }
+
+    // Reject if two peaks collapsed onto almost the same spot
+    for (let a = 0; a < kCount; a++) {
+      const ax = peaks[a] % uw;
+      const ay = (peaks[a] - ax) / uw;
+      for (let b = a + 1; b < kCount; b++) {
+        const bx = peaks[b] % uw;
+        const by = (peaks[b] - bx) / uw;
+        if (Math.hypot(ax - bx, ay - by) < 12) return false;
+      }
+    }
+
+    // 2. Bucketed descending-distance watershed (0.5px depth resolution)
+    const maxLevel = Math.min(512, Math.max(1, Math.ceil(Math.sqrt(maxDistSq) * 2)));
+    const levelOf = (fi) => Math.min(maxLevel, Math.max(0, Math.floor(Math.sqrt(distSq[fi]) * 2)));
+    const buckets = Array.from({ length: maxLevel + 1 }, () => []);
+    const labels = new Int16Array(uw * uh);
+    labels.fill(-1);
+    const inQueue = new Uint8Array(uw * uh);
+
+    const pushNeighbors = (fi) => {
+      const rx = fi % uw;
+      const ry = (fi - rx) / uw;
+      const nbs = [];
+      if (rx > 0) nbs.push(fi - 1);
+      if (rx + 1 < uw) nbs.push(fi + 1);
+      if (ry > 0) nbs.push(fi - uw);
+      if (ry + 1 < uh) nbs.push(fi + uw);
+      for (const ni of nbs) {
+        if (fm[ni] === 1 && labels[ni] === -1 && !inQueue[ni]) {
+          inQueue[ni] = 1;
+          buckets[levelOf(ni)].push(ni);
+        }
+      }
+    };
+
+    for (let k = 0; k < kCount; k++) {
+      const pi = peaks[k];
+      labels[pi] = k;
+      inQueue[pi] = 1;
+    }
+    for (let k = 0; k < kCount; k++) {
+      pushNeighbors(peaks[k]);
+    }
+
+    // Expand from deepest interior levels downward -> fronts meet right at the narrowest neck!
+    let curLevel = maxLevel;
+    while (curLevel >= 0) {
+      const b = buckets[curLevel];
+      if (!b.length) {
+        curLevel--;
+        continue;
+      }
+      const fi = b.pop();
+      if (labels[fi] !== -1) continue;
+      const rx = fi % uw;
+      const ry = (fi - rx) / uw;
+      let chosen = -1;
+      let bestNbDist = -1;
+      const checkNb = (ni) => {
+        const lbl = labels[ni];
+        if (lbl >= 0 && distSq[ni] > bestNbDist) {
+          bestNbDist = distSq[ni];
+          chosen = lbl;
+        }
+      };
+      if (rx > 0) checkNb(fi - 1);
+      if (rx + 1 < uw) checkNb(fi + 1);
+      if (ry > 0) checkNb(fi - uw);
+      if (ry + 1 < uh) checkNb(fi + uw);
+      if (chosen >= 0) {
+        labels[fi] = chosen;
+        // Push newly exposed neighbors; if a neighbor has higher depth than curLevel (crossing into another bulge),
+        // process it immediately by raising curLevel so flood stays monotonic.
+        const nbs = [];
+        if (rx > 0) nbs.push(fi - 1);
+        if (rx + 1 < uw) nbs.push(fi + 1);
+        if (ry > 0) nbs.push(fi - uw);
+        if (ry + 1 < uh) nbs.push(fi + uw);
+        for (const ni of nbs) {
+          if (fm[ni] === 1 && labels[ni] === -1 && !inQueue[ni]) {
+            inQueue[ni] = 1;
+            const nl = levelOf(ni);
+            buckets[nl].push(ni);
+            if (nl > curLevel) curLevel = nl;
+          }
+        }
+      }
+    }
+
+    // 3. Apply a clean 4px neutral gutter (2px erosion on each side of inter-room boundary)
+    const counts = new Int32Array(kCount);
+    const gutter = 2;
+    for (let ry = 0; ry < uh; ry++) {
+      const rowOff = ry * uw;
+      for (let rx = 0; rx < uw; rx++) {
+        const fi = rowOff + rx;
+        const lbl = labels[fi];
+        if (lbl < 0) continue;
+        let touchesOther = false;
+        const y1 = Math.max(0, ry - gutter);
+        const y2 = Math.min(uh - 1, ry + gutter);
+        const x1 = Math.max(0, rx - gutter);
+        const x2 = Math.min(uw - 1, rx + gutter);
+        for (let ny = y1; ny <= y2 && !touchesOther; ny++) {
+          const nOff = ny * uw;
+          for (let nx = x1; nx <= x2; nx++) {
+            const ol = labels[nOff + nx];
+            if (ol >= 0 && ol !== lbl) {
+              touchesOther = true;
+              break;
+            }
+          }
+        }
+        if (!touchesOther) {
+          owner[fi] = lbl;
+          counts[lbl]++;
+        }
+      }
+    }
+
+    // Verify every sibling lobe received a meaningful room (>= 120px & >= 5% of union area)
+    const minRoomArea = Math.max(120, Math.round(unionMask.filledArea * 0.05));
+    for (let k = 0; k < kCount; k++) {
+      if (counts[k] < minRoomArea) {
+        owner.fill(-1);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * True when the translated text is purely punctuation/symbols OR identical to the original
+   * source text (no translation change) -> pass-through preserves the artist's original lettering!
+   */
+  function isPassThroughUnchanged(rawText, origText = "") {
+    const clean = String(rawText || "").trim();
+    if (!clean) return true;
+    if (/^[\s.…!?؟¡¿,\-~—–·•★☆♪♫♡♥]+$/.test(clean)) return true;
+    const orig = String(origText || "").trim();
+    if (!orig) return false;
+    const norm = (s) =>
+      String(s || "")
+        .toLowerCase()
+        .replace(/[\s.,!?;:'"“”‘’…\-–—()\[\]~·•!?؟¡¿]+/g, "");
+    const nOrig = norm(orig);
+    const nVi = norm(clean);
+    return Boolean(nOrig && nVi && nOrig === nVi);
+  }
+
   function partitionSharedMasks(items) {
     const maskItems = items.filter((it) => it.mask && !it.skipPass2);
     for (const it of maskItems) {
@@ -1734,8 +2698,8 @@
         if (gap < minGapX) minGapX = gap;
       }
       const useVerticalColumns =
-        ((uw >= uh * 1.05 && spreadX >= spreadY * 1.05) ||
-          (kCount >= 3 && spreadX >= uw * 0.30 && spreadX >= spreadY * 0.9)) &&
+        ((kCount >= 3 && spreadX >= uw * 0.30 && spreadX >= spreadY * 0.9) ||
+          (kCount === 2 && uw >= uh * 1.18 && spreadX >= spreadY * 1.45 && spreadY <= uh * 0.24)) &&
         minGapX >= uw * 0.08;
 
       const owner = new Int16Array(uw * uh);
@@ -1780,86 +2744,94 @@
           members[k].isColumnGroup = true;
         }
       } else {
-        // Initialize Voronoi anchors at each member's original AI seedBox center
-        const anchors = seedCenters.map((c) => ({ x: c.x, y: c.y }));
+        // Primary: Distance-Transform Seeded Watershed (locks partition boundary onto the narrowest figure-8 waist!)
+        const watershedOk = watershedPartitionMask(unionMask, seedCenters, owner);
 
-        // If two seed centers collapsed nearly on top of each other, nudge them apart along the longer axis
-        const useX = uw >= uh;
-        for (let a = 0; a < anchors.length; a++) {
-          for (let b = a + 1; b < anchors.length; b++) {
-            if (Math.hypot(anchors[a].x - anchors[b].x, anchors[a].y - anchors[b].y) < 12) {
-              const delta = (useX ? uw : uh) * 0.25;
-              if (useX) {
-                anchors[a].x -= delta;
-                anchors[b].x += delta;
-              } else {
-                anchors[a].y -= delta;
-                anchors[b].y += delta;
+        if (!watershedOk) {
+          // Fallback: 2D Voronoi with 2 Lloyd relaxation steps + strict 4px neutral gutter
+          const anchors = seedCenters.map((c) => ({ x: c.x, y: c.y }));
+
+          // If two seed centers collapsed nearly on top of each other, nudge them apart along the longer axis
+          const useX = uw >= uh;
+          for (let a = 0; a < anchors.length; a++) {
+            for (let b = a + 1; b < anchors.length; b++) {
+              if (Math.hypot(anchors[a].x - anchors[b].x, anchors[a].y - anchors[b].y) < 12) {
+                const delta = (useX ? uw : uh) * 0.25;
+                if (useX) {
+                  anchors[a].x -= delta;
+                  anchors[b].x += delta;
+                } else {
+                  anchors[a].y -= delta;
+                  anchors[b].y += delta;
+                }
               }
             }
           }
-        }
 
-        // Pass A: Voronoi assignment + 1 Lloyd relaxation step (blend 70% centroid + 30% original seed)
-        const sumX = new Float64Array(kCount);
-        const sumY = new Float64Array(kCount);
-        const counts = new Int32Array(kCount);
-        for (let ry = 0; ry < uh; ry++) {
-          const gy = unionMask.y + ry;
-          const rowOff = ry * uw;
-          for (let rx = 0; rx < uw; rx++) {
-            if (fm[rowOff + rx] !== 1) continue;
-            const gx = unionMask.x + rx;
-            let bestK = 0;
-            let bestD2 = Infinity;
+          // Pass A: 2 Lloyd relaxation steps inside the 2D figure-8 mask so diagonal/vertical lobes settle cleanly on each lobe's true centroid
+          for (let iter = 0; iter < 2; iter++) {
+            const sumX = new Float64Array(kCount);
+            const sumY = new Float64Array(kCount);
+            const counts = new Int32Array(kCount);
+            for (let ry = 0; ry < uh; ry++) {
+              const gy = unionMask.y + ry;
+              const rowOff = ry * uw;
+              for (let rx = 0; rx < uw; rx++) {
+                if (fm[rowOff + rx] !== 1) continue;
+                const gx = unionMask.x + rx;
+                let bestK = 0;
+                let bestD2 = Infinity;
+                for (let k = 0; k < kCount; k++) {
+                  const dx = gx - anchors[k].x;
+                  const dy = gy - anchors[k].y;
+                  const d2 = dx * dx + dy * dy;
+                  if (d2 < bestD2) {
+                    bestD2 = d2;
+                    bestK = k;
+                  }
+                }
+                sumX[bestK] += gx;
+                sumY[bestK] += gy;
+                counts[bestK]++;
+              }
+            }
+            const blendCentroid = iter === 0 ? 0.70 : 0.78;
             for (let k = 0; k < kCount; k++) {
-              const dx = gx - anchors[k].x;
-              const dy = gy - anchors[k].y;
-              const d2 = dx * dx + dy * dy;
-              if (d2 < bestD2) {
-                bestD2 = d2;
-                bestK = k;
+              if (counts[k] > 0) {
+                const cx = sumX[k] / counts[k];
+                const cy = sumY[k] / counts[k];
+                anchors[k].x = cx * blendCentroid + seedCenters[k].x * (1 - blendCentroid);
+                anchors[k].y = cy * blendCentroid + seedCenters[k].y * (1 - blendCentroid);
               }
             }
-            sumX[bestK] += gx;
-            sumY[bestK] += gy;
-            counts[bestK]++;
           }
-        }
-        for (let k = 0; k < kCount; k++) {
-          if (counts[k] > 0) {
-            const cx = sumX[k] / counts[k];
-            const cy = sumY[k] / counts[k];
-            anchors[k].x = cx * 0.7 + seedCenters[k].x * 0.3;
-            anchors[k].y = cy * 0.7 + seedCenters[k].y * 0.3;
-          }
-        }
 
-        // Pass B: Final disjoint sub-mask owner map with a 3px neutral gutter between sibling lobes
-        for (let ry = 0; ry < uh; ry++) {
-          const gy = unionMask.y + ry;
-          const rowOff = ry * uw;
-          for (let rx = 0; rx < uw; rx++) {
-            const fi = rowOff + rx;
-            if (fm[fi] !== 1) continue;
-            const gx = unionMask.x + rx;
-            let bestK = 0;
-            let d1 = Infinity;
-            let d2 = Infinity;
-            for (let k = 0; k < kCount; k++) {
-              const dx = gx - anchors[k].x;
-              const dy = gy - anchors[k].y;
-              const distSq = dx * dx + dy * dy;
-              if (distSq < d1) {
-                d2 = d1;
-                d1 = distSq;
-                bestK = k;
-              } else if (distSq < d2) {
-                d2 = distSq;
+          // Pass B: Final disjoint sub-mask owner map with a strict 4px neutral gutter between sibling lobes
+          for (let ry = 0; ry < uh; ry++) {
+            const gy = unionMask.y + ry;
+            const rowOff = ry * uw;
+            for (let rx = 0; rx < uw; rx++) {
+              const fi = rowOff + rx;
+              if (fm[fi] !== 1) continue;
+              const gx = unionMask.x + rx;
+              let bestK = 0;
+              let d1 = Infinity;
+              let d2 = Infinity;
+              for (let k = 0; k < kCount; k++) {
+                const dx = gx - anchors[k].x;
+                const dy = gy - anchors[k].y;
+                const distSq = dx * dx + dy * dy;
+                if (distSq < d1) {
+                  d2 = d1;
+                  d1 = distSq;
+                  bestK = k;
+                } else if (distSq < d2) {
+                  d2 = distSq;
+                }
               }
-            }
-            if (Math.sqrt(d2) - Math.sqrt(d1) >= 3) {
-              owner[fi] = bestK;
+              if (Math.sqrt(d2) - Math.sqrt(d1) >= 4) {
+                owner[fi] = bestK;
+              }
             }
           }
         }
@@ -1872,6 +2844,7 @@
           return owner[ry * uw + rx] === k;
         });
         if (subMask) {
+          subMask.isPartitioned = true;
           members[k].textMask = subMask;
           members[k].box = { x: subMask.x, y: subMask.y, w: subMask.w, h: subMask.h };
         }
@@ -2006,10 +2979,53 @@
   }
 
   /**
-   * Pack words into lines whose max width can vary per line (ellipse chords / mask spans).
-   * Words longer than a whole line are broken character-by-character instead of overflowing the bubble.
+   * Smart hyphenation helper ONLY used as last resort when a single long word (e.g. "SANGOKUZAWA!" or "KHÔNGGGG!")
+   * cannot fit inside a narrow bubble even near the readability floor (prevents overflowing outside bubble walls!).
    */
-  function packWordsIntoLineWidths(ctx, paragraphs, availWidths, size) {
+  function trySplitLongWordWithHyphen(word, fits) {
+    const w = String(word || "");
+    if (w.length < 7) return null;
+    // 1. Prefer splitting inside >= 4 repeated characters (e.g. "KHÔNGGG!" -> "KHÔNGG-" + "G!")
+    const repMatch = w.match(/(.)\1{3,}/);
+    if (repMatch && typeof repMatch.index === "number") {
+      const cut = repMatch.index + Math.ceil(repMatch[0].length / 2);
+      if (cut >= 3 && w.length - cut >= 2) {
+        const left = `${w.slice(0, cut)}-`;
+        const right = w.slice(cut);
+        if (fits(left)) return { left, right };
+      }
+    }
+    // 2. Otherwise split a long unbroken word (>= 7 chars) at a natural syllable/vowel boundary
+    const VOWEL_RE = /[aeiouyàáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹ]/i;
+    const minLeft = 3;
+    const minRight = 3;
+    let bestCut = -1;
+    let bestScore = -Infinity;
+    for (let i = minLeft; i <= w.length - minRight; i++) {
+      const left = `${w.slice(0, i)}-`;
+      if (!fits(left)) break;
+      const prevCh = w[i - 1];
+      const nextCh = w[i];
+      // Prefer breaking right after a vowel followed by a consonant (Japanese romaji / Vietnamese syllables)
+      const isVowelBreak = VOWEL_RE.test(prevCh) && !VOWEL_RE.test(nextCh);
+      const balance = 1 - Math.abs(i / w.length - 0.55);
+      const score = (isVowelBreak ? 2.0 : 0) + balance;
+      if (score > bestScore) {
+        bestScore = score;
+        bestCut = i;
+      }
+    }
+    if (bestCut >= minLeft) {
+      return { left: `${w.slice(0, bestCut)}-`, right: w.slice(bestCut) };
+    }
+    return null;
+  }
+
+  /**
+   * Pack words into lines whose max width can vary per line (ellipse chords / mask spans).
+   * When allowHyphenate=true (near readability floor), long single words hyphenate cleanly to stay inside the bubble.
+   */
+  function packWordsIntoLineWidths(ctx, paragraphs, availWidths, size, allowHyphenate = false) {
     const minLineW = Math.max(4, size * 0.8);
     const lines = [];
     for (const words of paragraphs) {
@@ -2026,6 +3042,14 @@
             line = carry;
             carry = "";
           } else {
+            if (allowHyphenate) {
+              const splitCarry = trySplitLongWordWithHyphen(carry, fits);
+              if (splitCarry) {
+                lines.push(splitCarry.left);
+                carry = splitCarry.right;
+                continue;
+              }
+            }
             let take = 0;
             for (let i = 1; i <= carry.length; i++) {
               if (fits(carry.slice(0, i))) take = i;
@@ -2041,13 +3065,23 @@
           const w = words[wi];
           if (!line && !fits(w)) {
             // Prefer shrinking font slightly (return null) over chopping a word/honorific mid-syllable.
-            // Only split a hyphenated token cleanly right AFTER the hyphen (e.g. "HOUJOU-" / "SAN,").
+            // 1. Always allow splitting an already-hyphenated token right AFTER the hyphen (e.g. "HOUJOU-" / "SAN,").
             const dashIdx = w.indexOf("-");
             if (dashIdx > 0 && dashIdx < w.length - 1) {
               const left = w.slice(0, dashIdx + 1);
               if (fits(left)) {
                 line = left;
                 carry = w.slice(dashIdx + 1);
+                wi++;
+                break;
+              }
+            }
+            // 2. Near readability floor (relaxed), smart-hyphenate long words (e.g. "SANGOKUZAWA!") so text stays inside bubble
+            if (allowHyphenate) {
+              const splitW = trySplitLongWordWithHyphen(w, fits);
+              if (splitW) {
+                line = splitW.left;
+                carry = splitW.right;
                 wi++;
                 break;
               }
@@ -2193,6 +3227,90 @@
       }
     }
     return total > 0 ? dark / total : 0;
+  }
+
+  /**
+   * Strict verifier confirming a box genuinely encloses a uniform dark speech bubble / dark signboard
+   * with crisp light text strokes (NEVER dark hair, turtleneck ribs, or shadow artwork!).
+   */
+  function hasRealDarkBubbleText(srcData, imgW, imgH, x, y, w, h) {
+    const padFrac = Math.min(w, h) < 95 ? 0.08 : 0.12;
+    const padX = Math.round(w * padFrac);
+    const padY = Math.round(h * padFrac);
+    const x1 = Math.max(0, Math.floor(x + padX));
+    const y1 = Math.max(0, Math.floor(y + padY));
+    const x2 = Math.min(imgW - 1, Math.ceil(x + w - padX));
+    const y2 = Math.min(imgH - 1, Math.ceil(y + h - padY));
+    if (x2 - x1 < 10 || y2 - y1 < 8) return false;
+
+    const stepX = Math.max(1, Math.floor((x2 - x1) / 28));
+    const stepY = Math.max(1, Math.floor((y2 - y1) / 22));
+    let total = 0;
+    let darkBg = 0;
+    let brightText = 0;
+    let brightCore = 0;
+    let coreTotal = 0;
+    let sharpEdgesH = 0;
+    let rowsWithSharp = 0;
+    const innerX1 = x1 + Math.round((x2 - x1) * 0.18);
+    const innerX2 = x2 - Math.round((x2 - x1) * 0.18);
+    const innerY1 = y1 + Math.round((y2 - y1) * 0.18);
+    const innerY2 = y2 - Math.round((y2 - y1) * 0.18);
+
+    for (let py = y1; py <= y2; py += stepY) {
+      let prevL = -1;
+      let rowSharp = 0;
+      for (let px = x1; px <= x2; px += stepX) {
+        const i = (py * imgW + px) * 4;
+        const l = 0.299 * srcData[i] + 0.587 * srcData[i + 1] + 0.114 * srcData[i + 2];
+        total++;
+        if (l <= 95) darkBg++;
+        else if (l >= 180) brightText++;
+        if (px >= innerX1 && px <= innerX2 && py >= innerY1 && py <= innerY2) {
+          coreTotal++;
+          if (l >= 180) brightCore++;
+        }
+        if (prevL >= 0 && Math.abs(l - prevL) >= 85 && ((l <= 95 && prevL >= 175) || (prevL <= 95 && l >= 175))) {
+          sharpEdgesH++;
+          rowSharp++;
+        }
+        prevL = l;
+      }
+      if (rowSharp >= 2) rowsWithSharp++;
+    }
+    if (!total) return false;
+    // Also count VERTICAL dark<->bright transitions: vertical black-hair highlight streaks have high sharpEdgesH
+    // but near-zero sharpEdgesV, whereas real white lettering on a dark signboard has BOTH!
+    let sharpEdgesV = 0;
+    let colsWithSharp = 0;
+    for (let px = x1; px <= x2; px += stepX) {
+      let prevL = -1;
+      let colSharp = 0;
+      for (let py = y1; py <= y2; py += stepY) {
+        const i = (py * imgW + px) * 4;
+        const l = 0.299 * srcData[i] + 0.587 * srcData[i + 1] + 0.114 * srcData[i + 2];
+        if (prevL >= 0 && Math.abs(l - prevL) >= 85 && ((l <= 95 && prevL >= 175) || (prevL <= 95 && l >= 175))) {
+          sharpEdgesV++;
+          colSharp++;
+        }
+        prevL = l;
+      }
+      if (colSharp >= 2) colsWithSharp++;
+    }
+    const darkRatio = darkBg / total;
+    const brightRatio = brightText / total;
+    const coreBrightRatio = coreTotal > 0 ? brightCore / coreTotal : 0;
+    const minEdges = Math.min(w, h) < 95 ? 8 : 12;
+    return (
+      darkRatio >= 0.58 &&
+      brightRatio >= 0.025 &&
+      brightRatio <= 0.36 &&
+      coreBrightRatio >= 0.02 &&
+      sharpEdgesH >= minEdges &&
+      rowsWithSharp >= 3 &&
+      sharpEdgesV >= Math.max(6, Math.round(minEdges * 0.65)) &&
+      colsWithSharp >= 2
+    );
   }
 
   /**
@@ -2413,6 +3531,9 @@
           const cx = Math.max(0, Math.min(imgW - rawW, rawX + dx));
           const cy = Math.max(0, Math.min(imgH - rawH, rawY + dy));
           const ratio = whiteRatioInRect(srcData, imgW, imgH, cx, cy, rawW, rawH);
+          // Reject pure blank white margins/walls: a real speech bubble must also contain text strokes
+          const inkRatio = darkRatioInRect(srcData, imgW, imgH, cx, cy, rawW, rawH, 155);
+          if (inkRatio < 0.015) continue;
           const distPenalty = (Math.hypot(dx, dy) / Math.max(1, maxDx + maxDy)) * 0.14;
           const score = ratio - distPenalty;
           if (ratio >= 0.72 && score > bestScore) {
@@ -2456,20 +3577,84 @@
   }
 
   /**
-   * Detect whether a very wide box actually contains a vertical divider / pinch bridge between two lobes.
-   * Prevents splitting normal wide single speech bubbles in half!
+   * Conservative detector for a true vertical divider / figure-8 waist pinch between TWO connected speech bubble lobes.
+   * NEVER triggers on dark hair, clothing, or artwork outside a verified bright bubble!
    */
-  function findVerticalBubbleDividerX(srcData, imgW, imgH, box) {
+  function findVerticalBubbleDividerX(srcData, imgW, imgH, box, mask = null) {
+    // 1. Mask-level figure-8 / peanut waist pinch (ONLY on verified bright solid bubble masks!)
+    if (mask && mask.filledMask && Number(mask.fillLuma || 0) >= 195 && mask.w >= 48 && mask.h >= 24) {
+      const mw = mask.w;
+      const mh = mask.h;
+      const fm = mask.filledMask;
+      const colHeights = new Int32Array(mw);
+      for (let rx = 0; rx < mw; rx++) {
+        let filled = 0;
+        for (let ry = 0; ry < mh; ry++) {
+          if (fm[ry * mw + rx] === 1) filled++;
+        }
+        colHeights[rx] = filled;
+      }
+      const rxStart = Math.max(4, Math.floor(mw * 0.28));
+      const rxEnd = Math.min(mw - 5, Math.ceil(mw * 0.72));
+      let minVal = Infinity;
+      let minRx = -1;
+      for (let rx = rxStart; rx <= rxEnd; rx++) {
+        if (colHeights[rx] < minVal) {
+          minVal = colHeights[rx];
+          minRx = rx;
+        }
+      }
+      if (minRx > 0) {
+        let leftMax = 0;
+        for (let rx = 0; rx < minRx; rx++) {
+          if (colHeights[rx] > leftMax) leftMax = colHeights[rx];
+        }
+        let rightMax = 0;
+        for (let rx = minRx + 1; rx < mw; rx++) {
+          if (colHeights[rx] > rightMax) rightMax = colHeights[rx];
+        }
+        const sideMin = Math.min(leftMax, rightMax);
+        // Require a genuine deep waist pinch (<= 50% of both substantial lobes) AND text ink on BOTH sides!
+        if (sideMin >= mh * 0.52 && minVal <= sideMin * 0.50 && srcData) {
+          let leftInk = 0;
+          let rightInk = 0;
+          for (let ry = 0; ry < mh; ry += 2) {
+            const gy = mask.y + ry;
+            if (gy < 0 || gy >= imgH) continue;
+            const rowOff = ry * mw;
+            for (let rx = 0; rx < mw; rx += 2) {
+              if (fm[rowOff + rx] !== 1) continue;
+              const gx = mask.x + rx;
+              if (gx < 0 || gx >= imgW) continue;
+              const i = (gy * imgW + gx) * 4;
+              const l = 0.299 * srcData[i] + 0.587 * srcData[i + 1] + 0.114 * srcData[i + 2];
+              if (l < 155) {
+                if (rx < minRx - 2) leftInk++;
+                else if (rx > minRx + 2) rightInk++;
+              }
+            }
+          }
+          if (leftInk >= 18 && rightInk >= 18) {
+            return mask.x + minRx;
+          }
+        }
+      }
+      return null;
+    }
+
+    // 2. Non-mask fallback: ONLY on confirmed bright white bubbles (NEVER on dark hair/collar/artwork!)
     if (!srcData) return null;
-    const xStart = Math.max(0, Math.floor(box.x + box.w * 0.36));
-    const xEnd = Math.min(imgW - 1, Math.ceil(box.x + box.w * 0.64));
-    const yTop = Math.max(0, Math.floor(box.y + box.h * 0.12));
-    const yBot = Math.min(imgH - 1, Math.ceil(box.y + box.h * 0.88));
+    if (whiteRatioInRect(srcData, imgW, imgH, box.x, box.y, box.w, box.h) < 0.58) return null;
+
+    const xStart = Math.max(0, Math.floor(box.x + box.w * 0.34));
+    const xEnd = Math.min(imgW - 1, Math.ceil(box.x + box.w * 0.66));
+    const yTop = Math.max(0, Math.floor(box.y + box.h * 0.10));
+    const yBot = Math.min(imgH - 1, Math.ceil(box.y + box.h * 0.90));
     if (xEnd <= xStart || yBot <= yTop) return null;
 
     let bestX = null;
     let bestDarkScore = 0;
-    const stepY = Math.max(1, Math.floor((yBot - yTop) / 20));
+    const stepY = Math.max(1, Math.floor((yBot - yTop) / 22));
     for (let px = xStart; px <= xEnd; px += 2) {
       let dark = 0;
       let samples = 0;
@@ -2479,7 +3664,6 @@
         const luma = 0.299 * srcData[i] + 0.587 * srcData[i + 1] + 0.114 * srcData[i + 2];
         if (luma < 115) dark++;
       }
-      // Look for an explicit vertical outline/pinch (top/bottom border indent or vertical divider >= 48% dark)
       const ratio = samples > 0 ? dark / samples : 0;
       if (ratio >= 0.48 && ratio > bestDarkScore) {
         bestDarkScore = ratio;
@@ -2490,54 +3674,270 @@
   }
 
   /**
-   * Conservative safety net: ONLY split an ultra-wide box (w > h * 2.1) when original pixels confirm
-   * a vertical divider/pinch between 2 connected lobes. Otherwise keep intact as 1 bubble.
+   * 2D figure-8 waist pinch detector for horizontal, vertical, AND diagonal connected double speech bubbles.
+   * ONLY runs on verified bright masks (fillLuma >= 195) with deep waist pinch (<= 50% of both lobes)
+   * AND confirmed dark text ink (>= 18 px) in BOTH lobes — single normal bubbles NEVER trigger!
    */
-  function splitMergedBubbleIfNeeded(box, text, bgType, readingOrder = "RTL", srcData = null, imgW = 0, imgH = 0) {
+  function findBubbleDivider2D(srcData, imgW, imgH, box, mask = null) {
+    const verticalX = findVerticalBubbleDividerX(srcData, imgW, imgH, box, mask);
+    if (verticalX !== null) {
+      return { axis: "x", splitVal: verticalX };
+    }
+    if (!mask || !mask.filledMask || Number(mask.fillLuma || 0) < 195 || !srcData) {
+      return null;
+    }
+    const mw = mask.w;
+    const mh = mask.h;
+    const fm = mask.filledMask;
+
+    // Helper: count enclosed text ink on both sides of a 2D predicate sideFn(rx, ry) => -1 | 0 | 1
+    const countLobeInkAndBoxes = (sideFn) => {
+      let inkA = 0;
+      let inkB = 0;
+      let aMinX = mw, aMaxX = -1, aMinY = mh, aMaxY = -1;
+      let bMinX = mw, bMaxX = -1, bMinY = mh, bMaxY = -1;
+      for (let ry = 0; ry < mh; ry += 2) {
+        const gy = mask.y + ry;
+        if (gy < 0 || gy >= imgH) continue;
+        const rowOff = ry * mw;
+        for (let rx = 0; rx < mw; rx += 2) {
+          if (fm[rowOff + rx] !== 1) continue;
+          const side = sideFn(rx, ry);
+          if (side < 0) {
+            if (rx < aMinX) aMinX = rx;
+            if (rx > aMaxX) aMaxX = rx;
+            if (ry < aMinY) aMinY = ry;
+            if (ry > aMaxY) aMaxY = ry;
+          } else if (side > 0) {
+            if (rx < bMinX) bMinX = rx;
+            if (rx > bMaxX) bMaxX = rx;
+            if (ry < bMinY) bMinY = ry;
+            if (ry > bMaxY) bMaxY = ry;
+          } else {
+            continue;
+          }
+          const gx = mask.x + rx;
+          if (gx < 0 || gx >= imgW) continue;
+          const i = (gy * imgW + gx) * 4;
+          const l = 0.299 * srcData[i] + 0.587 * srcData[i + 1] + 0.114 * srcData[i + 2];
+          if (l < 155) {
+            if (side < 0) inkA++;
+            else inkB++;
+          }
+        }
+      }
+      if (inkA < 18 || inkB < 18 || aMaxX <= aMinX || bMaxX <= bMinX || aMaxY <= aMinY || bMaxY <= bMinY) {
+        return null;
+      }
+      return {
+        boxA: { x: mask.x + aMinX, y: mask.y + aMinY, w: Math.max(36, aMaxX - aMinX + 1), h: Math.max(28, aMaxY - aMinY + 1) },
+        boxB: { x: mask.x + bMinX, y: mask.y + bMinY, w: Math.max(36, bMaxX - bMinX + 1), h: Math.max(28, bMaxY - bMinY + 1) }
+      };
+    };
+
+    // 1. Vertical figure-8 (top lobe + bottom lobe, Y-axis waist pinch)
+    if (mh >= 56 && mw >= 28 && mh > mw * 1.25) {
+      const rowWidths = new Int32Array(mh);
+      for (let ry = 0; ry < mh; ry++) {
+        const rowOff = ry * mw;
+        let filled = 0;
+        for (let rx = 0; rx < mw; rx++) {
+          if (fm[rowOff + rx] === 1) filled++;
+        }
+        rowWidths[ry] = filled;
+      }
+      const ryStart = Math.max(4, Math.floor(mh * 0.28));
+      const ryEnd = Math.min(mh - 5, Math.ceil(mh * 0.72));
+      let minVal = Infinity;
+      let minRy = -1;
+      for (let ry = ryStart; ry <= ryEnd; ry++) {
+        if (rowWidths[ry] < minVal) {
+          minVal = rowWidths[ry];
+          minRy = ry;
+        }
+      }
+      if (minRy > 0) {
+        let topMax = 0;
+        for (let ry = 0; ry < minRy; ry++) if (rowWidths[ry] > topMax) topMax = rowWidths[ry];
+        let botMax = 0;
+        for (let ry = minRy + 1; ry < mh; ry++) if (rowWidths[ry] > botMax) botMax = rowWidths[ry];
+        const sideMin = Math.min(topMax, botMax);
+        if (sideMin >= mw * 0.52 && minVal <= sideMin * 0.50) {
+          const res = countLobeInkAndBoxes((_, ry) => (ry < minRy - 2 ? -1 : ry > minRy + 2 ? 1 : 0));
+          if (res) return { axis: "y", splitVal: mask.y + minRy, boxA: res.boxA, boxB: res.boxB };
+        }
+      }
+    }
+
+    // 2. Diagonal figure-8 (upper-right + lower-left, OR upper-left + lower-right)
+    if (mw >= 56 && mh >= 56) {
+      const diagAxes = [
+        { name: "diag_main", nx: 1, ny: 1 }, // cuts along x + y = c (separates top-left vs bottom-right)
+        { name: "diag_anti", nx: 1, ny: -1 } // cuts along x - y = c (separates top-right vs bottom-left)
+      ];
+      for (const da of diagAxes) {
+        const minP = Math.min(0, da.nx * (mw - 1), da.ny * (mh - 1), da.nx * (mw - 1) + da.ny * (mh - 1));
+        const maxP = Math.max(0, da.nx * (mw - 1), da.ny * (mh - 1), da.nx * (mw - 1) + da.ny * (mh - 1));
+        const span = maxP - minP + 1;
+        if (span < 48) continue;
+        const proj = new Int32Array(span);
+        for (let ry = 0; ry < mh; ry++) {
+          const rowOff = ry * mw;
+          for (let rx = 0; rx < mw; rx++) {
+            if (fm[rowOff + rx] === 1) {
+              proj[da.nx * rx + da.ny * ry - minP]++;
+            }
+          }
+        }
+        const pStart = Math.max(4, Math.floor(span * 0.30));
+        const pEnd = Math.min(span - 5, Math.ceil(span * 0.70));
+        let minVal = Infinity;
+        let minPIdx = -1;
+        for (let p = pStart; p <= pEnd; p++) {
+          if (proj[p] < minVal) {
+            minVal = proj[p];
+            minPIdx = p;
+          }
+        }
+        if (minPIdx <= 0) continue;
+        let leftMax = 0;
+        for (let p = 0; p < minPIdx; p++) if (proj[p] > leftMax) leftMax = proj[p];
+        let rightMax = 0;
+        for (let p = minPIdx + 1; p < span; p++) if (proj[p] > rightMax) rightMax = proj[p];
+        const sideMin = Math.min(leftMax, rightMax);
+        const crossRef = Math.min(mw, mh);
+        if (sideMin >= crossRef * 0.48 && minVal <= sideMin * 0.48) {
+          const cutC = minP + minPIdx;
+          const res = countLobeInkAndBoxes((rx, ry) => {
+            const v = da.nx * rx + da.ny * ry;
+            return v < cutC - 3 ? -1 : v > cutC + 3 ? 1 : 0;
+          });
+          if (res) return { axis: da.name, boxA: res.boxA, boxB: res.boxB };
+        }
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Safe double-bubble splitter (horizontal, vertical, or diagonal figure-8):
+   * - With a verified bright mask pinch (figure-8 bubble with ink in both lobes): split when >= 6 words.
+   * - Without a mask: strictly conservative (w > h * 2.0, >= 10 words, confirmed white bubble with crisp black divider).
+   * Never chops a single short clause or single oval bubble!
+   */
+  function splitMergedBubbleIfNeeded(box, text, bgType, readingOrder = "RTL", srcData = null, imgW = 0, imgH = 0, mask = null) {
     if (bgType !== "solid_bubble") return [{ box, text }];
     const words = String(text || "").trim().split(/\s+/).filter(Boolean);
-    if (box.w <= box.h * 2.1 || words.length < 10) return [{ box, text }];
+    const hasBrightMask = Boolean(mask && mask.filledMask && Number(mask.fillLuma || 0) >= 195);
+    if (hasBrightMask) {
+      if (words.length < 6) return [{ box, text }];
+    } else {
+      if (box.w <= box.h * 2.0 || words.length < 10) return [{ box, text }];
+    }
 
-    const dividerX = findVerticalBubbleDividerX(srcData, imgW, imgH, box);
-    if (dividerX === null) {
+    const divider = findBubbleDivider2D(srcData, imgW, imgH, box, hasBrightMask ? mask : null);
+    if (!divider) {
+      return [{ box, text }];
+    }
+    if (divider.axis === "x" && hasBrightMask && box.w <= box.h * 1.38) {
       return [{ box, text }];
     }
 
     const midIdx = Math.floor(words.length / 2);
-    let splitAt = midIdx;
-    let bestDist = Infinity;
-    for (let i = 2; i <= words.length - 3; i++) {
-      if (/[,.;:!?…]$/.test(words[i])) {
-        const d = Math.abs(i + 1 - midIdx);
-        if (d < bestDist && d <= Math.max(3, Math.floor(words.length * 0.25))) {
-          bestDist = d;
+    let splitAt = -1;
+    let bestScore = Infinity;
+    const maxOffset = Math.max(2, Math.floor(words.length * 0.28));
+    for (let i = 1; i <= words.length - 2; i++) {
+      const strong = /[.!?…]$/.test(words[i]);
+      const weak = /[,;:]$/.test(words[i]);
+      if (!strong && !weak) continue;
+      const dist = Math.abs(i + 1 - midIdx);
+      if (dist <= maxOffset) {
+        const score = dist - (strong ? 1.5 : 0);
+        if (score < bestScore) {
+          bestScore = score;
           splitAt = i + 1;
         }
       }
+    }
+    // Without a punctuation boundary, only split at midpoint when the text is long enough (>= 8 words) to span 2 real lobes
+    if (splitAt === -1) {
+      if (words.length < 8) return [{ box, text }];
+      splitAt = midIdx;
     }
     const firstText = words.slice(0, splitAt).join(" ").trim();
     const secondText = words.slice(splitAt).join(" ").trim();
     if (!firstText || !secondText) return [{ box, text }];
 
-    const halfGap = 3;
-    const leftBox = { x: box.x, y: box.y, w: Math.max(24, dividerX - halfGap - box.x), h: box.h };
-    const rightBox = { x: dividerX + halfGap, y: box.y, w: Math.max(24, box.x + box.w - (dividerX + halfGap)), h: box.h };
+    const isRtl = String(readingOrder).toUpperCase() === "RTL";
+    if (divider.axis === "x") {
+      const halfGap = 3;
+      const dividerX = divider.splitVal;
+      const leftBox = { x: box.x, y: box.y, w: Math.max(40, dividerX - halfGap - box.x), h: box.h };
+      const rightBox = { x: dividerX + halfGap, y: box.y, w: Math.max(40, box.x + box.w - (dividerX + halfGap)), h: box.h };
+      return isRtl
+        ? [
+            { box: rightBox, text: firstText },
+            { box: leftBox, text: secondText }
+          ]
+        : [
+            { box: leftBox, text: firstText },
+            { box: rightBox, text: secondText }
+          ];
+    }
 
-    return String(readingOrder).toUpperCase() === "RTL"
+    // Y-axis or diagonal 2D figure-8 lobes: order top-first (or right-first for RTL when nearly same height)
+    const a = divider.boxA;
+    const b = divider.boxB;
+    const acx = a.x + a.w / 2;
+    const acy = a.y + a.h / 2;
+    const bcx = b.x + b.w / 2;
+    const bcy = b.y + b.h / 2;
+    const aFirst =
+      divider.axis === "y"
+        ? acy <= bcy
+        : Math.abs(acy - bcy) > Math.min(a.h, b.h) * 0.35
+          ? acy < bcy
+          : isRtl
+            ? acx > bcx
+            : acx < bcx;
+    return aFirst
       ? [
-          { box: rightBox, text: firstText },
-          { box: leftBox, text: secondText }
+          { box: a, text: firstText },
+          { box: b, text: secondText }
         ]
       : [
-          { box: leftBox, text: firstText },
-          { box: rightBox, text: secondText }
+          { box: b, text: firstText },
+          { box: a, text: secondText }
         ];
   }
 
   /**
    * Resolve overlapping/touching boxes before rendering so bubbles never eat into each other.
    */
-  function deoverlapBoxes(items, imgW = Infinity, imgH = Infinity) {
+  function boxOverlapsMaskPixels(box, mask) {
+    if (!box || !mask || !mask.filledMask) return false;
+    const x1 = Math.max(mask.x, Math.floor(box.x));
+    const y1 = Math.max(mask.y, Math.floor(box.y));
+    const x2 = Math.min(mask.x + mask.w, Math.ceil(box.x + box.w));
+    const y2 = Math.min(mask.y + mask.h, Math.ceil(box.y + box.h));
+    if (x2 <= x1 || y2 <= y1) return false;
+    const stepX = Math.max(1, Math.floor((x2 - x1) / 14));
+    const stepY = Math.max(1, Math.floor((y2 - y1) / 14));
+    let hit = 0;
+    let total = 0;
+    for (let gy = y1; gy < y2; gy += stepY) {
+      const rowOff = (gy - mask.y) * mask.w;
+      for (let gx = x1; gx < x2; gx += stepX) {
+        total++;
+        if (mask.filledMask[rowOff + (gx - mask.x)] === 1) hit++;
+      }
+    }
+    return total > 0 && hit / total >= 0.08;
+  }
+
+  function deoverlapBoxes(items, imgW = Infinity, imgH = Infinity, srcData = null) {
     const gap = 3;
     for (let pass = 0; pass < 2; pass++) {
       for (let i = 0; i < items.length; i++) {
@@ -2564,22 +3964,36 @@
           const fracY = oy / Math.max(1, Math.min(a.h, b.h));
 
           // When ONLY ONE item has a BFS mask, never mutate the masked item's box (Pass 2C draws using textMask!)
-          // -> place movable cleanly outside fixed (picks closest valid side even when movable starts completely inside fixed).
+          // -> check actual mask pixel overlap first, then trim or apply a small background-safe nudge (<= 0.30x size)
+          // so an unmasked bubble is NEVER teleported off its speech bubble onto dark artwork/cans/walls!
           if (hasMaskI !== hasMaskJ) {
+            const fixedMask = hasMaskI ? (items[i].textMask || items[i].mask) : (items[j].textMask || items[j].mask);
+            const movableItem = hasMaskI ? items[j] : items[i];
             const fixed = hasMaskI ? a : b;
             const movable = hasMaskI ? b : a;
+            if (fixedMask && !boxOverlapsMaskPixels(movable, fixedMask)) {
+              continue;
+            }
             const mcx = hasMaskI ? bcx : acx;
             const mcy = hasMaskI ? bcy : acy;
             const maxW = Number.isFinite(imgW) ? imgW : Infinity;
             const maxH = Number.isFinite(imgH) ? imgH : Infinity;
+            const minSafeW = Math.max(46, Math.round(movable.w * 0.58));
+            const maxShiftDist = Math.max(movable.w, movable.h) * 0.30;
             const candPlacements = [
               { x: fixed.x - gap - movable.w, y: movable.y, w: movable.w, h: movable.h },
               { x: fixed.x + fixed.w + gap, y: movable.y, w: movable.w, h: movable.h },
               { x: movable.x, y: fixed.y - gap - movable.h, w: movable.w, h: movable.h },
               { x: movable.x, y: fixed.y + fixed.h + gap, w: movable.w, h: movable.h }
-            ].filter(
-              (c) => c.x >= 0 && c.y >= 0 && c.x + c.w <= maxW && c.y + c.h <= maxH
-            );
+            ].filter((c) => {
+              if (c.x < 0 || c.y < 0 || c.x + c.w > maxW || c.y + c.h > maxH) return false;
+              // Never teleport a solid bubble onto dark artwork (e.g. cans, hair, walls)
+              if (srcData && movableItem.bgType === "solid_bubble") {
+                if (whiteRatioInRect(srcData, imgW, imgH, c.x, c.y, c.w, c.h) < 0.65) return false;
+              }
+              return true;
+            });
+            let moved = false;
             if (candPlacements.length > 0) {
               let bestP = candPlacements[0];
               let bestD = Infinity;
@@ -2590,25 +4004,47 @@
                   bestP = c;
                 }
               }
-              movable.x = bestP.x;
-              movable.y = bestP.y;
-            } else if (fracX <= fracY) {
+              if (bestD <= maxShiftDist) {
+                movable.x = bestP.x;
+                movable.y = bestP.y;
+                movableItem._deoverlapped = true;
+                moved = true;
+              }
+            }
+            if (!moved && fracX <= fracY) {
               const fcx = hasMaskI ? acx : bcx;
               if (mcx < fcx) {
-                movable.w = Math.max(24, fixed.x - gap - movable.x);
+                const trimmed = fixed.x - gap - movable.x;
+                if (trimmed >= minSafeW) {
+                  movable.w = trimmed;
+                  movableItem._deoverlapped = true;
+                }
               } else {
-                const newX = Math.min(movable.x + movable.w - 24, fixed.x + fixed.w + gap);
-                movable.w = Math.max(24, movable.x + movable.w - newX);
-                movable.x = newX;
+                const newX = fixed.x + fixed.w + gap;
+                const trimmed = movable.x + movable.w - newX;
+                if (trimmed >= minSafeW) {
+                  movable.w = trimmed;
+                  movable.x = newX;
+                  movableItem._deoverlapped = true;
+                }
               }
-            } else {
+            } else if (!moved) {
               const fcy = hasMaskI ? acy : bcy;
+              const minSafeH = Math.max(24, Math.round(movable.h * 0.58));
               if (mcy < fcy) {
-                movable.h = Math.max(20, fixed.y - gap - movable.y);
+                const trimmed = fixed.y - gap - movable.y;
+                if (trimmed >= minSafeH) {
+                  movable.h = trimmed;
+                  movableItem._deoverlapped = true;
+                }
               } else {
-                const newY = Math.min(movable.y + movable.h - 20, fixed.y + fixed.h + gap);
-                movable.h = Math.max(20, movable.y + movable.h - newY);
-                movable.y = newY;
+                const newY = fixed.y + fixed.h + gap;
+                const trimmed = movable.y + movable.h - newY;
+                if (trimmed >= minSafeH) {
+                  movable.h = trimmed;
+                  movable.y = newY;
+                  movableItem._deoverlapped = true;
+                }
               }
             }
             continue;
@@ -2618,20 +4054,26 @@
             const left = acx <= bcx ? a : b;
             const right = acx <= bcx ? b : a;
             const mid = (left.x + left.w + right.x) / 2;
-            const newLeftW = Math.max(24, mid - gap - left.x);
-            const newRightX = Math.min(right.x + right.w - 24, mid + gap);
-            left.w = newLeftW;
-            right.w = Math.max(24, right.x + right.w - newRightX);
-            right.x = newRightX;
+            const newLeftW = mid - gap - left.x;
+            const newRightX = mid + gap;
+            const newRightW = right.x + right.w - newRightX;
+            if (newLeftW >= Math.max(46, left.w * 0.58) && newRightW >= Math.max(46, right.w * 0.58)) {
+              left.w = newLeftW;
+              right.w = newRightW;
+              right.x = newRightX;
+            }
           } else {
             const top = acy <= bcy ? a : b;
             const bot = acy <= bcy ? b : a;
             const mid = (top.y + top.h + bot.y) / 2;
-            const newTopH = Math.max(20, mid - gap - top.y);
-            const newBotY = Math.min(bot.y + bot.h - 20, mid + gap);
-            top.h = newTopH;
-            bot.h = Math.max(20, bot.y + bot.h - newBotY);
-            bot.y = newBotY;
+            const newTopH = mid - gap - top.y;
+            const newBotY = mid + gap;
+            const newBotH = bot.y + bot.h - newBotY;
+            if (newTopH >= Math.max(24, top.h * 0.58) && newBotH >= Math.max(24, bot.h * 0.58)) {
+              top.h = newTopH;
+              bot.h = newBotH;
+              bot.y = newBotY;
+            }
           }
         }
       }
@@ -2678,7 +4120,7 @@
       if (blockH > maxH) break;
       const availWidths = [];
       for (let i = 0; i < targetN; i++) availWidths.push(chordAtLine(i, targetN));
-      const packed = packWordsIntoLineWidths(ctx, paragraphs, availWidths, size);
+      const packed = packWordsIntoLineWidths(ctx, paragraphs, availWidths, size, relaxed);
       if (!packed || packed.length > targetN) continue;
 
       // Re-verify against actual packed.length chords (fewer lines sit closer to center = wider chords)
@@ -2718,24 +4160,24 @@
     const spanAtLocalY = (lyCenter) => {
       const y1 = Math.max(0, Math.floor(lyCenter - ascent * (relaxed ? 0.5 : 0.56)));
       const y2 = Math.min(mask.h - 1, Math.ceil(lyCenter + descent * (relaxed ? 0.55 : 0.62)));
-      if (y2 < y1) return { width: 0, cx: mask.centroidX };
+      if (y2 < y1) return { width: 0, cx: mask.centroidX, minL: 0, maxR: 0 };
       let minL = 0;
       let maxR = mask.w - 1;
       let validRows = 0;
       for (let ry = y1; ry <= y2; ry++) {
         const rl = mask.rowLeft[ry];
         const rr = mask.rowRight[ry];
-        if (rl < 0 || rr <= rl) return { width: 0, cx: mask.centroidX };
+        if (rl < 0 || rr <= rl) return { width: 0, cx: mask.centroidX, minL: 0, maxR: 0 };
         if (validRows === 0 || rl > minL) minL = rl;
         if (validRows === 0 || rr < maxR) maxR = rr;
         validRows++;
       }
-      if (!validRows || maxR <= minL) return { width: 0, cx: mask.centroidX };
+      if (!validRows || maxR <= minL) return { width: 0, cx: mask.centroidX, minL: 0, maxR: 0 };
       const rawSpan = maxR - minL + 1;
       // Safety margin keeps letters cleanly inside black ink outline (relaxed only as last resort)
       const safeW = Math.max(0, rawSpan * (relaxed ? 0.96 : 0.86));
       const cx = mask.x + (minL + maxR) / 2;
-      return { width: safeW, cx };
+      return { width: safeW, cx, minL, maxR };
     };
 
     const localCentroidY = mask.centroidY - mask.y;
@@ -2751,7 +4193,7 @@
 
       const availWidths = [];
       for (let i = 0; i < targetN; i++) availWidths.push(spanAtLocalY(firstLineLocalY + i * lineH).width);
-      const packed = packWordsIntoLineWidths(ctx, paragraphs, availWidths, size);
+      const packed = packWordsIntoLineWidths(ctx, paragraphs, availWidths, size, relaxed);
       if (!packed || packed.length > targetN) continue;
 
       const actualN = packed.length;
@@ -2761,17 +4203,45 @@
         Math.min(mask.h - padY - actualBlockH / 2, localCentroidY)
       );
       const aFirstLocalY = aCenterY - ((actualN - 1) * lineH) / 2;
-      const finalCxs = [];
+      const lineSpans = [];
       let allValid = actualBlockH <= usableH;
       for (let i = 0; i < actualN && allValid; i++) {
         const sp = spanAtLocalY(aFirstLocalY + i * lineH);
-        if (ctx.measureText(packed[i]).width > sp.width + 0.5) {
+        const lw = ctx.measureText(packed[i]).width;
+        if (lw > sp.width + 0.5) {
           allValid = false;
         } else {
-          finalCxs.push(sp.cx);
+          lineSpans.push({ sp, lw });
         }
       }
       if (allValid) {
+        // Align all lines onto ONE shared vertical axis (inspired by Koharu lettering) so text in lopsided
+        // or tailed bubbles stays straight and balanced instead of zig-zagging per row!
+        const insetFrac = relaxed ? 0.02 : 0.07;
+        let commonLo = -Infinity;
+        let commonHi = Infinity;
+        let cxSum = 0;
+        const perLineBounds = lineSpans.map(({ sp, lw }) => {
+          const spanPx = Math.max(1, sp.maxR - sp.minL + 1);
+          const margin = spanPx * insetFrac;
+          const lo = mask.x + sp.minL + margin + lw / 2;
+          const hi = mask.x + sp.maxR - margin - lw / 2;
+          if (lo > commonLo) commonLo = lo;
+          if (hi < commonHi) commonHi = hi;
+          cxSum += sp.cx;
+          return { lo, hi, cx: sp.cx };
+        });
+        const avgCx = cxSum / Math.max(1, lineSpans.length);
+        const sharedCx =
+          commonLo <= commonHi
+            ? Math.max(commonLo, Math.min(commonHi, avgCx))
+            : avgCx;
+        const finalCxs = perLineBounds.map(({ lo, hi, cx }) => {
+          if (lo <= hi) {
+            return Math.max(lo, Math.min(hi, sharedCx));
+          }
+          return cx;
+        });
         return {
           fits: true,
           lines: packed,
@@ -2782,11 +4252,22 @@
     }
 
     const fallbackLines = wrapLinesBalanced(ctx, text, Math.max(20, mask.w * 0.78));
+    const fbStartLocalY = Math.max(
+      padY + lineH / 2,
+      Math.min(
+        mask.h - padY - ((fallbackLines.length - 1) * lineH + lineH / 2),
+        localCentroidY - ((fallbackLines.length - 1) * lineH) / 2
+      )
+    );
+    const fbCxs = fallbackLines.map((_, idx) => {
+      const sp = spanAtLocalY(fbStartLocalY + idx * lineH);
+      return sp.width > 0 ? sp.cx : mask.centroidX;
+    });
     return {
       fits: false,
       lines: fallbackLines,
-      lineCxs: fallbackLines.map(() => mask.centroidX),
-      startY: mask.centroidY - ((fallbackLines.length - 1) * lineH) / 2
+      lineCxs: fbCxs,
+      startY: mask.y + fbStartLocalY
     };
   }
 
@@ -2880,8 +4361,10 @@
 
     // Safety fallback: if a mask squeezed text into a tiny 1-line string or failed near hardMin inside a roomy bubble,
     // re-evaluate with a smooth ellipse over the full box and pick whichever fit is more readable.
+    // NEVER apply this to a partitioned sub-mask (figure-8 lobe) because diagonal sub-mask bboxes overlap!
     const maskLooksCollapsed =
       mask &&
+      !mask.isPartitioned &&
       maxW >= 65 &&
       maxH >= 50 &&
       text.length >= 10 &&
@@ -2925,16 +4408,17 @@
     };
   }
 
-  async function renderOverlayForPage({ canvas, sourceDataUrl, bubbles, settings, compositeSource = false }) {
+  async function renderOverlayForPage({ canvas, sourceDataUrl, cleanedSourceDataUrl = "", bubbles, settings, compositeSource = false, pageIndex = 0, usedModel = "" }) {
     try {
       const de = document.documentElement;
-      de.dataset.cthRv = "v4";
+      de.dataset.cthRv = "v5";
       de.dataset.cthRc = String((Number(de.dataset.cthRc) || 0) + 1);
     } catch {}
     await ensureFontsLoaded(settings);
     const img = await loadHtmlImage(sourceDataUrl);
     const imgW = img.naturalWidth || img.width;
     const imgH = img.naturalHeight || img.height;
+    const cleanedImg = cleanedSourceDataUrl ? await loadHtmlImage(cleanedSourceDataUrl).catch(() => null) : null;
 
     // Offscreen source canvas at original resolution for pixel sampling
     const srcCanvas = document.createElement("canvas");
@@ -2958,7 +4442,7 @@
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
     if (compositeSource) {
-      ctx.drawImage(img, 0, 0, imgW, imgH);
+      ctx.drawImage(cleanedImg || img, 0, 0, imgW, imgH);
     }
 
     const globalScale = Number(settings.fontScale || 1.0);
@@ -2966,6 +4450,9 @@
     const isManga = (settings.comicType || "manga") === "manga" || is4KomaExplicit;
     const readingOrder = settings.readingOrder || "RTL";
     const items = [];
+    const hasLocalCleanedItems = Array.isArray(bubbles) && bubbles.some((b) => b && b._localCleaned);
+    // Pre-scan all real enclosed white speech bubbles on the page (only needed for Cloud Vision drift recovery)
+    const pageBubbles = hasLocalCleanedItems ? [] : detectPageSpeechBubblesFromData(srcImgData, imgW, imgH, readingOrder);
 
     const bubbleList = Array.isArray(bubbles) ? bubbles : [];
     const allRawBoxes = bubbleList.map((b) => {
@@ -2997,13 +4484,14 @@
       const rawW = Math.max(20, ((xmax - xmin) / 1000) * imgW);
       const rawH = Math.max(18, ((ymax - ymin) / 1000) * imgH);
 
+      const isLocalCleaned = Boolean(b._localCleaned);
       let bgType = b.bg_type || "solid_bubble";
       const seedBox = { x: rawX, y: rawY, w: rawW, h: rawH };
       let box = { x: rawX, y: rawY, w: rawW, h: rawH };
       let mask = null;
       let useEllipseOverride = null;
       let softEdge = false;
-      let skipSplit = false;
+      let skipSplit = isLocalCleaned;
       let darkFillOverride = null;
       const __dbg = /Dù vậy|không thể không nghĩ|Trông chẳng vui vẻ|Phù\.\.\.|Thú thật|chuyện với Youta|khi cô ấy ở cạnh|Hôm nay tớ đã tiết kiệm|Không sao đâu|Nhưng\.\.\.|lấy lòng mình|vui vẻ bên mình|KHÔNG PHẢI VẬY/i.test(rawText)
         ? { t: rawText.slice(0, 30), raw: [rawX, rawY, rawW, rawH].map(Math.round), steps: [] }
@@ -3012,37 +4500,78 @@
         if (__dbg) __dbg.steps.push([label, v]);
       };
 
-      if (bgType === "solid_bubble") {
+      if (isLocalCleaned) {
+        // Local AI already detected exact pixel bounds and surgically cleaned text strokes!
+        // For solid white bubbles, optionally fetch the enclosed white mask for spacious oval text wrapping.
+        if (bgType === "solid_bubble" && Number(b._localBgLuma ?? 255) >= 200) {
+          const whiteMask = detectFullWhiteBubbleMask(srcImgData, imgW, imgH, seedBox);
+          if (whiteMask && Number(whiteMask.fillLuma || 0) >= 205) {
+            mask = whiteMask;
+            box = { x: whiteMask.x, y: whiteMask.y, w: whiteMask.w, h: whiteMask.h };
+          } else {
+            // Keep tight verified box with slight breathing room inside white bubble
+            box = expandBoxByPercent(seedBox, 0.06, imgW, imgH, srcImgData);
+          }
+        } else {
+          box = { x: rawX, y: rawY, w: rawW, h: rawH };
+          useEllipseOverride = false;
+        }
+      } else if (bgType === "solid_bubble") {
         const roughBg = sampleBorderColor(srcCtx, rawX, rawY, rawW, rawH, imgW, imgH);
         const seedWhiteRatio = whiteRatioInRect(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH);
         const seedDarkRatio = darkRatioInRect(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH, 110);
+        const corePadX = rawW * 0.12;
+        const corePadY = rawH * 0.12;
+        const coreDarkRatio = darkRatioInRect(
+          srcImgData,
+          imgW,
+          imgH,
+          rawX + corePadX,
+          rawY + corePadY,
+          Math.max(8, rawW - corePadX * 2),
+          Math.max(8, rawH - corePadY * 2),
+          110
+        );
+        // Check core interior too so a handheld dark signboard whose edge touches white background is STILL caught!
+        const hasDarkText = hasRealDarkBubbleText(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH);
         const darkCandidate =
-          (roughBg.luma < 125 && seedWhiteRatio < 0.20) ||
-          (seedDarkRatio >= 0.52 && seedDarkRatio > seedWhiteRatio * 1.4 && roughBg.luma < 145);
+          hasDarkText &&
+          ((roughBg.luma < 115 && seedWhiteRatio < 0.25) ||
+            (seedDarkRatio >= 0.50 && seedDarkRatio > seedWhiteRatio * 1.4 && coreDarkRatio >= 0.54));
         __ds("seed", {
           luma: Math.round(roughBg.luma),
           sw: +seedWhiteRatio.toFixed(2),
           sd: +seedDarkRatio.toFixed(2),
+          cd: +coreDarkRatio.toFixed(2),
           darkCandidate,
           bgType0: bgType,
           text: rawText.slice(0, 24)
         });
         let resolvedDark = false;
 
-        // Dark-filled bubble with light text (black speech/thought bubble):
-        // detect its dark fill so English text is erased & Vietnamese stays IN PLACE (never relocated)
-        if (darkCandidate) {
+        // Dark-filled bubble/signboard with verified light text (NEVER hair, collar, or shadow artwork!)
+        // If a real white speech bubble sits right beside seedBox, seedBox almost certainly drifted off that bubble onto dark hair!
+        const hasAdjacentWhiteBubble = pageBubbles.some((pb) => {
+          const d = Math.hypot(pb.centroidX - (rawX + rawW / 2), pb.centroidY - (rawY + rawH / 2));
+          return d <= Math.min(imgW * 0.24, Math.max(rawW, rawH) * 1.35);
+        });
+        if (darkCandidate && !hasAdjacentWhiteBubble) {
           const darkMask = detectFullWhiteBubbleMask(srcImgData, imgW, imgH, seedBox, {
             dark: true,
-            maxAreaRatio: 0.10
+            maxAreaRatio: 0.08
           });
           const darkBounds = darkMask ? null : detectDarkBubbleBounds(srcImgData, imgW, imgH, seedBox);
           if (darkMask) {
             mask = darkMask;
             box = { x: darkMask.x, y: darkMask.y, w: darkMask.w, h: darkMask.h };
             resolvedDark = true;
-          } else if (darkBounds) {
-            // Dark bubble merged with panel border/artwork: fitted ellipse over detected dark fill
+          } else if (
+            darkBounds &&
+            boxUniformityRatio(srcImgData, imgW, imgH, darkBounds.x, darkBounds.y, darkBounds.w, darkBounds.h, darkBounds.fillLuma, {
+              tol: 24,
+              maxSpread: 44
+            }) >= 0.70
+          ) {
             box = { x: darkBounds.x, y: darkBounds.y, w: darkBounds.w, h: darkBounds.h };
             useEllipseOverride = true;
             darkFillOverride = {
@@ -3052,30 +4581,21 @@
               luma: darkBounds.fillLuma
             };
             resolvedDark = true;
-          } else if (
-            roughBg.luma < 125 &&
-            boxUniformityRatio(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH, roughBg.luma, {
-              tol: 30,
-              maxSpread: 60
-            }) >= 0.62
-          ) {
-            // Uniform dark fill without a separable outline -> simple in-place solid fill
-            box = { x: rawX, y: rawY, w: rawW, h: rawH };
-            resolvedDark = true;
           }
         }
 
         if (resolvedDark) {
           // done
-        } else if (roughBg.luma < 125 && seedWhiteRatio < 0.18) {
+        } else if (roughBg.luma < 165 && seedWhiteRatio < 0.25) {
+          // Never paint a flat gray or black oval over dark/gray artwork, hair, or sleeves -> clean halo overlay!
           bgType = "action_overlay";
-        } else if (roughBg.luma >= 135 || seedWhiteRatio >= 0.25) {
-          // Primary path: BFS flood-fill + reverse-BFS hole fill (supports white AND uniform grey/tinted solid bubbles!)
+        } else if (roughBg.luma >= 190 || seedWhiteRatio >= 0.30) {
+          // Primary path: BFS flood-fill + reverse-BFS hole fill (white / very-light solid bubbles only!)
           mask = detectFullWhiteBubbleMask(srcImgData, imgW, imgH, seedBox);
           __ds("full", mask ? { b: [mask.x, mask.y, mask.w, mask.h].map(Math.round), area: Math.round(mask.filledArea), luma: mask.fillLuma && Math.round(mask.fillLuma) } : null);
           if (mask) {
             box = { x: mask.x, y: mask.y, w: mask.w, h: mask.h };
-          } else if (seedWhiteRatio >= 0.45) {
+          } else if (seedWhiteRatio >= 0.50) {
             // Layer 1 fallback: seal narrow gaps between radiating flash rays / black spikes temporarily
             mask = detectSealedRayBubbleMask(srcImgData, imgW, imgH, seedBox);
             __ds("sealed", mask ? [mask.x, mask.y, mask.w, mask.h].map(Math.round) : null);
@@ -3086,7 +4606,14 @@
               // Layer 2 fallback: cluster letter-sized dark components for panel-edge open white bubbles
               const openBox = detectOpenTextClusterBox(srcImgData, imgW, imgH, seedBox);
               __ds("open", openBox ? [openBox.x, openBox.y, openBox.w, openBox.h].map(Math.round) : null);
-              if (openBox) {
+              const openW = openBox ? openBox.w : 0;
+              const openH = openBox ? openBox.h : 0;
+              const openLooksReasonable =
+                openBox &&
+                openW <= Math.max(seedBox.w * 1.9, 260) &&
+                openH <= Math.max(seedBox.h * 1.9, 260) &&
+                whiteRatioInRect(srcImgData, imgW, imgH, openBox.x, openBox.y, openBox.w, openBox.h) >= 0.65;
+              if (openLooksReasonable) {
                 box = { x: openBox.x, y: openBox.y, w: openBox.w, h: openBox.h };
                 useEllipseOverride = openBox.useEllipse;
                 softEdge = openBox.softEdge;
@@ -3095,7 +4622,10 @@
                 const snapped = snapBoxToWhiteBubble(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH);
                 __ds("snap", [snapped.x, snapped.y, snapped.w, snapped.h].map(Math.round));
                 box = snapped;
-                if (snapped.forceOverlay) {
+                if (
+                  snapped.forceOverlay ||
+                  whiteRatioInRect(srcImgData, imgW, imgH, box.x, box.y, box.w, box.h) < 0.62
+                ) {
                   bgType = "action_overlay";
                 } else if (isManga) {
                   box = expandBoxByPercent(box, 0.05, imgW, imgH, srcImgData);
@@ -3106,17 +4636,22 @@
             const snapped = snapBoxToWhiteBubble(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH);
             __ds("snap2", [snapped.x, snapped.y, snapped.w, snapped.h].map(Math.round));
             box = snapped;
-            if (snapped.forceOverlay) {
+            if (
+              snapped.forceOverlay ||
+              whiteRatioInRect(srcImgData, imgW, imgH, box.x, box.y, box.w, box.h) < 0.62
+            ) {
               bgType = "action_overlay";
             } else if (isManga) {
               box = expandBoxByPercent(box, 0.05, imgW, imgH, srcImgData);
             }
           }
+        } else {
+          bgType = "action_overlay";
         }
       } else if (bgType === "action_overlay") {
         // Fix spiky/burst/radiating white shout bubbles misclassified by AI as action_overlay
         const seedWhiteRatio = whiteRatioInRect(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH);
-        if (seedWhiteRatio >= 0.42) {
+        if (seedWhiteRatio >= 0.48) {
           let shoutMask = detectFullWhiteBubbleMask(srcImgData, imgW, imgH, seedBox);
           if (!shoutMask) {
             shoutMask = detectSealedRayBubbleMask(srcImgData, imgW, imgH, seedBox);
@@ -3128,24 +4663,30 @@
             softEdge = Boolean(shoutMask.softEdge);
           }
         } else {
-          // Dark uniform bubble with white text mislabeled as action_overlay: keep it in place as a solid dark bubble
+          // Dark uniform bubble/signboard with verified white text mislabeled as action_overlay
           const roughBg = sampleBorderColor(srcCtx, rawX, rawY, rawW, rawH, imgW, imgH);
-          const seedWhiteRatio = whiteRatioInRect(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH);
           const seedDarkRatio = darkRatioInRect(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH, 110);
           if (
-            (roughBg.luma < 130 && seedWhiteRatio < 0.22) ||
-            (seedDarkRatio >= 0.52 && seedDarkRatio > seedWhiteRatio * 1.4 && roughBg.luma < 145)
+            ((roughBg.luma < 115 && seedWhiteRatio < 0.22) ||
+              (seedDarkRatio >= 0.56 && seedDarkRatio > seedWhiteRatio * 1.6 && roughBg.luma < 130)) &&
+            hasRealDarkBubbleText(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH)
           ) {
             const darkMask = detectFullWhiteBubbleMask(srcImgData, imgW, imgH, seedBox, {
               dark: true,
-              maxAreaRatio: 0.10
+              maxAreaRatio: 0.08
             });
             const darkBounds = darkMask ? null : detectDarkBubbleBounds(srcImgData, imgW, imgH, seedBox);
             if (darkMask) {
               bgType = "solid_bubble";
               mask = darkMask;
               box = { x: darkMask.x, y: darkMask.y, w: darkMask.w, h: darkMask.h };
-            } else if (darkBounds) {
+            } else if (
+              darkBounds &&
+              boxUniformityRatio(srcImgData, imgW, imgH, darkBounds.x, darkBounds.y, darkBounds.w, darkBounds.h, darkBounds.fillLuma, {
+                tol: 26,
+                maxSpread: 50
+              }) >= 0.58
+            ) {
               bgType = "solid_bubble";
               box = { x: darkBounds.x, y: darkBounds.y, w: darkBounds.w, h: darkBounds.h };
               useEllipseOverride = true;
@@ -3157,39 +4698,59 @@
               };
             } else if (
               boxUniformityRatio(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH, roughBg.luma, {
-                tol: 30,
-                maxSpread: 60
-              }) >= 0.62
+                tol: 26,
+                maxSpread: 50
+              }) >= 0.65
             ) {
               bgType = "solid_bubble";
               box = { x: rawX, y: rawY, w: rawW, h: rawH };
+              useEllipseOverride = false;
             }
           }
         }
       } else if (bgType === "narration_box") {
-        // Expand white narration boxes via full BFS (higher 42% area cap for large webtoon boxes!)
+        // Expand enclosed narration boxes via BFS (capped strictly to prevent wiping skies or character foreheads!)
         useEllipseOverride = false;
         const roughBg = sampleBorderColor(srcCtx, rawX, rawY, rawW, rawH, imgW, imgH);
         const seedWhiteRatio = whiteRatioInRect(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH);
-        if (roughBg.luma >= 135 || seedWhiteRatio >= 0.25) {
-          mask = detectFullWhiteBubbleMask(srcImgData, imgW, imgH, seedBox, { maxAreaRatio: 0.42 });
+        const seedUniform = boxUniformityRatio(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH, roughBg.luma, {
+          tol: 22,
+          maxSpread: 32
+        });
+        if (roughBg.luma >= 190 || seedWhiteRatio >= 0.35) {
+          mask = detectFullWhiteBubbleMask(srcImgData, imgW, imgH, seedBox, {
+            maxAreaRatio: isManga ? 0.14 : 0.26
+          });
           if (mask) {
             box = { x: mask.x, y: mask.y, w: mask.w, h: mask.h };
-          } else if (seedWhiteRatio >= 0.45) {
-            const openBox = detectOpenTextClusterBox(srcImgData, imgW, imgH, seedBox);
-            if (openBox) {
-              box = { x: openBox.x, y: openBox.y, w: openBox.w, h: openBox.h };
-              useEllipseOverride = false;
-              softEdge = false;
-              skipSplit = true;
-            }
+          } else if (seedWhiteRatio >= 0.72 && seedUniform >= 0.68) {
+            // Crisp uniform white narration rectangle (tight to seedBox)
+            box = { x: rawX, y: rawY, w: rawW, h: rawH };
+            skipSplit = true;
+          } else {
+            // Open text on light halftone/sky/face -> NEVER paint a giant solid white rectangle! Use clean halo overlay.
+            bgType = "action_overlay";
+            box = { x: rawX, y: rawY, w: rawW, h: rawH };
+            skipSplit = true;
           }
+        } else if (
+          roughBg.luma < 115 &&
+          hasRealDarkBubbleText(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH) &&
+          seedUniform >= 0.62
+        ) {
+          // Dark narration / handheld dark signboard rectangle
+          box = { x: rawX, y: rawY, w: rawW, h: rawH };
+          skipSplit = true;
+        } else {
+          bgType = "action_overlay";
+          box = { x: rawX, y: rawY, w: rawW, h: rawH };
+          skipSplit = true;
         }
       }
 
       // Snap left/right-shifted spiky black-aura edge bubbles into their adjacent unclaimed white cavity.
-      // NEVER do this for an in-place dark bubble that already contains light text on dark fill (would move text off-bubble).
-      if (!mask && bgType === "action_overlay") {
+      // NEVER do this for Local AI verified blocks or in-place dark bubbles!
+      if (!isLocalCleaned && !mask && bgType === "action_overlay") {
         const seedWhiteRatio = whiteRatioInRect(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH);
         const seedDarkRatio = darkRatioInRect(srcImgData, imgW, imgH, rawX, rawY, rawW, rawH, 110);
         const looksLikeDarkTextBubble = seedDarkRatio >= 0.45 && seedWhiteRatio >= 0.035;
@@ -3209,19 +4770,23 @@
         (mask && typeof mask.fillLuma === "number"
           ? { r: mask.fillR, g: mask.fillG, b: mask.fillB, luma: mask.fillLuma }
           : sampleBorderColor(srcCtx, box.x, box.y, box.w, box.h, imgW, imgH));
-      // Never split a bubble that already resolved to 1 clean closed BFS mask or open text cluster
-      const parts = mask || skipSplit
-        ? [{ box, text: rawText, mask }]
-        : splitMergedBubbleIfNeeded(box, rawText, bgType, readingOrder, srcImgData, imgW, imgH).map((part) => ({
-            ...part,
-            mask: null
-          }));
+      // Check merged double-bubble split even when a connected BFS mask exists (partitionSharedMasks splits the shared mask via Voronoi!)
+      const splitCandidates = skipSplit
+        ? [{ box, text: rawText }]
+        : splitMergedBubbleIfNeeded(box, rawText, bgType, readingOrder, srcImgData, imgW, imgH, mask);
+      const didSplit = splitCandidates.length > 1;
+      const parts = splitCandidates.map((part) => ({
+        ...part,
+        mask: mask || null,
+        seedBox: didSplit ? part.box : seedBox
+      }));
       if (__dbg) {
         __dbg.final = {
           bgType,
           box: [box.x, box.y, box.w, box.h].map(Math.round),
           bgLuma: Math.round(bg.luma),
           hasMask: Boolean(mask),
+          didSplit,
           resolvedDark: typeof resolvedDark !== "undefined" ? resolvedDark : null,
           useEllipseOverride,
           softEdge
@@ -3230,36 +4795,123 @@
         prev.push(__dbg);
         document.documentElement.dataset.cthDbg3 = JSON.stringify(prev);
       }
+      const maskType = mask
+        ? (mask.softEdge ? "sealed_ray" : mask.isRectangular ? "bfs_rect" : "bfs_bubble")
+        : darkFillOverride
+          ? "dark_oval"
+          : bgType;
       for (const part of parts) {
         items.push({
           b,
           rawText: part.text,
           bgType,
-          seedBox,
+          seedBox: part.seedBox || seedBox,
           box: part.box,
           bg,
           mask: part.mask || null,
           useEllipseOverride,
           softEdge,
+          skipPass1: Boolean(isLocalCleaned && cleanedImg),
+          _localCleaned: isLocalCleaned,
+          _wasSplit: didSplit,
+          _maskType: isLocalCleaned ? "local_neural" : maskType,
+          _narrowGuard: false,
+          _skippedReason: "",
           __dbg
         });
       }
     }
 
-    // Resolve shape mismatches (narration_box vs oval solid_bubble) & suppress duplicate overlapping text
-    resolveShapeAndDuplicateCollisions(items, srcImgData, imgW, imgH);
+    // Pass-through & pure SFX guardrail: skip pure punctuation, unchanged source text, AND pure SFX noise (*crack, zzzz...)
+    // so SFX noise NEVER gets drawn or snaps onto a real speech bubble!
+    for (const item of items) {
+      if (item.skipPass2) continue;
+      if (isPureSfxNoise(item.rawText)) {
+        item.skipPass1 = true;
+        item.skipPass2 = true;
+        item._skippedReason = "sfx_noise";
+        continue;
+      }
+      if (isPassThroughUnchanged(item.rawText, item.b?.text_orig)) {
+        item.skipPass1 = true;
+        item.skipPass2 = true;
+        item._skippedReason = "passthrough_unchanged";
+      }
+    }
 
-    // Auto-snap displaced translations (AI box_2d shifted off the bubble onto hair/chin/open gap) into the nearest unclaimed white bubble
-    snapDisplacedItemsToUnclaimedBubbles(items, srcImgData, imgW, imgH);
+    if (!hasLocalCleanedItems) {
+      // Resolve shape mismatches (narration_box vs oval solid_bubble) & suppress duplicate overlapping text
+      resolveShapeAndDuplicateCollisions(items, srcImgData, imgW, imgH);
 
-    // Deduplicate hallucinated / repeated open-text & monologue fragments across the same page
-    suppressDuplicateMonologueItems(items);
+      // Global 1-to-1 min-cost matching & single-lobe collision peel against all real white speech bubbles on the page
+      matchDisplacedBubblesGlobally(items, pageBubbles, srcImgData, imgW, imgH, readingOrder);
 
-    // Split any connected multi-lobe masks into disjoint Voronoi text sub-masks (3px gutter, Lloyd-centered)
+      // Fallback local snap for any remaining drifted bubble / dark signboard
+      snapDisplacedItemsToUnclaimedBubbles(items, srcImgData, imgW, imgH);
+
+      // Deduplicate hallucinated / repeated open-text & monologue fragments across the same page
+      suppressDuplicateMonologueItems(items);
+
+      // Adopt unmasked sibling boxes inside shared bright masks & union-seed recover multi-lobe closed bubbles
+      adoptAndRecoverSharedBubbleMasks(items, srcImgData, imgW, imgH);
+    }
+
+    // Split any connected multi-lobe masks into disjoint 2D Voronoi text sub-masks (4px gutter, 2-step Lloyd-centered)
     partitionSharedMasks(items);
+    if (hasLocalCleanedItems && cleanedImg) {
+      // Preserve skipPass1 = true for already-cleaned Local AI items even after partitionSharedMasks resets flags
+      for (const it of items) {
+        if (it._localCleaned) it.skipPass1 = true;
+      }
+    }
 
     // Resolve overlapping/touching non-mask boxes before drawing so bubbles never eat into each other
-    deoverlapBoxes(items, imgW, imgH);
+    if (!hasLocalCleanedItems) {
+      deoverlapBoxes(items, imgW, imgH, srcImgData);
+    }
+
+    // Re-sample background luminance for any unmasked item whose box shifted or widened so text contrast stays accurate
+    for (const item of items) {
+      if (item.skipPass2 || item.mask) continue;
+      if (item._deoverlapped) {
+        item.bg = sampleBorderColor(srcCtx, item.box.x, item.box.y, item.box.w, item.box.h, imgW, imgH);
+      }
+    }
+
+    // Guardrail 1: Suppress untranslated raw English echoes that drifted off the original bubble (prevents duplicate English under tail!)
+    // Guardrail 2: Prevent ultra-narrow vertical text columns (1-2 words/line outside bubble edge)
+    for (const item of items) {
+      if (item.skipPass2) continue;
+      if (item.b?._untranslatedEcho && !item.mask && !item.textMask) {
+        item.skipPass1 = true;
+        item.skipPass2 = true;
+        item._skippedReason = "untranslated_echo_off_bubble";
+        continue;
+      }
+      const words = String(item.rawText || "").trim().split(/\s+/).filter(Boolean);
+      const activeMask = item.textMask || item.mask || null;
+      const effW = activeMask ? activeMask.w : item.box.w;
+      const effH = activeMask ? activeMask.h : item.box.h;
+      const isUltraNarrowColumn =
+        words.length >= 4 &&
+        effH > 0 &&
+        ((effW / effH < 0.34 && effW < Math.min(imgW * 0.14, 96)) || (effW < 52 && !is4KomaExplicit));
+      if (isUltraNarrowColumn && !activeMask) {
+        const targetW = Math.min(imgW - 8, Math.max(item.seedBox.w, Math.min(imgW * 0.24, 96)));
+        const cx = item.seedBox.x + item.seedBox.w / 2;
+        item.box = {
+          x: Math.max(4, Math.min(imgW - targetW - 4, cx - targetW / 2)),
+          y: item.box.y,
+          w: targetW,
+          h: item.box.h
+        };
+        if (whiteRatioInRect(srcImgData, imgW, imgH, item.box.x, item.box.y, item.box.w, item.box.h) < 0.62) {
+          item.bgType = "action_overlay";
+          item.bg = sampleBorderColor(srcCtx, item.box.x, item.box.y, item.box.w, item.box.h, imgW, imgH);
+        }
+        item._narrowGuard = true;
+      }
+    }
 
     // PASS 1: Draw ALL bubble cleanup backgrounds/masks first (skip duplicate union-mask redraws)
     for (const item of items) {
@@ -3366,7 +5018,53 @@
       item.fitted = chosenFit;
     }
 
-    // PASS 2B: Harmonize font sizes across sibling lobes inside each multi-lobe group (max 1.20x ratio)
+    // PASS 2B-1: Page-wide median font size harmonization (inspired by Koharu lettering)
+    // Keeps regular dialogue bubbles visually uniform across a page (prevents overly huge letters in sparse bubbles)
+    // while preserving loud shouts/action/skill bubbles and never forcing small bubbles to overflow!
+    const regularDialogueItems = items.filter((it) => {
+      if (!it || it.skipPass2 || !it.fitted || it.fitted.overflow) return false;
+      if (it.bgType !== "solid_bubble") return false;
+      const style = it.b?.style || "dialogue";
+      if (style !== "dialogue" && style !== "narration") return false;
+      if (it._renderMeta?.isEmphasis) return false;
+      const clean = String(it.rawText || "").trim();
+      if (clean.length < 4 || /[!?]{2,}/.test(clean)) return false;
+      return true;
+    });
+    if (regularDialogueItems.length >= 3) {
+      const sortedSizes = regularDialogueItems.map((it) => it.fitted.size).sort((a, b) => a - b);
+      const mid = Math.floor(sortedSizes.length / 2);
+      const pageMedianSize =
+        sortedSizes.length % 2 === 1
+          ? sortedSizes[mid]
+          : Math.round((sortedSizes[mid - 1] + sortedSizes[mid]) / 2);
+      const pageDialogueCap = Math.max(12, Math.round(pageMedianSize * 1.18));
+      for (const item of regularDialogueItems) {
+        const words = String(item.rawText || "").trim().split(/\s+/).filter(Boolean);
+        // Let punchy 1-word exclamations (e.g. "HẢ!", "KHÔNG!") stay larger for comedic/dramatic punch
+        if (words.length <= 1 && /[!?]$/.test(String(item.rawText || "").trim())) continue;
+        if (item.fitted.size > pageDialogueCap) {
+          const m = item._renderMeta;
+          item.fitted = fitTextToBox(
+            ctx,
+            m.displayText,
+            m.spec,
+            m.maxW,
+            m.maxH,
+            globalScale,
+            Number(item.b.font_scale || 1.0),
+            imgW,
+            m.isEmphasis,
+            m.isOvalManga,
+            m.activeMask,
+            pageDialogueCap,
+            pcMinSize
+          );
+        }
+      }
+    }
+
+    // PASS 2B-2: Harmonize font sizes across sibling lobes inside each multi-lobe group (max 1.20x ratio)
     const groups = new Map();
     for (const item of items) {
       if (item.groupId !== null && item.groupId !== undefined) {
@@ -3434,7 +5132,17 @@
       }
 
       ctx.save();
-      if (isOvalManga) {
+      if (activeMask && activeMask.isPartitioned && activeMask.rowLeft && activeMask.rowRight) {
+        // Hard clip strictly to this lobe's disjoint sub-mask rows so sibling texts in a figure-8 bubble can NEVER overlap!
+        ctx.beginPath();
+        for (let ry = 0; ry < activeMask.h; ry++) {
+          const rl = activeMask.rowLeft[ry];
+          const rr = activeMask.rowRight[ry];
+          if (rl >= 0 && rr >= rl) {
+            ctx.rect(activeMask.x + rl, activeMask.y + ry, rr - rl + 1, 1.2);
+          }
+        }
+      } else if (isOvalManga) {
         drawEllipseBubble(ctx, box.x, box.y, box.w, box.h);
       } else {
         ctx.beginPath();
@@ -3489,17 +5197,56 @@
       ctx.restore();
     }
 
-    return { overflowBubbles };
+    const toNormBox = (bx) =>
+      bx
+        ? [
+            Math.round((bx.y / Math.max(1, imgH)) * 1000),
+            Math.round((bx.x / Math.max(1, imgW)) * 1000),
+            Math.round(((bx.y + bx.h) / Math.max(1, imgH)) * 1000),
+            Math.round(((bx.x + bx.w) / Math.max(1, imgW)) * 1000)
+          ]
+        : null;
+    const coordDebug = items.map((it) => ({
+      id: it.b?.id || "",
+      rawBox: it.b?._rawBox || it.b?.box_2d || null,
+      normBox: it.b?.box_2d || null,
+      finalBox: toNormBox(it.textMask || it.box),
+      rawText: it.b?.text_orig || "",
+      text_vi: it.rawText,
+      wasSplit: Boolean(it._wasSplit),
+      maskType: it.textMask ? `${it._maskType || "bfs"}_voronoi` : it._maskType || it.bgType,
+      bgType: it.bgType,
+      snapped: Boolean(it._snapped),
+      deoverlapped: Boolean(it._deoverlapped),
+      narrowGuard: Boolean(it._narrowGuard),
+      skippedReason: it._skippedReason || (it.skipPass2 ? "suppressed_dup" : "")
+    }));
+    const missedBubbles = computeMissedSpeechBubbles(pageBubbles, items, imgW, imgH);
+    console.log("[DEBUG_BUBBLE_COORDS]", {
+      stage: "renderer",
+      pageIdx: pageIndex,
+      model: usedModel,
+      imgW,
+      imgH,
+      detectedPageBubbles: pageBubbles.length,
+      missedCount: missedBubbles.length,
+      bubbles: coordDebug
+    });
+
+    return { overflowBubbles, coordDebug, missedBubbles, imgW, imgH };
   }
 
-  async function bakeTranslatedImage({ sourceDataUrl, bubbles, settings }) {
+  async function bakeTranslatedImage({ sourceDataUrl, cleanedSourceDataUrl = "", bubbles, settings, pageIndex = 0, usedModel = "" }) {
     const offscreen = document.createElement("canvas");
     const renderRes = await renderOverlayForPage({
       canvas: offscreen,
       sourceDataUrl,
+      cleanedSourceDataUrl,
       bubbles,
       settings,
-      compositeSource: true
+      compositeSource: true,
+      pageIndex,
+      usedModel
     });
     const blob = await new Promise((resolve) => {
       try {
@@ -3509,11 +5256,20 @@
       }
     });
     const bakedUrl = blob ? URL.createObjectURL(blob) : offscreen.toDataURL("image/jpeg", 0.92);
-    return { overflowBubbles: renderRes?.overflowBubbles || [], bakedUrl };
+    return {
+      overflowBubbles: renderRes?.overflowBubbles || [],
+      coordDebug: renderRes?.coordDebug || [],
+      missedBubbles: renderRes?.missedBubbles || [],
+      imgW: renderRes?.imgW || offscreen.width || 0,
+      imgH: renderRes?.imgH || offscreen.height || 0,
+      bakedUrl
+    };
   }
 
   window.CTHRenderer = {
     ensureFontsLoaded,
+    detectPageSpeechBubbles,
+    isPureSfxNoise,
     renderOverlayForPage,
     bakeTranslatedImage
   };

@@ -55,37 +55,46 @@ function repairLooseJson(str) {
 }
 
 function extractBubblesFallback(rawText) {
-  // Last-resort recovery for both compact ("r"/"t") and full ("box_2d"/"text_vi") keys
+  // Last-resort recovery for both compact ("r"/"t") and full ("box_2d"/"text_vi") keys in any key order
   const bubbles = [];
-  const fullRe = /\{[^{}]*"box_2d"\s*:\s*\[([^\]]+)\][^{}]*"text_vi"\s*:\s*"([^"]*)"[^{}]*\}/g;
+  const objRe = /\{[^{}]+\}/g;
   let m;
-  while ((m = fullRe.exec(rawText)) !== null) {
-    const coords = m[1].split(",").map((n) => Number(n.trim()));
-    if (coords.length === 4 && coords.every((n) => Number.isFinite(n))) {
-      const styleMatch = m[0].match(/"style"\s*:\s*"([^"]+)"/);
-      const bgMatch = m[0].match(/"bg_type"\s*:\s*"([^"]+)"/);
-      bubbles.push({
-        id: `rec_${bubbles.length + 1}`,
-        box_2d: coords,
-        style: styleMatch ? styleMatch[1] : "dialogue",
-        bg_type: bgMatch ? bgMatch[1] : "solid_bubble",
-        text_vi: m[2]
-      });
+  while ((m = objRe.exec(rawText)) !== null) {
+    const chunk = m[0];
+    const fullBox = chunk.match(/"box_2d"\s*:\s*\[([^\]]+)\]/);
+    const fullTxt = chunk.match(/"text_vi"\s*:\s*"((?:\\.|[^"\\])*)"/);
+    if (fullBox && fullTxt) {
+      const coords = fullBox[1].split(",").map((n) => Number(n.trim()));
+      const txt = String(fullTxt[1] || "").replace(/\\"/g, '"').replace(/\\n/g, "\n").trim();
+      if (coords.length === 4 && coords.every((n) => Number.isFinite(n)) && txt) {
+        const styleMatch = chunk.match(/"style"\s*:\s*"([^"]+)"/);
+        const bgMatch = chunk.match(/"bg_type"\s*:\s*"([^"]+)"/);
+        bubbles.push({
+          id: `rec_${bubbles.length + 1}`,
+          box_2d: coords,
+          style: styleMatch ? styleMatch[1] : "dialogue",
+          bg_type: bgMatch ? bgMatch[1] : "solid_bubble",
+          text_vi: txt
+        });
+        continue;
+      }
     }
-  }
-  const shortRe = /\{[^{}]*"r"\s*:\s*\[([^\]]+)\][^{}]*"t"\s*:\s*"([^"]*)"[^{}]*\}/g;
-  while ((m = shortRe.exec(rawText)) !== null) {
-    const coords = m[1].split(",").map((n) => Number(n.trim()));
-    if (coords.length === 4 && coords.every((n) => Number.isFinite(n))) {
-      const sMatch = m[0].match(/"s"\s*:\s*"([^"]+)"/);
-      const gMatch = m[0].match(/"g"\s*:\s*"([^"]+)"/);
-      bubbles.push({
-        id: `rec_${bubbles.length + 1}`,
-        r: coords,
-        s: sMatch ? sMatch[1] : "d",
-        g: gMatch ? gMatch[1] : "s",
-        t: m[2]
-      });
+    const shortBox = chunk.match(/"r"\s*:\s*\[([^\]]+)\]/);
+    const shortTxt = chunk.match(/"t"\s*:\s*"((?:\\.|[^"\\])*)"/);
+    if (shortBox && shortTxt) {
+      const coords = shortBox[1].split(",").map((n) => Number(n.trim()));
+      const txt = String(shortTxt[1] || "").replace(/\\"/g, '"').replace(/\\n/g, "\n").trim();
+      if (coords.length === 4 && coords.every((n) => Number.isFinite(n)) && txt) {
+        const sMatch = chunk.match(/"s"\s*:\s*"([^"]+)"/);
+        const gMatch = chunk.match(/"g"\s*:\s*"([^"]+)"/);
+        bubbles.push({
+          id: `rec_${bubbles.length + 1}`,
+          r: coords,
+          s: sMatch ? sMatch[1] : "d",
+          g: gMatch ? gMatch[1] : "s",
+          t: txt
+        });
+      }
     }
   }
   // Compact Fast Mode tuple recovery: [y1,x1,y2,x2,"text","s"?,"g"?]
@@ -100,10 +109,33 @@ function extractBubblesFallback(rawText) {
     if (m[7]) tuple.push(m[7]);
     bubbles.push(tuple);
   }
+  // Set-of-Mark slot tuple recovery: [slotId,"text","s"?,"g"?]
+  const somRe = /\[\s*(\d{1,2})\s*,\s*"((?:\\.|[^"\\])*)"(?:\s*,\s*"([^"]*)")?(?:\s*,\s*"([^"]*)")?\s*\]/g;
+  while ((m = somRe.exec(rawText)) !== null) {
+    const slotId = Number(m[1]);
+    if (!Number.isInteger(slotId) || slotId < 1 || slotId > 40) continue;
+    const txt = String(m[2] || "").replace(/\\"/g, '"').replace(/\\n/g, "\n").trim();
+    if (!txt) continue;
+    const tuple = [slotId, txt];
+    if (m[3]) tuple.push(m[3]);
+    if (m[4]) tuple.push(m[4]);
+    bubbles.push(tuple);
+  }
   return bubbles;
 }
 
-function extractJson(rawText) {
+function resolveRawBubbleArray(parsed) {
+  if (Array.isArray(parsed)) return parsed;
+  if (!parsed || typeof parsed !== "object") return null;
+  if (Array.isArray(parsed.b)) return parsed.b;
+  if (Array.isArray(parsed.bubbles)) return parsed.bubbles;
+  if (Array.isArray(parsed.regions)) return parsed.regions;
+  if (Array.isArray(parsed.items)) return parsed.items;
+  if (Array.isArray(parsed.dialogues)) return parsed.dialogues;
+  return null;
+}
+
+function extractJsonWithMeta(rawText) {
   let text = String(rawText || "").replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
   if (text.startsWith("```")) {
     text = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
@@ -111,7 +143,7 @@ function extractJson(rawText) {
 
   // 1. Direct parse
   try {
-    return JSON.parse(text);
+    return { parsed: JSON.parse(text), salvaged: false };
   } catch {
     // continue
   }
@@ -120,12 +152,12 @@ function extractJson(rawText) {
   const balanced = extractBalancedJson(text);
   if (balanced) {
     try {
-      return JSON.parse(balanced);
+      return { parsed: JSON.parse(balanced), salvaged: false };
     } catch {
       // continue
     }
     try {
-      return JSON.parse(repairLooseJson(balanced));
+      return { parsed: JSON.parse(repairLooseJson(balanced)), salvaged: false };
     } catch {
       // continue
     }
@@ -134,18 +166,26 @@ function extractJson(rawText) {
   // 3. Regex salvage individual bubbles (fixes unescaped quote or truncated closing braces)
   const salvaged = extractBubblesFallback(text);
   if (salvaged.length > 0) {
-    return { bubbles: salvaged, context_summary: "", glossary_updates: [] };
+    return { parsed: { bubbles: salvaged, context_summary: "", glossary_updates: [] }, salvaged: true };
   }
 
   // 4. Single-bubble partial JSON recovery
-  const singleMatch = text.match(/"(?:text_vi|t)"\s*:\s*"([^"]+)"/);
+  const singleMatch = text.match(/"(?:text_vi|t)"\s*:\s*"((?:\\.|[^"\\])+)"/);
   if (singleMatch && singleMatch[1].trim()) {
-    return { text_vi: singleMatch[1].trim(), style: "dialogue", bg_type: "solid_bubble" };
+    const cleaned = singleMatch[1].replace(/\\"/g, '"').replace(/\\n/g, "\n").trim();
+    if (cleaned) {
+      return { parsed: { text_vi: cleaned, style: "dialogue", bg_type: "solid_bubble" }, salvaged: true };
+    }
   }
 
   const err = new TranslationError("Không đọc được JSON hợp lệ từ phản hồi AI.");
   err.isEmptyOrBadJson = true;
+  err.parseFailed = true;
   throw err;
+}
+
+function extractJson(rawText) {
+  return extractJsonWithMeta(rawText).parsed;
 }
 
 const COMIC_PRONOUN_ANCHORS = {
@@ -155,6 +195,12 @@ const COMIC_PRONOUN_ANCHORS = {
   manhua: "Trung: ta/ngươi, huynh/đệ, sư huynh, bản tọa, giữ từ tu luyện",
   comic: "Âu Mỹ: tự nhiên, ngắn gọn, hiện đại"
 };
+
+const MANGA_FAST_SKILL = `Bạn là biên dịch viên MANGA sang tiếng Việt tự nhiên, gọn, khớp bóng thoại.
+- Giữ đúng xưng hô Nhật (cậu/tớ, anh/em, tôi/cậu, senpai) theo GLOSSARY/Hồ sơ truyện; cảm xúc theo viền bóng (thường/suy nghĩ/hét/nền đen).
+- Không bỏ sót câu thoại ngắn hay bảng cầm tay nền tối có chữ rõ; mỗi câu tự do = đúng 1 mục.
+- Đặt r=[y1,x1,y2,x2] ôm sát cụm chữ gốc trong bóng, tách riêng từng thùy bóng đôi số 8.
+- CHỈ trả JSON đúng định dạng yêu cầu, không giải thích.`;
 
 const MANGA_TRANSLATION_SKILL = `Bạn là biên dịch viên MANGA (truyện tranh Nhật Bản, mọi thể loại, gồm cả 4-koma) sang tiếng Việt tự nhiên, sát nghĩa và vừa khít bóng thoại.
 
@@ -247,8 +293,13 @@ function buildAutoScanPrompt({
   worldSummary = "",
   pronounRules = [],
   corrections = [],
-  styleExamples = []
+  styleExamples = [],
+  somSlots = [],
+  patchMissedOnly = false
 }) {
+  const validSomSlots = Array.isArray(somSlots)
+    ? somSlots.filter((s) => s && Number.isInteger(Number(s.id)) && Array.isArray(s.box_2d) && s.box_2d.length === 4)
+    : [];
   const glossaryLines = selectTopGlossary(glossary || [], fastMode ? 15 : 30)
     .map((g) => {
       if (fastMode) return `${g.source}=${g.target}`;
@@ -303,68 +354,139 @@ function buildAutoScanPrompt({
   if (corrPairs.length) {
     extraLines.push(`Tránh lỗi cũ:${corrPairs.join("; ").slice(0, fastMode ? 160 : 360)}`);
   }
-  if (!fastMode) {
-    const styles = Array.isArray(styleExamples)
-      ? styleExamples.map((s) => String(s || "").trim()).filter(Boolean).slice(0, 3)
-      : [];
-    if (styles.length) {
-      extraLines.push(`Văn phong:${styles.join(" | ").slice(0, 200)}`);
-    }
-  }
   const extraBlock = extraLines.length ? `\n${extraLines.join("\n")}` : "";
+
+  if (patchMissedOnly && validSomSlots.length > 0) {
+    const slotIds = validSomSlots.map((s) => s.id).join(", ");
+    return `Dịch bù các bong bóng bị sót trong trang ${typeKey} (${orderLabel}, p${pageIndex}/${totalPages}) sang TIẾNG VIỆT tự nhiên, sát nghĩa (${pronounHint}; cấm giữ tiếng Anh gốc).
+Từ điển:${glossaryLines || "nhất quán"}.${extraBlock}
+CHỈ dịch ĐÚNG ${validSomSlots.length} bong bóng có viền đỏ đánh số [${slotIds}] trên ảnh. BỎ QUA mọi bóng khác và SFX rác (*crack, zzzz, brrrr, slam...).
+CHỈ trả JSON: {"b":[[số_bóng,"lời dịch tiếng Việt"]]} (nếu 1 bóng có nhãn số k không chứa chữ thoại thật thì bỏ qua số k đó).`;
+  }
+
+  const somRule = validSomSlots.length > 0
+    ? `\nNHÃN SỐ BÓNG (Set-of-Mark): Ảnh đã gắn sẵn nhãn số màu đỏ [1]..[${validSomSlots.length}] ở mép các bong bóng thoại trắng. Với mỗi bóng đã đánh số k có lời thoại, ƯU TIÊN TRẢ DẠNG [k,"lời dịch"] (thêm "s" nếu hét/chiêu) để khớp 100% đúng bóng (không cần tự đoán r!). Với bóng hở/chữ tự do/khung vuông CHƯA có nhãn số, trả [y1,x1,y2,x2,"lời dịch",s?,g?] bình thường.`
+    : "";
+  const antiLeakAndCoordRule =
+    `QUY TẮC BẮT BUỘC: CHỈ dịch chữ thực sự nhìn thấy TRONG ẢNH TRANG NÀY; Bối cảnh/Hồ sơ/Xưng hô/Từ điển CHỈ tham khảo đại từ & thuật ngữ, TUYỆT ĐỐI KHÔNG lặp lại hay dịch lại lời thoại từ trang trước.\n` +
+    `Nối từ gạch nối cuối dòng (SUBTE-RRÁNEOS→SUBTERRÁNEOS). Dịch đủ thoại chính trong bong bóng, khung dẫn truyện VÀ cả bảng cầm tay/biển chữ nền tối có câu thoại rõ nghĩa; BỎ QUA chữ nền siêu nhỏ, SFX thuần tiếng động/ngủ (*crack, zzzz, brrrr, slam, rattling, SHOCK, VRRR, BAM, PLAP, SHAKE), dấu câu lẻ, credit/Ko-fi.\n` +
+    `r=[ymin,xmin,ymax,xmax] (thang 0..1000) PHẢI bám sát cụm chữ gốc của đúng bóng đó (tuyệt đối không mượn tọa độ bóng liền kề hay khoảng trống). Bóng dính đôi/ba hình số 8 (2 thùy nối nhau) PHẢI tách mỗi thùy thành 1 phần tử riêng với tọa độ r độc lập (thứ tự ${orderLabel}). Hộp chữ nhật (g:"n") và bóng bầu dục (g:"s") là 2 vùng riêng, không đặt trùng r lên nhau.${somRule}`;
 
   if (fastMode) {
     const profileLine = dedupeProfileParts([cleanWorld, cleanProfile]).join(" | ").slice(0, 260) || shortCtx || "theo bộ";
+    const sampleItem = validSomSlots.length > 0 ? `[1,"..."] hoặc [y1,x1,y2,x2,"..."]` : `[y1,x1,y2,x2,"..."]`;
     const fastOutputRule = allowLearningSample
-      ? `JSON (không tóm tắt; mỗi phần tử [y1,x1,y2,x2,"thoại"] hoặc thêm "s","g" khi khác d/s; "u" chỉ ghi tên riêng MỚI): {"b":[[y1,x1,y2,x2,"..."]],"u":[["Gốc","Việt"]]}`
-      : `CHỈ JSON (mỗi phần tử [y1,x1,y2,x2,"thoại"], chỉ thêm "s","g" khi khác d/s): {"b":[[y1,x1,y2,x2,"..."]]}`;
-    return `Dịch nhanh ${typeKey} (${orderLabel}, p${pageIndex}/${totalPages}) sang TIẾNG VIỆT sát nghĩa (${pronounHint}; cấm giữ chữ gốc).
-Hồ sơ bộ:${profileLine}. Từ điển:${glossaryLines || "nhất quán"}.${extraBlock}
-Nối từ gạch nối cuối dòng. CHỈ dịch thoại chính trong bong bóng/khung dẫn truyện rõ ràng; BỎ QUA chữ siêu nhỏ ngoài bóng/chibi nền, SFX (HUH?!, SHOCK, yay!, VRRR), dấu câu lẻ, credit/Ko-fi & chữ Nhật rác.
-r=[y1,x1,y2,x2] (0..1000) ôm trọn LÒNG TRẮNG từng bong bóng; KHÔNG bỏ sót bất kỳ bong bóng trắng lớn nào; 2 bong bóng đứng sát nhau (dù chung 1 câu) PHẢI tách thành 2 phần tử riêng đúng tọa độ r, tuyệt đối không dồn 2 bóng vào 1 ô (thứ tự ${orderLabel}). Hộp chữ nhật (g:"n") và bóng bầu dục (g:"s") là 2 vùng riêng, tuyệt đối không đặt trùng tọa độ r lên nhau.${yonkomaRule}
-s:d|a|k|n. g:s(bóng trắng kín)|o(nền tối không viền)|n(khung vuông).
+      ? `JSON (không tóm tắt; mỗi phần tử ${sampleItem} hoặc thêm "s","g" khi khác d/s; "u" chỉ ghi tên riêng MỚI): {"b":[${validSomSlots.length > 0 ? '[1,"..."]' : '[y1,x1,y2,x2,"..."]'}],"u":[["Gốc","Việt"]]}`
+      : `CHỈ JSON (mỗi phần tử ${sampleItem}, chỉ thêm "s","g" khi khác d/s): {"b":[${validSomSlots.length > 0 ? '[1,"..."]' : '[y1,x1,y2,x2,"..."]'}]}`;
+    return `Dịch nhanh ${typeKey} (${genre ? `${genre}, ` : ""}${orderLabel}, p${pageIndex}/${totalPages}) sang TIẾNG VIỆT sát nghĩa (${pronounHint}; cấm giữ chữ gốc).
+Hồ sơ bộ (chỉ tham khảo):${profileLine}. Từ điển:${glossaryLines || "nhất quán"}.${extraBlock}
+${antiLeakAndCoordRule}${yonkomaRule}
+s:d|a|k|n. g:s(bóng trắng kín)|o(chữ tự do/nền tối không viền)|n(khung vuông/bảng chữ).
 ${fastOutputRule}`;
   }
 
-  const contextBlock = dedupeProfileParts([cleanWorld, cleanProfile, shortCtx]).join(" | ").slice(0, 320) || "đầu";
+  const contextBlock = dedupeProfileParts([cleanWorld, cleanProfile, shortCtx]).join(" | ").slice(0, 280) || "đầu";
+  const fullJsonShape = validSomSlots.length > 0
+    ? `{"b":[[1,"..."],{"r":[y1,x1,y2,x2],"s":"d","g":"s","t":"..."}],"c":"diễn biến ≤12 từ","u":[["Gốc","Việt"]]}`
+    : `{"b":[{"r":[y1,x1,y2,x2],"s":"d","g":"s","t":"..."}],"c":"diễn biến ≤12 từ","u":[["Gốc","Việt"]]}`;
   return `Dịch ${typeKey} (${genre}, ${orderLabel}, p${pageIndex}/${totalPages}) sang TIẾNG VIỆT sát nghĩa, súc tích (${pronounHint}; cấm giữ chữ gốc).
-Bối cảnh:${contextBlock}. Từ điển:${glossaryLines || "nhất quán"}.${extraBlock}
-Nối từ gạch nối cuối dòng (SUBTE-RRÁNEOS→SUBTERRÁNEOS). CHỈ dịch thoại chính trong bong bóng/khung dẫn truyện rõ ràng; BỎ QUA chữ siêu nhỏ ngoài bóng/chibi nền, SFX (HUH?!, SHOCK, yay!, VRRR), dấu câu lẻ, credit/Ko-fi & chữ Nhật rác.
-r=[y1,x1,y2,x2] (0..1000) ôm trọn LÒNG TRẮNG từng bong bóng; KHÔNG bỏ sót bất kỳ bong bóng trắng lớn nào; 2 bong bóng đứng sát nhau (dù chung 1 câu) PHẢI tách thành 2 phần tử riêng đúng tọa độ r, tuyệt đối không dồn 2 bóng vào 1 ô (thứ tự ${orderLabel}). Hộp chữ nhật (g:"n") và bóng bầu dục (g:"s") là 2 vùng riêng, tuyệt đối không đặt trùng tọa độ r lên nhau.${yonkomaRule}
-s:d(thoại)|a(hét)|k(chiêu)|n(dẫn). g:s(bóng trắng kín)|o(nền tối không viền)|n(khung vuông).
-JSON duy nhất (dùng ' trong câu; "u" chỉ ghi tên riêng mới): {"b":[{"r":[y1,x1,y2,x2],"s":"d","g":"s","t":"..."}],"c":"diễn biến ≤12 từ","u":[["Gốc","Việt"]]}`;
+Bối cảnh (chỉ tham khảo):${contextBlock}. Từ điển:${glossaryLines || "nhất quán"}.${extraBlock}
+${antiLeakAndCoordRule}${yonkomaRule}
+s:d(thoại)|a(hét)|k(chiêu)|n(dẫn). g:s(bóng trắng kín)|o(chữ tự do/nền tối không viền)|n(khung vuông/bảng chữ).
+JSON duy nhất (dùng ' trong câu; "u" chỉ ghi tên riêng mới): ${fullJsonShape}`;
 }
 
 const STYLE_SHORT_MAP = { d: "dialogue", a: "action", k: "skill", n: "narration" };
 const BG_SHORT_MAP = { s: "solid_bubble", o: "action_overlay", n: "narration_box" };
 
-function normalizeBubbles(rawBubbles) {
+function normalizeBubbles(rawBubbles, somSlots = []) {
   if (!Array.isArray(rawBubbles)) return [];
   const validStyles = new Set(["dialogue", "action", "skill", "narration"]);
   const validBg = new Set(["solid_bubble", "action_overlay", "narration_box"]);
+  const slotMap = new Map();
+  if (Array.isArray(somSlots)) {
+    for (const s of somSlots) {
+      if (s && Number.isInteger(Number(s.id)) && Array.isArray(s.box_2d) && s.box_2d.length === 4) {
+        slotMap.set(Number(s.id), s);
+      }
+    }
+  }
 
   return rawBubbles
     .map((b) => {
       if (!b) return null;
       if (Array.isArray(b)) {
+        // Set-of-Mark compact tuple: [slotId, "text", s?, g?]
+        if (b.length >= 2 && b.length <= 4 && Number.isInteger(Number(b[0])) && typeof b[1] === "string") {
+          const slotId = Number(b[0]);
+          const slot = slotMap.get(slotId);
+          const txt = String(b[1] ?? "").trim();
+          if (!slot || !txt) return null;
+          const rawStyle = STYLE_SHORT_MAP[b[2]] || b[2] || "dialogue";
+          const rawBg = BG_SHORT_MAP[b[3]] || b[3] || "solid_bubble";
+          return { raw: { id: `som_${slotId}` }, box: [...slot.box_2d], txt, rawStyle, rawBg, somSlotId: slotId };
+        }
         if (b.length < 5) return null;
         const box = [b[0], b[1], b[2], b[3]];
         const txt = String(b[4] ?? "").trim();
         if (!txt) return null;
         const rawStyle = STYLE_SHORT_MAP[b[5]] || b[5] || "dialogue";
         const rawBg = BG_SHORT_MAP[b[6]] || b[6];
-        return { raw: {}, box, txt, rawStyle, rawBg };
+        return { raw: {}, box, txt, rawStyle, rawBg, somSlotId: null };
       }
-      const box = Array.isArray(b.r) ? b.r : Array.isArray(b.box_2d) ? b.box_2d : null;
-      const txt = String(b.t ?? b.text_vi ?? "").trim();
+      // Object with Set-of-Mark slot id: {"slot": 1, "t": "..."} or {"id": 1, "t": "..."}
+      const objSlotNum = Number(b.slot ?? b.slot_id ?? (typeof b.id === "number" || /^\d+$/.test(String(b.id || "")) ? b.id : NaN));
+      if (Number.isInteger(objSlotNum) && slotMap.has(objSlotNum) && !Array.isArray(b.r) && !Array.isArray(b.box_2d)) {
+        const slot = slotMap.get(objSlotNum);
+        const txt = String(b.t ?? b.text_vi ?? b.text ?? b.vi ?? "").trim();
+        if (!txt) return null;
+        const rawStyle = STYLE_SHORT_MAP[b.s] || b.style || "dialogue";
+        const rawBg = BG_SHORT_MAP[b.g] || b.bg_type || "solid_bubble";
+        return { raw: b, box: [...slot.box_2d], txt, rawStyle, rawBg, somSlotId: objSlotNum };
+      }
+      let box = Array.isArray(b.r)
+        ? b.r
+        : Array.isArray(b.box_2d)
+          ? b.box_2d
+          : Array.isArray(b.box)
+            ? b.box
+            : Array.isArray(b.bbox)
+              ? b.bbox
+              : null;
+      // Auto-rescue nested 2D box arrays returned by Gemini/Flash-Lite on double bubbles:
+      // e.g. "r": [[25,595,175,785],[25,785,175,975]] -> union bbox [minY,minX,maxY,maxX]
+      if (
+        Array.isArray(box) &&
+        box.length >= 1 &&
+        Array.isArray(box[0]) &&
+        box.every((sub) => Array.isArray(sub) && sub.length === 4 && sub.every((v) => Number.isFinite(Number(v))))
+      ) {
+        const y1 = Math.min(...box.map((s) => Number(s[0])));
+        const x1 = Math.min(...box.map((s) => Number(s[1])));
+        const y2 = Math.max(...box.map((s) => Number(s[2])));
+        const x2 = Math.max(...box.map((s) => Number(s[3])));
+        box = [y1, x1, y2, x2];
+      }
+      const txt = String(b.t ?? b.text_vi ?? b.text ?? b.vi ?? "").trim();
       if (!box || box.length !== 4 || !txt) return null;
       const rawStyle = STYLE_SHORT_MAP[b.s] || b.style || "dialogue";
       const rawBg = BG_SHORT_MAP[b.g] || b.bg_type;
-      return { raw: b, box, txt, rawStyle, rawBg };
+      return { raw: b, box, txt, rawStyle, rawBg, somSlotId: null };
     })
     .filter(Boolean)
-    .map(({ raw, box, txt, rawStyle, rawBg }, idx) => {
-      let [ymin, xmin, ymax, xmax] = box.map((n) => Math.max(0, Math.min(1000, Number(n) || 0)));
+    .map(({ raw, box, txt, rawStyle, rawBg, somSlotId }, idx) => {
+      const nums = box.map((n) => Number(n) || 0);
+      const maxVal = Math.max(...nums);
+      const minVal = Math.min(...nums);
+      // Auto-rescue normalized 0..1 coordinates (e.g. [0.12, 0.25, 0.34, 0.68]) into 0..1000
+      const isUnitNormalized =
+        minVal >= 0 &&
+        maxVal > 0 &&
+        maxVal <= 1.0 &&
+        Math.abs(nums[2] - nums[0]) > 0.005 &&
+        Math.abs(nums[3] - nums[1]) > 0.005;
+      const scaled = isUnitNormalized ? nums.map((n) => n * 1000) : nums;
+      let [ymin, xmin, ymax, xmax] = scaled.map((n) => Math.max(0, Math.min(1000, n)));
       if (ymax < ymin) [ymin, ymax] = [ymax, ymin];
       if (xmax < xmin) [xmin, xmax] = [xmax, xmin];
       const style = validStyles.has(rawStyle) ? rawStyle : "dialogue";
@@ -379,9 +501,12 @@ function normalizeBubbles(rawBubbles) {
         id: String(raw.id || `b${idx + 1}`),
         order: idx + 1,
         box_2d: [ymin, xmin, ymax, xmax],
+        _rawBox: nums.map((n) => (Number.isFinite(n) ? Number(n.toFixed(3)) : 0)),
+        _unitScaled: isUnitNormalized,
+        _somSlotId: somSlotId || null,
         style,
         bg_type: bgType,
-        text_orig: "",
+        text_orig: String(raw.text_orig || raw.orig || raw.source || "").trim(),
         text_vi: txt,
         uppercase: Boolean(raw.uppercase || style === "action" || style === "dialogue"),
         font_scale: 1.0
@@ -417,6 +542,8 @@ export async function translateComicImage({
   pronounRules = [],
   corrections = [],
   styleExamples = [],
+  somSlots = [],
+  patchMissedOnly = false,
   onRawUsage = null,
   onRequestAttempt = null
 }) {
@@ -443,13 +570,15 @@ export async function translateComicImage({
         worldSummary,
         pronounRules,
         corrections,
-        styleExamples
+        styleExamples,
+        somSlots,
+        patchMissedOnly
       });
 
   const effectiveComicType = String(comicType || settings.comicType || "manga").toLowerCase();
   const systemInstruction =
     effectiveComicType === "manga" || effectiveComicType === "4koma"
-      ? MANGA_TRANSLATION_SKILL
+      ? (fastMode ? MANGA_FAST_SKILL : MANGA_TRANSLATION_SKILL)
       : effectiveComicType === "manhwa" || effectiveComicType === "long_strip"
         ? MANHWA_TRANSLATION_SKILL
         : "";
@@ -461,26 +590,49 @@ export async function translateComicImage({
     result = await callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64Data, preferredModel, exhaustedModels, singleBubble, onRawUsage, onRequestAttempt, fastMode, systemInstruction);
   }
 
-  const parsed = extractJson(result.rawText);
+  let parsed = null;
+  let parseFailed = false;
+  try {
+    const extracted = extractJsonWithMeta(result.rawText);
+    parsed = extracted.parsed;
+    parseFailed = Boolean(extracted.salvaged);
+  } catch (err) {
+    parseFailed = true;
+    throw err;
+  }
+
+  const diagMeta = {
+    finishReason: String(result.finishReason || ""),
+    blockReason: String(result.blockReason || ""),
+    rawPreview: String(result.rawPreview || String(result.rawText || "").slice(0, 200)),
+    partsCount: Number(result.partsCount || 0),
+    thoughtParts: Number(result.thoughtParts || 0)
+  };
+
   if (singleBubble) {
-    const textVi = String(parsed.text_vi || parsed.bubbles?.[0]?.text_vi || "").trim();
+    const textVi = String(parsed?.text_vi || parsed?.t || parsed?.bubbles?.[0]?.text_vi || "").trim();
     const validStyles = new Set(["dialogue", "action", "skill", "narration"]);
     const validBg = new Set(["solid_bubble", "action_overlay", "narration_box"]);
-    const style = validStyles.has(parsed.style) ? parsed.style : "dialogue";
-    const bgType = validBg.has(parsed.bg_type) ? parsed.bg_type : "solid_bubble";
+    const style = validStyles.has(parsed?.style) ? parsed.style : "dialogue";
+    const bgType = validBg.has(parsed?.bg_type) ? parsed.bg_type : "solid_bubble";
+    const singleBubbles = textVi
+      ? [{ id: "single", order: 1, box_2d: [0, 0, 1000, 1000], style, bg_type: bgType, text_vi: textVi }]
+      : [];
     return {
-      bubbles: textVi
-        ? [{ id: "single", order: 1, box_2d: [0, 0, 1000, 1000], style, bg_type: bgType, text_vi: textVi }]
-        : [],
+      bubbles: singleBubbles,
       context_summary: prevContext || "",
       glossary_updates: [],
       tokensUsed: result.tokensUsed || 0,
       usageMeta: result.usageMeta || { totalTokens: result.tokensUsed || 0, promptTokens: 0, candidatesTokens: 0, thoughtsTokens: 0, requests: 1 },
-      usedModel: result.usedModel || ""
+      usedModel: result.usedModel || "",
+      ...diagMeta,
+      parseFailed,
+      parsedCount: singleBubbles.length,
+      filteredCount: 0
     };
   }
 
-  const rawGlossary = Array.isArray(parsed.u)
+  const rawGlossary = Array.isArray(parsed?.u)
     ? parsed.u
         .map((pair) =>
           Array.isArray(pair) && pair.length >= 2
@@ -500,13 +652,19 @@ export async function translateComicImage({
               : null
         )
         .filter((g) => g && g.source && g.target)
-    : Array.isArray(parsed.glossary_updates)
+    : Array.isArray(parsed?.glossary_updates)
       ? parsed.glossary_updates
       : [];
 
-  const finalBubbles = normalizeBubbles(parsed.b || parsed.bubbles).filter(
-    (b) => !/^[\s.…!?؟¡¿,\-~—–·•]+$/.test(String(b.text_vi || ""))
+  const rawBubbleArr = resolveRawBubbleArray(parsed);
+  if (!Array.isArray(rawBubbleArr)) {
+    parseFailed = true;
+  }
+  const parsedCount = Array.isArray(rawBubbleArr) ? rawBubbleArr.length : 0;
+  const finalBubbles = normalizeBubbles(rawBubbleArr || [], somSlots).filter(
+    (b) => !/^[\s.…!?؟¡¿,\-~—–·•]+$/.test(String(b.text_vi || "")) && !isPureSfxText(b.text_vi)
   );
+  const filteredCount = Math.max(0, parsedCount - finalBubbles.length);
   if (finalBubbles.length > 0 && settings.provider !== "openai") {
     await repairUntranslatedEnglishBubbles({
       settings,
@@ -519,6 +677,35 @@ export async function translateComicImage({
       onRequestAttempt
     });
   }
+  const normSame = (s) =>
+    String(s || "")
+      .toLowerCase()
+      .replace(/[\s.,!?;:'"“”‘’…\-–—()\[\]]+/g, "");
+  for (const b of finalBubbles) {
+    const origNorm = normSame(b.text_orig);
+    const viNorm = normSame(b.text_vi);
+    if ((origNorm && viNorm && origNorm === viNorm) || isUntranslatedEnglish(b.text_vi)) {
+      b._untranslatedEcho = true;
+    }
+  }
+  console.log("[DEBUG_BUBBLE_COORDS]", {
+    stage: "translator",
+    pageIdx: pageIndex,
+    model: result.finalModel || result.usedModel || "",
+    parsedCount,
+    filteredCount,
+    bubbles: finalBubbles.map((b) => ({
+      id: b.id,
+      rawBox: b._rawBox || b.box_2d,
+      normBox: b.box_2d,
+      unitScaled: Boolean(b._unitScaled),
+      rawText: b.text_orig || "",
+      text_vi: b.text_vi,
+      style: b.style,
+      bg_type: b.bg_type,
+      untranslatedEcho: Boolean(b._untranslatedEcho)
+    }))
+  });
   console.debug(
     "[CTH] Page",
     pageIndex,
@@ -527,13 +714,19 @@ export async function translateComicImage({
     `(${Math.round(Number(result.attemptDurationMs || 0))}ms)`,
     "tried:",
     result.triedModels || [],
+    "parsed:",
+    parsedCount,
+    "filtered:",
+    filteredCount,
+    "finishReason:",
+    diagMeta.finishReason,
     "bubbles:",
     finalBubbles
   );
 
   return {
     bubbles: finalBubbles,
-    context_summary: String(parsed.c ?? parsed.context_summary ?? prevContext ?? "").trim(),
+    context_summary: String(parsed?.c ?? parsed?.context_summary ?? prevContext ?? "").trim(),
     glossary_updates: rawGlossary,
     fastModeUsed: Boolean(fastMode),
     tokensUsed: result.tokensUsed || 0,
@@ -542,7 +735,12 @@ export async function translateComicImage({
     finalModel: result.finalModel || result.usedModel || "",
     attemptDurationMs: Number(result.attemptDurationMs || 0),
     triedModels: Array.isArray(result.triedModels) ? result.triedModels : [],
-    failureNotes: Array.isArray(result.failureNotes) ? result.failureNotes : []
+    failureNotes: Array.isArray(result.failureNotes) ? result.failureNotes : [],
+    attemptErrors: Array.isArray(result.attemptErrors) ? result.attemptErrors : [],
+    ...diagMeta,
+    parseFailed,
+    parsedCount,
+    filteredCount
   };
 }
 
@@ -654,21 +852,24 @@ function buildModelChain(settings, preferredModel = "", exhaustedModels = new Se
 }
 
 function getModelRpmCap(model) {
-  // Safe steady caps tuned for 1-tile Vision images: Gemma 4 stays safely under 16K TPM (no 65s cooldowns!)
-  if (/^gemma-4-/i.test(model)) return 10; // AI Studio cap: 30 RPM, 16K TPM
+  // Safe steady caps tuned to actual AI Studio TPM/RPM limits:
+  // Gemma 4 has a strict 16K TPM cap (~2.1K-2.6K tok/page => max ~5-6 req/min before 429!)
+  if (/^gemma-4-31b/i.test(model)) return 5;
+  if (/^gemma-4-/i.test(model)) return 6;
   if (model.includes("flash-lite")) return 13; // AI Studio cap: 15 RPM, 250K TPM
   return 4; // AI Studio cap: 5 RPM
 }
 
 function getModelMinGapMs(model, fastMode = false) {
-  // Fast Mode tightens inter-request gap (~20-25% faster) thanks to leaner prompt & output
+  // Honest pacing for Gemma 4 16K TPM cap prevents constant 429 thrashing & 0-token attempt inflation
   if (fastMode) {
-    if (/^gemma-4-/i.test(model)) return 3800; // dưới trần 16K TPM với 1-tile + output gọn
+    if (/^gemma-4-31b/i.test(model)) return 7500;
+    if (/^gemma-4-/i.test(model)) return 6200;
     if (model.includes("flash-lite")) return 2800; // giữ nguyên safety check 13 RPM/phút hiện có
     return 11500;
   }
-  // 5.2s on Gemma 4 keeps 1-tile usage ~8-9.5K TPM (zero 429 stalls!); 4.1s on Flash Lite runs ~13 req/min per model
-  if (/^gemma-4-/i.test(model)) return 5200;
+  if (/^gemma-4-31b/i.test(model)) return 9200;
+  if (/^gemma-4-/i.test(model)) return 7800;
   if (model.includes("flash-lite")) return 4100;
   return 12500;
 }
@@ -751,6 +952,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
   }
   const triedModels = [];
   const failureNotes = [];
+  const attemptErrors = [];
   const dailyExhausted = [];
   let badJsonTries = 0;
   let lastError = null;
@@ -765,6 +967,24 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     return "err";
   };
 
+  const pushAttemptError = (model, err, attemptStartMs) => {
+    const code = classifyFailure(err);
+    failureNotes.push(`${model}:${code}`);
+    attemptErrors.push({
+      model,
+      reasonCode: code,
+      status: Number(err?.httpStatus || 0),
+      finishReason: String(err?.finishReason || ""),
+      blockReason: String(err?.blockReason || ""),
+      rawPreview: String(err?.rawPreview || "").slice(0, 200),
+      partsCount: Number(err?.partsCount || 0),
+      thoughtParts: Number(err?.thoughtParts || 0),
+      parseFailed: Boolean(err?.parseFailed),
+      durationMs: Math.max(0, Date.now() - attemptStartMs),
+      detail: String(err?.message || code).slice(0, 240)
+    });
+  };
+
   // Pass 1: try every model that isn't cooling down or at RPM cap for THIS API key
   for (const model of chain) {
     if (isModelCoolingDown(apiKey, model) || isModelNearRpmCap(apiKey, model)) {
@@ -772,6 +992,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     }
     triedModels.push(model);
     const rk = modelRateKey(apiKey, model);
+    const attemptStartMs = Date.now();
     try {
       await paceModelRequest(apiKey, model, fastMode);
       recordModelRequest(apiKey, model);
@@ -781,11 +1002,12 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
         attemptDurationMs: Date.now() - startedAt,
         triedModels,
         finalModel: res.usedModel || model,
-        failureNotes
+        failureNotes,
+        attemptErrors
       };
     } catch (err) {
       lastError = err;
-      failureNotes.push(`${model}:${classifyFailure(err)}`);
+      pushAttemptError(model, err, attemptStartMs);
       if (err instanceof QuotaExceededError) {
         const waitSec = err.retrySeconds || 65;
         _modelCooldownUntil.set(rk, Date.now() + waitSec * 1000);
@@ -808,6 +1030,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
         err.attemptDurationMs = Date.now() - startedAt;
         err.triedModels = triedModels;
         err.failureNotes = failureNotes;
+        err.attemptErrors = attemptErrors;
         throw err;
       }
       if (err?.isEmptyOrBadJson) {
@@ -826,6 +1049,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
       err.attemptDurationMs = Date.now() - startedAt;
       err.triedModels = triedModels;
       err.failureNotes = failureNotes;
+      err.attemptErrors = attemptErrors;
       throw err;
     }
   }
@@ -848,6 +1072,7 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
       const jitter = 800 + Math.floor(Math.random() * 1200);
       await sleep(Math.min(maxPass2Wait, Math.max(1500, waitMs + jitter)));
       triedModels.push(cand);
+      const attemptStartMs = Date.now();
       try {
         await paceModelRequest(apiKey, cand, fastMode);
         recordModelRequest(apiKey, cand);
@@ -857,15 +1082,17 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
           attemptDurationMs: Date.now() - startedAt,
           triedModels,
           finalModel: res.usedModel || cand,
-          failureNotes
+          failureNotes,
+          attemptErrors
         };
       } catch (retryErr) {
         lastError = retryErr;
-        failureNotes.push(`${cand}:${classifyFailure(retryErr)}`);
+        pushAttemptError(cand, retryErr, attemptStartMs);
         if (retryErr?.isSafetyBlocked) {
           retryErr.attemptDurationMs = Date.now() - startedAt;
           retryErr.triedModels = triedModels;
           retryErr.failureNotes = failureNotes;
+          retryErr.attemptErrors = attemptErrors;
           throw retryErr;
         }
         if (retryErr instanceof QuotaExceededError) {
@@ -895,6 +1122,16 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
   finalErr.attemptDurationMs = Date.now() - startedAt;
   finalErr.triedModels = triedModels;
   finalErr.failureNotes = failureNotes;
+  finalErr.attemptErrors = attemptErrors;
+  if (lastError) {
+    finalErr.finishReason = lastError.finishReason || "";
+    finalErr.blockReason = lastError.blockReason || "";
+    finalErr.rawPreview = lastError.rawPreview || "";
+    finalErr.partsCount = Number(lastError.partsCount || 0);
+    finalErr.thoughtParts = Number(lastError.thoughtParts || 0);
+    finalErr.parseFailed = Boolean(lastError.parseFailed || badJsonTries > 0);
+    finalErr.isSafetyBlocked = Boolean(lastError.isSafetyBlocked);
+  }
   throw finalErr;
 }
 
@@ -955,6 +1192,14 @@ function persistModelCapabilities() {
   }
 }
 
+function hasRepetitionLoop(rawText) {
+  const s = String(rawText || "");
+  if (s.length < 40) return false;
+  // Detect runaway token/phrase repetition in the tail (e.g. "KHÔ... KHÔ... KHÔ... KHÔ... KHÔ...")
+  const tail = s.slice(-420);
+  return /(.{3,32}?)\1{4,}/.test(tail);
+}
+
 async function callGeminiSingle(
   apiKey,
   model,
@@ -966,10 +1211,11 @@ async function callGeminiSingle(
   onRequestAttempt = null,
   retriedCaps = new Set(),
   fastMode = false,
-  systemInstruction = ""
+  systemInstruction = "",
+  temperatureOverride = null
 ) {
-  if (!base64Data || typeof base64Data !== "string") {
-    throw new TranslationError("Dữ liệu ảnh trống, bỏ qua để tránh lỗi 400.");
+  if (!base64Data || typeof base64Data !== "string" || base64Data.length < 64) {
+    throw new TranslationError("Dữ liệu ảnh trống hoặc bị lỗi mã hóa, bỏ qua để tránh lỗi 400.");
   }
   const safeMime = /^image\/(jpeg|png|webp|gif)$/i.test(String(mimeType || "")) ? mimeType : "image/jpeg";
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
@@ -984,7 +1230,7 @@ async function callGeminiSingle(
   const effectivePrompt = hasSystemInst && !useSystemInstField ? `${systemInstruction}\n\n${prompt}` : prompt;
 
   const generationConfig = {
-    temperature: 0.2,
+    temperature: typeof temperatureOverride === "number" ? temperatureOverride : 0.2,
     // Generous output cap prevents JSON truncation; Fast Mode uses leaner caps for faster decoding
     maxOutputTokens: singleBubble ? 450 : fastMode ? (isGemma ? 2048 : 1600) : (isGemma ? 3072 : 2400)
   };
@@ -996,28 +1242,31 @@ async function callGeminiSingle(
   } else if (thinkMode === "budget_zero" && !isGemma) {
     generationConfig.thinkingConfig = { thinkingBudget: 0 };
   }
-  // Keep MEDIA_RESOLUTION_MEDIUM on Manhwa/Long Strip bundles even in Fast Mode so white-gutter bubbles are never skipped
+  // Use MEDIA_RESOLUTION_HIGH on manga/comic pages so Set-of-Mark badges and fine text/coords are crystal clear!
   const isManhwaSkill = systemInstruction === MANHWA_TRANSLATION_SKILL;
   if (useMediaRes) {
-    generationConfig.mediaResolution =
-      singleBubble || (fastMode && !isManhwaSkill)
-        ? "MEDIA_RESOLUTION_LOW"
-        : "MEDIA_RESOLUTION_MEDIUM";
+    generationConfig.mediaResolution = singleBubble
+      ? "MEDIA_RESOLUTION_LOW"
+      : isManhwaSkill
+        ? "MEDIA_RESOLUTION_MEDIUM"
+        : "MEDIA_RESOLUTION_HIGH";
   }
 
-  // Adequate timeout avoids aborting live requests into fake 503s (Manhwa Fast Mode uses MEDIUM res -> needs slightly longer timeout)
+  // Realistic timeout for dense gemma-4-31b-it (28s/24s) vs MoE 26b (22s/20s) so we don't abort right before HTTP 200
+  const isGemma31b = /^gemma-4-31b/i.test(model);
   const timeoutMs = singleBubble
     ? 14000
     : fastMode
       ? (isManhwaSkill
-          ? (isGemma ? 28000 : 22000)
-          : (isGemma ? 18000 : 13000))
-      : (isGemma ? 38000 : 25000);
+          ? (isGemma31b ? 26000 : isGemma ? 22000 : 22000)
+          : (isGemma31b ? 24000 : isGemma ? 20000 : 15000))
+      : (isGemma31b ? 28000 : isGemma ? 22000 : 25000);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-  // Count +1 request attempt once per logical call (don't double-count internal 400 capability-downgrade retries)
-  if (retriedCaps.size === 0 && typeof onRequestAttempt === "function") {
+  // Count +1 request attempt once per logical call (count temp_retry once too since it is a real generation retry)
+  if ((retriedCaps.size === 0 || retriedCaps.has("temp_retry_count")) && typeof onRequestAttempt === "function") {
+    retriedCaps.delete("temp_retry_count");
     try {
       await onRequestAttempt({ model });
     } catch {
@@ -1093,7 +1342,7 @@ async function callGeminiSingle(
     if (
       thinkMode === "level_minimal" &&
       !retriedCaps.has("thinkingLevel") &&
-      /thinkingLevel|thinking_level|thinkingConfig|thinking_config/i.test(text)
+      /thinkingLevel|thinking_level|thinkingConfig|thinking_config|thinking is not supported/i.test(text)
     ) {
       _modelThinkingMode.set(model, isGemma ? "none" : "budget_zero");
       persistModelCapabilities();
@@ -1104,7 +1353,7 @@ async function callGeminiSingle(
     if (
       thinkMode === "budget_zero" &&
       !retriedCaps.has("thinkingBudget") &&
-      /thinkingBudget|thinking_budget|thinkingConfig|thinking_config/i.test(text)
+      /thinkingBudget|thinking_budget|thinkingConfig|thinking_config|thinking is not supported/i.test(text)
     ) {
       _modelThinkingMode.set(model, "none");
       persistModelCapabilities();
@@ -1115,7 +1364,7 @@ async function callGeminiSingle(
     if (
       useJsonMime &&
       !retriedCaps.has("responseMimeType") &&
-      /responseMimeType|response_mime_type|json.*mime|mime.*json/i.test(text)
+      /responseMimeType|response_mime_type|json.*mime|mime.*json|JSON mode/i.test(text)
     ) {
       _noJsonMimeModels.add(model);
       persistModelCapabilities();
@@ -1126,6 +1375,7 @@ async function callGeminiSingle(
 
     const badReqErr = new TranslationError(`Model ${model} từ chối yêu cầu (${res.status}): ${text.slice(0, 240)}`);
     badReqErr.isBadRequest = true;
+    badReqErr.httpStatus = 400;
     throw badReqErr;
   }
   if (!res.ok && (res.status === 429 || text.includes("RESOURCE_EXHAUSTED"))) {
@@ -1160,31 +1410,52 @@ async function callGeminiSingle(
       : isDailyQuota
         ? `Chạm RPD Google${valueMatch ? ` (${valueMatch[1]}/ngày)` : ""}`
         : "";
+    err.httpStatus = res.status || 429;
     throw err;
   }
   if (res.status === 404) {
     const err = new TranslationError(`Model ${model} không khả dụng trên project này (404).`);
     err.isNotFound = true;
+    err.httpStatus = 404;
     throw err;
   }
   if (!res.ok && (res.status === 503 || res.status === 500 || text.includes("UNAVAILABLE"))) {
     const err = new TranslationError(`Model ${model} đang quá tải (${res.status}): ${text.slice(0, 180)}`);
     err.isOverloaded = true;
+    err.httpStatus = res.status || 503;
     throw err;
   }
   if (!res.ok) {
-    throw new TranslationError(`Gemini API lỗi (${res.status}): ${text.slice(0, 260)}`);
+    const err = new TranslationError(`Gemini API lỗi (${res.status}): ${text.slice(0, 260)}`);
+    err.httpStatus = res.status;
+    throw err;
   }
 
   const json = JSON.parse(text);
   const candidate = json?.candidates?.[0];
   const parts = candidate?.content?.parts || [];
+  const finishReason = candidate?.finishReason || "";
+  const blockReason = json?.promptFeedback?.blockReason || "";
+  const partsCount = parts.length;
+  const thoughtParts = parts.filter((p) => p?.thought).length;
   // Strictly exclude thought parts — never fall back to raw first part (prevents feeding thought blocks into extractJson)
   const out = parts
     .filter((p) => p && !p.thought && typeof p.text === "string")
     .map((p) => p.text)
     .join("\n")
     .trim();
+  const rawPreview = out.slice(0, 200);
+
+  if (!out || out.length < 15) {
+    console.warn("[DEBUG_EMPTY_AI]", {
+      model,
+      finishReason,
+      blockReason,
+      partsCount,
+      thoughtParts,
+      rawPreview
+    });
+  }
 
   // Immediately record exact AI Studio usageMetadata on EVERY HTTP 200 response
   const usage = json?.usageMetadata || {};
@@ -1213,9 +1484,11 @@ async function callGeminiSingle(
   }
 
   if (!out) {
-    const blockReason = json?.promptFeedback?.blockReason || "";
-    const finishReason = candidate?.finishReason || "";
-    const reasonTag = [blockReason && `blockReason=${blockReason}`, finishReason && `finishReason=${finishReason}`]
+    const reasonTag = [
+      blockReason && `blockReason=${blockReason}`,
+      finishReason && `finishReason=${finishReason}`,
+      thoughtParts > 0 && `thoughtParts=${thoughtParts}/${partsCount}`
+    ]
       .filter(Boolean)
       .join(", ");
     const isSafety =
@@ -1224,23 +1497,83 @@ async function callGeminiSingle(
     const emptyErr = new TranslationError(
       `Gemini không trả về nội dung văn bản${reasonTag ? ` (${reasonTag})` : ""}.`
     );
+    emptyErr.finishReason = finishReason;
+    emptyErr.blockReason = blockReason;
+    emptyErr.rawPreview = rawPreview;
+    emptyErr.partsCount = partsCount;
+    emptyErr.thoughtParts = thoughtParts;
+    emptyErr.parseFailed = true;
     if (isSafety) {
       emptyErr.isSafetyBlocked = true;
       emptyErr.reasonCode = "safety";
     } else {
       emptyErr.isEmptyOrBadJson = true;
-      emptyErr.reasonCode = "empty";
+      emptyErr.reasonCode =
+        thoughtParts > 0 && thoughtParts === partsCount
+          ? "thought_only"
+          : finishReason === "MAX_TOKENS"
+            ? "max_tokens"
+            : "empty";
     }
     throw emptyErr;
   }
 
-  // Verify JSON early so if a model returns broken JSON we automatically rotate to the next model
+  // Verify JSON early; if a model hits a MAX_TOKENS / repetition loop (e.g. "KHÔ... KHÔ..."),
+  // retry ONCE on the same model with elevated temperature (0.45) to break greedy-decoding loops (inspired by Koharu)!
+  const repeatedTail = hasRepetitionLoop(out);
+  const canTempRetry =
+    !retriedCaps.has("temp_retry") &&
+    (finishReason === "MAX_TOKENS" || repeatedTail);
   try {
-    extractJson(out);
+    if (repeatedTail && finishReason === "MAX_TOKENS") {
+      const repErr = new TranslationError("AI bị lặp chữ vô tận chạm MAX_TOKENS.");
+      repErr.reasonCode = "max_tokens_loop";
+      throw repErr;
+    }
+    const { parsed: preParsed } = extractJsonWithMeta(out);
+    if (!singleBubble) {
+      const rawArr = resolveRawBubbleArray(preParsed);
+      if (!Array.isArray(rawArr)) {
+        const schemaErr = new TranslationError("JSON trả về thiếu mảng vùng chữ (b/bubbles).");
+        schemaErr.reasonCode = "bad_schema";
+        throw schemaErr;
+      }
+      if (finishReason === "MAX_TOKENS" && rawArr.length === 0) {
+        const truncErr = new TranslationError("AI bị cắt cụt (MAX_TOKENS) với 0 vùng chữ.");
+        truncErr.reasonCode = "max_tokens";
+        throw truncErr;
+      }
+    }
   } catch (jsonErr) {
-    console.warn(`[CTH] HTTP 200 nhưng JSON lỗi từ ${model} (đã ghi nhận ${tokensUsed} tok):`, out.slice(0, 140));
+    if (canTempRetry) {
+      console.warn(`[CTH] Phát hiện lặp/MAX_TOKENS trên ${model} (temp=${generationConfig.temperature}), tự thử lại với temperature=0.45...`);
+      const nextCaps = new Set(retriedCaps);
+      nextCaps.add("temp_retry");
+      nextCaps.add("temp_retry_count");
+      return callGeminiSingle(
+        apiKey,
+        model,
+        prompt,
+        safeMime,
+        base64Data,
+        singleBubble,
+        onRawUsage,
+        onRequestAttempt,
+        nextCaps,
+        fastMode,
+        systemInstruction,
+        0.45
+      );
+    }
+    console.warn(`[CTH] HTTP 200 nhưng JSON lỗi từ ${model} (đã ghi nhận ${tokensUsed} tok):`, rawPreview);
     jsonErr.isEmptyOrBadJson = true;
-    jsonErr.reasonCode = "bad_json";
+    jsonErr.parseFailed = true;
+    jsonErr.finishReason = finishReason;
+    jsonErr.blockReason = blockReason;
+    jsonErr.rawPreview = rawPreview;
+    jsonErr.partsCount = partsCount;
+    jsonErr.thoughtParts = thoughtParts;
+    if (!jsonErr.reasonCode) jsonErr.reasonCode = "bad_json";
     throw jsonErr;
   }
 
@@ -1248,7 +1581,12 @@ async function callGeminiSingle(
     rawText: out,
     tokensUsed,
     usageMeta,
-    usedModel: model
+    usedModel: model,
+    finishReason,
+    blockReason,
+    rawPreview,
+    partsCount,
+    thoughtParts
   };
 }
 
@@ -1323,11 +1661,17 @@ async function callOpenAI(settings, prompt, mimeType, base64Data, onRawUsage = n
     }
   }
 
+  const finishReason = String(json?.choices?.[0]?.finish_reason || "");
   return {
     rawText: out,
     tokensUsed,
     usageMeta,
-    usedModel: model
+    usedModel: model,
+    finishReason,
+    blockReason: "",
+    rawPreview: String(out || "").slice(0, 200),
+    partsCount: out ? 1 : 0,
+    thoughtParts: 0
   };
 }
 
@@ -1453,7 +1797,7 @@ async function callGeminiTextOnly(
       if (
         useJsonMime &&
         !retriedCaps.has("responseMimeType") &&
-        /responseMimeType|response_mime_type|json.*mime|mime.*json/i.test(text)
+        /responseMimeType|response_mime_type|json.*mime|mime.*json|JSON mode/i.test(text)
       ) {
         _noJsonMimeModels.add(model);
         persistModelCapabilities();
@@ -1499,11 +1843,28 @@ async function callGeminiTextOnly(
     const json = JSON.parse(text);
     const candidate = json?.candidates?.[0];
     const parts = candidate?.content?.parts || [];
+    const finishReason = candidate?.finishReason || "";
+    const blockReason = json?.promptFeedback?.blockReason || "";
+    const partsCount = parts.length;
+    const thoughtParts = parts.filter((p) => p?.thought).length;
     const out = parts
       .filter((p) => p && !p.thought && typeof p.text === "string")
       .map((p) => p.text)
       .join("\n")
       .trim();
+    const rawPreview = out.slice(0, 200);
+
+    if (!out || out.length < 15) {
+      console.warn("[DEBUG_EMPTY_AI]", {
+        model,
+        finishReason,
+        blockReason,
+        partsCount,
+        thoughtParts,
+        rawPreview,
+        mode: "text_only"
+      });
+    }
 
     const usage = json?.usageMetadata || {};
     const promptTokens = Number(usage.promptTokenCount || 0);
@@ -1528,11 +1889,27 @@ async function callGeminiTextOnly(
     }
 
     if (!out) {
-      throw new TranslationError(`Model ${model} trả nội dung rỗng khi chưng cất trí nhớ.`);
+      const emptyErr = new TranslationError(`Model ${model} trả nội dung rỗng khi xử lý văn bản.`);
+      emptyErr.finishReason = finishReason;
+      emptyErr.blockReason = blockReason;
+      emptyErr.rawPreview = rawPreview;
+      emptyErr.partsCount = partsCount;
+      emptyErr.thoughtParts = thoughtParts;
+      throw emptyErr;
     }
     // Verify JSON structure before returning
     extractJson(out);
-    return { rawText: out, tokensUsed, usageMeta, usedModel: model };
+    return {
+      rawText: out,
+      tokensUsed,
+      usageMeta,
+      usedModel: model,
+      finishReason,
+      blockReason,
+      rawPreview,
+      partsCount,
+      thoughtParts
+    };
   };
 
   for (const model of chain) {
@@ -1643,15 +2020,47 @@ CHỈ trả JSON: {"worldSummary":"...","pronounRules":["..."],"styleExamples":[
 }
 
 const VI_DIACRITIC_RE = /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i;
-const EN_COMMON_WORD_RE = /\b(the|you|your|you'll|you're|i'm|i've|we|we're|they|this|that|what|want|have|has|had|will|would|could|should|just|but|if|for|from|with|then|now|all|are|is|was|were|not|don't|didn't|can't|won't|take|make|know|think|look|see|go|come|get|like|still|better|responsibility|please|sorry|thank|wait|stop|really|actually|maybe|never|always|nothing|something|everyone|someone|anything|everything|because|before|after|about|again|here|there|where|when|why|how|very|much|more|full|lines|guess|hurt|need|must|only|been|being|doing|going|coming)\b/i;
+const PURE_SFX_RE =
+  /^(?:[*~•·\-–—\s]*(?:z{2,}|crack|cracks|br{2,}|slam|ka-?slam|bam|tap|vrr+|pshu+|shh+|rattling|plap|shake|thump|clack|click|beep|drip|swish|whoosh|thud|bonk|smack|snap|pop|creak|rustle|ding|ring|buzz|hum+|sizzle|splash|boom|bang|pow|wham|clank|clang|tug|twitch|shiver|tremble|gulp|sigh|huff|puff|pant|gasp|sniff|cough|yawn|snore|munch|chomp|slurp|sip|glug|pat|poke|rub|scratch|flinch|jolt|ba-?dump|doki|fwip|fwoosh|shing|zoom|skid|screech|crunch|squish|squelch|plop|bloop|boing|boop|honk|step|stomp|shuffle|knock|ding-?dong|tick|tock|tap\s+tap|pat\s+pat|knock\s+knock|doki\s+doki)[!?.,…*~]*\s*)+$/i;
+
+function isPureSfxText(text) {
+  const s = String(text || "").trim();
+  if (!s) return true;
+  if (VI_DIACRITIC_RE.test(s)) return false;
+  if (s.length <= 24) {
+    if (/^\*[a-z\s\-!?.,…]{1,18}\*?$/i.test(s)) return true;
+    if (PURE_SFX_RE.test(s)) return true;
+  }
+  return false;
+}
+
+const EN_COMMON_WORD_RE = /\b(the|you|your|you'll|you're|i'm|i've|we|we're|they|this|that|what|want|have|has|had|will|would|could|should|just|but|if|for|from|with|then|now|all|are|is|was|were|not|don't|didn't|can't|won't|take|make|know|think|look|see|go|come|get|like|still|better|responsibility|please|sorry|thank|wait|stop|really|actually|maybe|never|always|nothing|something|everyone|someone|anything|everything|because|before|after|about|again|here|there|where|when|why|how|very|much|more|full|lines|guess|hurt|need|must|only|been|being|doing|going|coming|okay|ok|listen|besides|anyway|however|though|well|right|sure|fine|hey|man|guy|girl|dude|damn|hell|stupid|idiot|crazy|mean|believe|promise|course|sense|problem|matter|mind|care|point|thing|stuff|way|time|school|trip|home|room|face|hand|head|eyes|tell|told|said|say|ask|asked|let|leave|stay|keep|give|gave|feel|felt|seems|seem|even|ever|already|enough|quite|pretty|little|whole|other|another|first|last|next|same|both|either|neither|without|through|around|between|during|under|over)\b/i;
+
+const EN_SHORT_ECHO_RE = /^(?:what|huh|wait|stop|sorry|thanks|thank you|please|really|why|no|yes|yeah|nope|yep|okay|ok|fine|sure|hey|hello|hi|goodbye|bye|sealed|shut up|come on|i see|excuse me|who|where|when|how|maybe|never|nothing|right|wrong|true|false|help|run|look|listen|enough|whatever|seriously|actually|of course|no way|hold on|my bad|good|bad|nice|great|wow|whoa|oops|ouch|besides|anyway|however|well|still|indeed|exactly|obviously|apparently|probably|definitely|honestly|frankly|basically|literally|wait a sec|hold it|oh man|oh no|oh well|damn|damn it|shut it|get out|let's go|never mind|forget it|not yet|not really|all right|alright)[!?.,…\s]*$/i;
 
 function isUntranslatedEnglish(text) {
   const s = String(text || "").trim();
-  if (!s || VI_DIACRITIC_RE.test(s)) return false;
+  if (!s || VI_DIACRITIC_RE.test(s) || isPureSfxText(s)) return false;
+  if (EN_SHORT_ECHO_RE.test(s)) return true;
   const words = s.match(/[A-Za-z]+(?:'[A-Za-z]+)?/g) || [];
+  if (words.length === 0) return false;
+  if (EN_COMMON_WORD_RE.test(s)) {
+    if (words.length >= 2) return true;
+    // Catch standalone 1-word English discourse markers like "BESIDES," or "HOWEVER..."
+    if (/^(?:besides|anyway|however|actually|seriously|honestly|probably|definitely|obviously|apparently|whatever|listen|enough|alright|really|sorry|please|thanks|wait|stop)[!?.,…\s]*$/i.test(s)) {
+      return true;
+    }
+  }
   if (words.length < 2) return false;
-  if (words.length === 2 && s.replace(/[^A-Za-z]/g, "").length < 10) return false;
-  return EN_COMMON_WORD_RE.test(s);
+  if (words.length === 2 && s.replace(/[^A-Za-z]/g, "").length < 7) return false;
+  // Multi-word ASCII English sentence (with punctuation or >= 3 words) without any Vietnamese diacritics
+  const hasSentencePunct = /[,!?;.]/.test(s);
+  if (words.length >= 3 || (words.length === 2 && hasSentencePunct && s.length >= 8)) {
+    // Allow Japanese/character names (e.g. "Kamoi-san", "Saika Sutou") when Title-Case with no common English words
+    const allTitleOrName = words.every((w) => /^[A-Z][a-z]+$/.test(w)) && words.length <= 2 && !hasSentencePunct;
+    if (!allTitleOrName && /[a-zA-Z]{3,}/.test(s)) return true;
+  }
+  return false;
 }
 
 /**
@@ -1705,4 +2114,108 @@ CHỈ trả JSON đúng ${badIndices.length} phần tử: {"t":["bản dịch 1"
     console.warn("[CTH] repairUntranslatedEnglishBubbles skipped:", err?.message || err);
     return 0;
   }
+}
+
+/**
+ * Pure text-only batch translator for Hybrid Local AI mode (0 image tokens!).
+ * Accepts 1..5 pages of OCR'd comic text blocks from the local RTX neural detector+OCR,
+ * fixes minor OCR typos from story context, and translates all blocks naturally into Vietnamese
+ * in a single lightweight request (dramatically cutting RPM/429 & 503 errors!).
+ */
+export async function translateLocalBlocksTextOnly({
+  settings,
+  pagesPayload = [],
+  comicType = "manga",
+  genre = "",
+  glossary = [],
+  prevContext = "",
+  seriesProfile = "",
+  worldSummary = "",
+  pronounRules = [],
+  corrections = [],
+  exhaustedModels = new Set(),
+  onRawUsage = null,
+  onRequestAttempt = null
+}) {
+  const flatItems = [];
+  for (const pg of pagesPayload) {
+    const pIdx = Number(pg?.pageIndex || 0);
+    const blks = Array.isArray(pg?.blocks) ? pg.blocks : [];
+    for (const b of blks) {
+      const orig = String(b?.text_orig || "").trim();
+      if (!orig) continue;
+      const key = `p${pIdx}_${b.id}`;
+      flatItems.push({ key, pageIndex: pIdx, id: b.id, text_orig: orig });
+    }
+  }
+  if (!flatItems.length) {
+    return {
+      translations: {},
+      context_summary: prevContext || "",
+      glossary_updates: [],
+      tokensUsed: 0,
+      usageMeta: null,
+      usedModel: ""
+    };
+  }
+
+  const typeKey = String(comicType || settings.comicType || "manga").toLowerCase();
+  const pronounHint = COMIC_PRONOUN_ANCHORS[typeKey] || COMIC_PRONOUN_ANCHORS.manga;
+  const glossaryLines = selectTopGlossary(glossary || [], 25)
+    .map((g) => (g.note ? `${g.source}=${g.target}(${String(g.note).slice(0, 20)})` : `${g.source}=${g.target}`))
+    .join(", ");
+  const pRules = Array.isArray(pronounRules)
+    ? pronounRules.map((r) => String(r || "").trim()).filter(Boolean).slice(0, 8).join("; ")
+    : "";
+  const corrLines = Array.isArray(corrections)
+    ? corrections
+        .filter((c) => c && c.before && c.after)
+        .slice(-4)
+        .map((c) => `${String(c.before).slice(0, 45)}→${String(c.after).slice(0, 45)}`)
+        .join("; ")
+    : "";
+
+  const ctxSummary = [worldSummary, seriesProfile, prevContext]
+    .map((x) => String(x || "").trim())
+    .filter(Boolean)
+    .join(" | ")
+    .slice(0, 320);
+
+  const linesText = flatItems.map((it) => `${it.key}: ${it.text_orig}`).join("\n");
+  const prompt = `Bạn là biên dịch viên truyện tranh (${typeKey}, thể loại: ${genre || "đời thường"}) chuyên nghiệp sang TIẾNG VIỆT tự nhiên, súc tích, đúng xưng hô (${pronounHint}).
+${ctxSummary ? `Bối cảnh (chỉ tham khảo xưng hô/cốt truyện): ${ctxSummary}\n` : ""}${pRules ? `Xưng hô cố định: ${pRules}\n` : ""}${glossaryLines ? `Từ điển: ${glossaryLines}\n` : ""}${corrLines ? `Tránh lỗi cũ: ${corrLines}\n` : ""}QUY TẮC:
+1. Văn bản đầu vào được đọc từ Local OCR nên đôi lúc dính chữ hoặc sai 1-2 ký tự nhỏ (vd: "SO,THEKARAOKE", "HWcan't", "MUICH") — hãy tự hiểu đúng câu gốc theo ngữ cảnh rồi dịch thật mượt, ngắn gọn vừa bóng thoại.
+2. Dịch ĐỦ tất cả ${flatItems.length} khóa bên dưới sang TIẾNG VIỆT (cấm để nguyên tiếng Anh/Nhật/Hàn/Trung).
+3. CHỈ trả về JSON hợp lệ dạng: {"t":{"p1_loc_1":"bản dịch 1",...},"c":"tóm tắt diễn biến mới ≤14 từ","u":[["Tên/Thuật ngữ gốc","Tiếng Việt"]]}
+
+DANH SÁCH THOẠI GỐC:
+${linesText}`;
+
+  const res = await callGeminiTextOnly(settings, prompt, exhaustedModels, onRawUsage, onRequestAttempt);
+  const parsed = extractJson(res.rawText);
+  const rawMap = parsed?.t && typeof parsed.t === "object" ? parsed.t : parsed && typeof parsed === "object" ? parsed : {};
+  const translations = {};
+  for (const it of flatItems) {
+    const val = String(rawMap[it.key] ?? rawMap[it.id] ?? "").trim();
+    if (val) translations[it.key] = val;
+  }
+
+  const rawGlossary = Array.isArray(parsed?.u)
+    ? parsed.u
+        .map((pair) =>
+          Array.isArray(pair) && pair.length >= 2
+            ? { source: String(pair[0] || "").trim(), target: String(pair[1] || "").trim(), note: String(pair[2] || "").trim() }
+            : null
+        )
+        .filter((g) => g && g.source && g.target)
+    : [];
+
+  return {
+    translations,
+    context_summary: String(parsed?.c || prevContext || "").trim(),
+    glossary_updates: rawGlossary,
+    tokensUsed: Number(res.tokensUsed || 0),
+    usageMeta: res.usageMeta || null,
+    usedModel: res.usedModel || ""
+  };
 }

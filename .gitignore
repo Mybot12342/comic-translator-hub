@@ -4,3 +4,7 @@ __pycache__/
 build/
 dist/
 *.egg-info/
+local_backend/.venv/
+local_backend/models/
+local_backend/local_config.json
+HANDOVER.md

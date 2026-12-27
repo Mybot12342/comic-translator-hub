@@ -15,13 +15,6 @@
         <span class="subtitle">v3.0.12 • Gemma 4 &amp; Gemini miễn phí xoay vòng</span>
       </div>
     </div>
-    <div id="quota-box" class="quota-box">
-      <div class="quota-top">
-        <span id="quota-label">Token hôm nay: 0 / 250.000</span>
-        <span id="quota-pct">0%</span>
-      </div>
-      <div class="quota-bar"><div id="quota-fill" class="quota-fill"></div></div>
-    </div>
   </header>
 
   <nav class="tabs">
@@ -52,6 +45,18 @@
       <div class="btn-row">
         <button id="btn-scroll-mode" class="btn">⌖ 2. Dịch từng khung</button>
         <button id="btn-toggle" class="btn">Gốc ↔ Dịch (Alt+T)</button>
+      </div>
+      <button id="btn-toggle-fab" class="btn full">🧩 Hiện thanh nổi (Overlay) trên trang</button>
+      <div id="local-ai-card" style="display:flex;flex-direction:column;gap:5px;padding:7px 9px;border-radius:8px;background:#0f172a;border:1px solid #334155;font-size:11.5px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;flex:1;">
+            <input id="quick-use-local-ai" type="checkbox" style="width:auto;margin:0;" />
+            <span><b>Local AI</b>: <span id="local-ai-status-text" style="color:#94a3b8;">Chưa kết nối</span></span>
+          </label>
+          <button id="btn-unload-local-ai" type="button" class="btn btn-small" style="display:none;" title="Xả sạch RAM/VRAM Local AI ngay lập tức">Xả RAM</button>
+          <button id="btn-check-local-ai" type="button" class="btn btn-small" title="Kiểm tra kết nối Local AI Server (start_local_ai.bat)">↻</button>
+        </div>
+        <div id="local-ai-profile-hint" style="font-size:10.5px;color:#94a3b8;line-height:1.35;"></div>
       </div>
       <button id="btn-estimate" class="btn full" style="background:#0f172a;border:1px solid #334155;color:#93c5fd;">📊 Dự đoán Token &amp; RPD (1 trang &amp; toàn bộ)</button>
       <div id="estimate-box" class="quota-box" style="display:none;margin-top:2px;"></div>
@@ -200,14 +205,12 @@
       <label>Cỡ chữ đồng bộ (<span id="font-scale-val">100%</span>)</label>
       <input id="set-font-scale" type="range" min="0.7" max="1.4" step="0.05" />
 
-      <label class="checkbox-row">
-        <input id="set-show-fab" type="checkbox" />
-        <span>Hiện thanh nút nổi gọn ở góc dưới trang truyện</span>
-      </label>
+      <label>Địa chỉ Local AI Server (chạy bằng start_local_ai.bat)</label>
+      <input id="set-local-ai-url" type="text" placeholder="http://127.0.0.1:8765" />
 
       <label class="checkbox-row">
         <input id="set-skip-color" type="checkbox" />
-        <span>Manga trắng đen: bỏ qua trang màu (Ko-fi / credit / giới thiệu)</span>
+        <span>Manga trắng đen: bỏ qua trang màu credit/Ko-fi không có bóng thoại (tự giữ trang màu có thoại chính)</span>
       </label>
 
       <label class="checkbox-row">

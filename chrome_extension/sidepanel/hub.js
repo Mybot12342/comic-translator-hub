@@ -26,9 +26,11 @@ let currentSettings = {};
 
 function renderQuota(quota) {
   const box = document.getElementById("quota-box");
+  if (!box) return;
   const label = document.getElementById("quota-label");
   const pct = document.getElementById("quota-pct");
   const fill = document.getElementById("quota-fill");
+  if (!label || !pct || !fill) return;
 
   const usedReqs = Number(quota.usedRequests || 0).toLocaleString("vi-VN");
   const rpdLimit = Number(quota.dailyRpdLimit || 14400).toLocaleString("vi-VN");
@@ -462,7 +464,15 @@ function renderHistory(history) {
   }
 }
 
-function renderManhwaStats(stats) {
+const COMIC_TYPE_STAT_LABELS = {
+  manga: "Manga",
+  "4koma": "Manga 4-koma",
+  manhwa: "Manhwa",
+  manhua: "Manhua",
+  comic: "Comic"
+};
+
+function renderChapterStats(stats) {
   const bar = document.getElementById("manhwa-stats-bar");
   const txt = document.getElementById("manhwa-stats-text");
   const btn = document.getElementById("btn-retry-failed");
@@ -472,10 +482,12 @@ function renderManhwaStats(stats) {
     return;
   }
   bar.style.display = "flex";
+  const label = COMIC_TYPE_STAT_LABELS[stats.comicType] || (stats.comicType ? stats.comicType.toUpperCase() : "Manhwa");
   const failList = Array.isArray(stats.failedPageNumbers) && stats.failedPageNumbers.length
     ? ` [${stats.failedPageNumbers.slice(0, 15).join(", ")}${stats.failedPageNumbers.length > 15 ? "..." : ""}]`
     : "";
-  txt.textContent = `Manhwa: tổng ${stats.totalPages} → hàng đợi ${stats.queuedPages} → đã dịch ${stats.translatedPages} • trống ${stats.emptyPages} • dịch bù ${stats.retriedPages} • lỗi ${stats.failedPages}${failList}`;
+  const extraSkip = stats.skippedColorPages ? ` • bỏ màu ${stats.skippedColorPages}` : "";
+  txt.textContent = `${label}: tổng ${stats.totalPages} → hàng đợi ${stats.queuedPages} → đã dịch ${stats.translatedPages} • trống ${stats.emptyPages || 0} • dịch bù ${stats.retriedPages || 0} • lỗi ${stats.failedPages || 0}${failList}${extraSkip}`;
   if (stats.failedPages > 0) {
     btn.style.display = "inline-flex";
     btn.textContent = `Dịch bù các trang lỗi (${stats.failedPages})`;
@@ -503,8 +515,15 @@ function renderErrorLogs(errorLogs) {
     `;
     const durPart = l.attemptDurationMs ? ` • ${(l.attemptDurationMs / 1000).toFixed(1)}s` : "";
     const triedPart = Array.isArray(l.triedModels) && l.triedModels.length ? ` • [${l.triedModels.join(", ")}]` : "";
+    const diagTags = [
+      l.blockReason && `block=${l.blockReason}`,
+      l.finishReason && `finish=${l.finishReason}`,
+      l.partsCount ? `parts=${l.partsCount}(thought=${l.thoughtParts || 0})` : "",
+      typeof l.parsedCount === "number" ? `parsed=${l.parsedCount}/filt=${l.filteredCount || 0}` : ""
+    ].filter(Boolean).join(" ");
+    const diagPart = diagTags ? ` • {${diagTags}}` : "";
     card.querySelector(".card-title").textContent = `${l.seriesTitle}${pagePart}${durPart}`;
-    card.querySelector(".card-meta").textContent = `${l.reason}${triedPart} (${l.time})`;
+    card.querySelector(".card-meta").textContent = `${l.reason}${diagPart}${triedPart} (${l.time})`;
     list.appendChild(card);
   }
 }
@@ -594,7 +613,11 @@ function populateSettings(s) {
   renderQuickGenreChips(getActiveSelectedGenres(s));
   document.getElementById("set-font-scale").value = s.fontScale || 1.0;
   document.getElementById("font-scale-val").textContent = `${Math.round((s.fontScale || 1) * 100)}%`;
-  document.getElementById("set-show-fab").checked = s.showFab !== false;
+  const localCb = document.getElementById("quick-use-local-ai");
+  if (localCb) localCb.checked = s.useLocalAi !== false;
+  renderLocalAiProfileUi(s.localAiProfile || "", false);
+  const localUrlInput = document.getElementById("set-local-ai-url");
+  if (localUrlInput) localUrlInput.value = s.localAiUrl || "http://127.0.0.1:8765";
   document.getElementById("set-skip-color").checked = s.skipColorCreditInManga !== false;
   document.getElementById("set-fast-2up").checked = Boolean(s.fastMode2UpStitch);
   document.getElementById("set-custom-target").value = s.customFontTarget || "dialogue";
@@ -1014,7 +1037,10 @@ async function refreshAll() {
   renderHistory(data.history);
   renderMemoryStats(data.memoryStats);
   renderErrorLogs(data.errorLogs);
-  chrome.storage.local.get("lastManhwaStats").then((r) => renderManhwaStats(r.lastManhwaStats)).catch(() => {});
+  chrome.storage.local
+    .get(["lastChapterStats", "lastManhwaStats"])
+    .then((r) => renderChapterStats(r.lastChapterStats || r.lastManhwaStats))
+    .catch(() => {});
   populateSettings(data.settings);
   renderGoogleAccounts(data.settings);
   renderAiModelsTab(data.settings, data.quota);
@@ -1030,6 +1056,11 @@ for (const btn of document.querySelectorAll(".tab")) {
     btn.classList.add("active");
     document.getElementById(`tab-${btn.dataset.tab}`).classList.add("active");
     if (btn.dataset.tab !== "settings") refreshAll();
+syncFabButtonState();
+refreshLocalAiHealthUi();
+chrome.tabs?.onActivated?.addListener(() => {
+  syncFabButtonState();
+});
   });
 }
 
@@ -1166,10 +1197,16 @@ async function onQuickComicOptionChange() {
   const selectedGenres = getActiveSelectedGenres(currentSettings);
   const defaultGenre = selectedGenres.join(", ");
   const readingOrder = comicType === "manga" || comicType === "4koma" ? "RTL" : "LTR";
-  const layoutMode = comicType === "manhwa" || comicType === "manhua" ? "long_strip" : currentSettings.layoutMode || "auto";
+  const isManhwaKind = comicType === "manhwa" || comicType === "manhua";
+  let layoutMode = currentSettings.layoutMode || "auto";
+  if (isManhwaKind) {
+    if (layoutMode === "auto") layoutMode = "long_strip";
+  } else if (layoutMode === "long_strip") {
+    layoutMode = "auto";
+  }
   const resp = await sendBg({
     type: "SAVE_SETTINGS",
-    settings: { comicType, selectedGenres, defaultGenre, readingOrder, layoutMode }
+    settings: { comicType, selectedGenres, defaultGenre, readingOrder, layoutMode, layoutModeManual: false }
   });
   currentSettings = { ...resp.settings };
   populateSettings(resp.settings);
@@ -1211,7 +1248,10 @@ document.getElementById("btn-save-settings").addEventListener("click", async () 
     selectedGenres: getActiveSelectedGenres(currentSettings),
     defaultGenre: getActiveSelectedGenres(currentSettings).join(", "),
     fontScale: parseFloat(document.getElementById("set-font-scale").value) || 1.0,
-    showFab: document.getElementById("set-show-fab").checked,
+    showFab: false,
+    useLocalAi: document.getElementById("quick-use-local-ai")?.checked !== false,
+    localAiProfile: currentSettings.localAiProfile || "",
+    localAiUrl: (document.getElementById("set-local-ai-url")?.value || "").trim() || "http://127.0.0.1:8765",
     skipColorCreditInManga: document.getElementById("set-skip-color").checked,
     fastMode2UpStitch: document.getElementById("set-fast-2up").checked,
     customFontName: currentSettings.customFontName || "",
@@ -1299,6 +1339,163 @@ document.getElementById("btn-toggle").addEventListener("click", async () => {
   } catch (err) {
     msg.textContent = err.message;
   }
+});
+
+const toggleFabBtn = document.getElementById("btn-toggle-fab");
+function updateToggleFabBtnUi(visible) {
+  if (!toggleFabBtn) return;
+  toggleFabBtn.textContent = visible
+    ? "🧩 Ẩn thanh nổi (Overlay) trên trang"
+    : "🧩 Hiện thanh nổi (Overlay) trên trang";
+  toggleFabBtn.classList.toggle("btn-primary", Boolean(visible));
+}
+async function syncFabButtonState() {
+  try {
+    const r = await sendToActiveTab({ type: "CMD_GET_FAB_STATE" });
+    updateToggleFabBtnUi(Boolean(r?.visible));
+  } catch {
+    updateToggleFabBtnUi(false);
+  }
+}
+toggleFabBtn?.addEventListener("click", async () => {
+  const msg = document.getElementById("action-msg");
+  try {
+    const r = await sendToActiveTab({ type: "CMD_TOGGLE_FAB" });
+    const visible = Boolean(r?.visible);
+    updateToggleFabBtnUi(visible);
+    msg.textContent = visible
+      ? "Đã bật thanh nổi (Overlay) trên tab hiện tại."
+      : "Đã ẩn thanh nổi (Overlay) trên tab hiện tại.";
+  } catch (err) {
+    msg.textContent = err.message;
+  }
+});
+
+const LOCAL_AI_PROFILE_META = {
+  weak: {
+    label: "Yếu (Gaming / CPU)",
+    vram_text: "0 MB VRAM (100% CPU)",
+    ram_text: "~450–700 MB RAM",
+    idle_text: "~70 MB RAM • 0 VRAM (xả sau 45s)",
+    description: "Tốt nhất khi vừa chơi game (Wuthering Waves) hoặc máy không card rời."
+  },
+  medium: {
+    label: "Trung (Cân bằng)",
+    vram_text: "~0.5–0.9 GB VRAM",
+    ram_text: "~0.8–1.1 GB RAM",
+    idle_text: "~70 MB RAM • 0 VRAM (xả sau 90s)",
+    description: "Cân bằng tốc độ & độ nét, tự dùng GPU nhẹ (fallback CPU)."
+  },
+  strong: {
+    label: "Mạnh (Chi tiết cao)",
+    vram_text: "~1.0–1.8 GB VRAM",
+    ram_text: "~1.2–1.8 GB RAM",
+    idle_text: "~70 MB RAM • 0 VRAM (xả sau 180s)",
+    description: "Bắt chữ nhỏ tốt nhất cho Manga dày chữ & Raw Nhật/Hàn."
+  }
+};
+let _serverLocalAiProfiles = null;
+let _localAiChecking = false;
+
+function renderLocalAiProfileUi(profile, isOnline = false) {
+  const hint = document.getElementById("local-ai-profile-hint");
+  if (!hint) return;
+  const key = LOCAL_AI_PROFILE_META[profile] ? profile : "";
+  if (!key) {
+    hint.textContent = "Chưa kết nối bản Local AI nào. Mở start_local_ai.bat rồi bấm ↻ để tự nhận diện.";
+    hint.style.color = "#94a3b8";
+    return;
+  }
+  const meta = (_serverLocalAiProfiles && _serverLocalAiProfiles[key]) || LOCAL_AI_PROFILE_META[key];
+  hint.textContent = `Bản đã tải: ${meta.label} • ${meta.vram_text} • ${meta.ram_text} • Rảnh: ${meta.idle_text}`;
+  hint.style.color = isOnline ? "#86efac" : "#cbd5e1";
+}
+
+async function refreshLocalAiHealthUi({ silent = false } = {}) {
+  const statusEl = document.getElementById("local-ai-status-text");
+  const unloadBtn = document.getElementById("btn-unload-local-ai");
+  const cb = document.getElementById("quick-use-local-ai");
+  if (!statusEl || _localAiChecking) return;
+  const enabled = cb ? cb.checked : currentSettings.useLocalAi !== false;
+  if (!enabled) {
+    statusEl.textContent = "Đang tắt (dùng Cloud)";
+    statusEl.style.color = "#94a3b8";
+    if (unloadBtn) unloadBtn.style.display = "none";
+    renderLocalAiProfileUi(currentSettings.localAiProfile || "", false);
+    return;
+  }
+  _localAiChecking = true;
+  if (!silent) {
+    statusEl.textContent = "Đang kiểm tra...";
+    statusEl.style.color = "#93c5fd";
+  }
+  try {
+    const r = await sendBg({ type: "CHECK_LOCAL_AI_HEALTH" });
+    if (r?.online) {
+      if (r.profiles && typeof r.profiles === "object") {
+        _serverLocalAiProfiles = r.profiles;
+      }
+      const activeProf = LOCAL_AI_PROFILE_META[r.activeProfile]
+        ? r.activeProfile
+        : (currentSettings.localAiProfile || "");
+      currentSettings.localAiProfile = activeProf;
+      renderLocalAiProfileUi(activeProf, true);
+      if (unloadBtn) unloadBtn.style.display = "inline-block";
+      const loadTag = r.modelsLoaded ? "đang nạp model" : "0 VRAM rảnh";
+      statusEl.textContent = `🟢 Đã kết nối (${r.device || "GPU"} • ${loadTag})`;
+      statusEl.style.color = "#86efac";
+    } else {
+      const remembered = currentSettings.localAiProfile || r?.savedProfile || "";
+      if (remembered) currentSettings.localAiProfile = remembered;
+      if (unloadBtn) unloadBtn.style.display = "none";
+      renderLocalAiProfileUi(remembered, false);
+      if (remembered) {
+        statusEl.textContent = "🔴 Mất kết nối (mở start_local_ai.bat)";
+        statusEl.style.color = "#fca5a5";
+      } else {
+        statusEl.textContent = "⚪ Chưa kết nối (mở start_local_ai.bat)";
+        statusEl.style.color = "#fde68a";
+      }
+    }
+  } catch {
+    if (unloadBtn) unloadBtn.style.display = "none";
+    const remembered = currentSettings.localAiProfile || "";
+    renderLocalAiProfileUi(remembered, false);
+    statusEl.textContent = remembered
+      ? "🔴 Mất kết nối (mở start_local_ai.bat)"
+      : "⚪ Chưa kết nối (mở start_local_ai.bat)";
+    statusEl.style.color = remembered ? "#fca5a5" : "#fde68a";
+  } finally {
+    _localAiChecking = false;
+  }
+}
+
+document.getElementById("btn-unload-local-ai")?.addEventListener("click", async () => {
+  try {
+    await sendBg({ type: "UNLOAD_LOCAL_AI" });
+  } catch {}
+  refreshLocalAiHealthUi();
+});
+
+// Lightweight heartbeat every 10s (only while Hub side panel is visible; 0 VRAM/model load on server)
+setInterval(() => {
+  if (document.visibilityState !== "visible") return;
+  if (currentSettings.useLocalAi === false) return;
+  refreshLocalAiHealthUi({ silent: true });
+}, 10000);
+
+document.getElementById("quick-use-local-ai")?.addEventListener("change", async (e) => {
+  const useLocalAi = Boolean(e.target.checked);
+  currentSettings.useLocalAi = useLocalAi;
+  try {
+    const resp = await sendBg({ type: "SAVE_SETTINGS", settings: { useLocalAi } });
+    sendToActiveTab({ type: "CMD_SETTINGS_UPDATED", settings: resp.settings }).catch(() => {});
+  } catch {}
+  refreshLocalAiHealthUi();
+});
+
+document.getElementById("btn-check-local-ai")?.addEventListener("click", () => {
+  refreshLocalAiHealthUi();
 });
 
 attachInlineConfirm(
@@ -1446,8 +1643,10 @@ attachInlineConfirm(
 
 // Auto-refresh quota/history/pipeline when storage changes
 chrome.storage.onChanged.addListener((changes) => {
-  if (changes.lastManhwaStats) {
-    renderManhwaStats(changes.lastManhwaStats.newValue);
+  if (changes.lastChapterStats) {
+    renderChapterStats(changes.lastChapterStats.newValue);
+  } else if (changes.lastManhwaStats) {
+    renderChapterStats(changes.lastManhwaStats.newValue);
   }
   if (changes.pipelineStatus) {
     renderPipeline(changes.pipelineStatus.newValue);
@@ -1481,3 +1680,8 @@ setInterval(() => {
 }, 4000);
 
 refreshAll();
+syncFabButtonState();
+refreshLocalAiHealthUi();
+chrome.tabs?.onActivated?.addListener(() => {
+  syncFabButtonState();
+});

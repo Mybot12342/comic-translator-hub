@@ -85,10 +85,14 @@ export const DEFAULT_SETTINGS = {
   comicType: "manga", // "manga" | "manhwa" | "manhua" | "comic"
   readingOrder: "RTL", // "RTL" | "LTR"
   layoutMode: "auto", // "auto" | "single" | "double" | "wide_strip" | "long_strip"
+  layoutModeManual: false,
   selectedGenres: ["Hành động", "Fantasy"],
   defaultGenre: "Hành động, Fantasy",
   sourceLang: "Tự động",
-  showFab: true,
+  showFab: false,
+  useLocalAi: true,
+  localAiUrl: "http://127.0.0.1:8765",
+  localAiProfile: "",
   skipColorCreditInManga: true,
   fastMode2UpStitch: false,
   fontScale: 1.0,
@@ -1933,22 +1937,41 @@ export function addErrorLog({
   reason,
   model = "",
   attemptDurationMs = 0,
-  triedModels = []
+  triedModels = [],
+  finishReason = "",
+  blockReason = "",
+  rawPreview = "",
+  partsCount = 0,
+  thoughtParts = 0,
+  parseFailed = false,
+  parsedCount = null,
+  filteredCount = null,
+  failureNotes = []
 }) {
   return withStorageLock(async () => {
     const { errorLogs = [] } = await chrome.storage.local.get("errorLogs");
-    errorLogs.unshift({
+    const entry = {
       id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       time: new Date().toLocaleString("vi-VN"),
       seriesTitle: String(seriesTitle || "Không rõ"),
       chapterTitle: String(chapterTitle || ""),
       pageIndex: pageIndex || 0,
       pageUrl: String(pageUrl || ""),
-      reason: String(reason || "Lỗi không xác định").slice(0, 260),
+      reason: String(reason || "Lỗi không xác định").slice(0, 320),
       model: String(model || ""),
       attemptDurationMs: Math.max(0, Math.round(Number(attemptDurationMs) || 0)),
-      triedModels: Array.isArray(triedModels) ? triedModels.slice(0, 8) : []
-    });
+      triedModels: Array.isArray(triedModels) ? triedModels.slice(0, 8) : [],
+      finishReason: String(finishReason || ""),
+      blockReason: String(blockReason || ""),
+      rawPreview: String(rawPreview || "").slice(0, 200),
+      partsCount: Number(partsCount) || 0,
+      thoughtParts: Number(thoughtParts) || 0,
+      parseFailed: Boolean(parseFailed),
+      parsedCount: typeof parsedCount === "number" ? parsedCount : null,
+      filteredCount: typeof filteredCount === "number" ? filteredCount : null,
+      failureNotes: Array.isArray(failureNotes) ? failureNotes.slice(0, 10) : []
+    };
+    errorLogs.unshift(entry);
     const trimmed = errorLogs.slice(0, 80);
     await chrome.storage.local.set({ errorLogs: trimmed });
     return trimmed;
