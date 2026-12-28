@@ -45,6 +45,7 @@ app.add_middleware(
 )
 
 _model_lock = threading.Lock()
+_infer_lock = threading.Lock()
 _active_profile: str = load_local_config()["profile"]
 _loaded_profile: Optional[str] = None
 _detector: Optional[ComicTextDetector] = None
@@ -222,6 +223,7 @@ def analyze_page(req: AnalyzePageRequest) -> Dict[str, Any]:
     with _model_lock:
         _inflight += 1
     try:
+      with _infer_lock:
         det, ocr, spec = _ensure_models_for_profile(prof)
 
         t_det0 = time.perf_counter()
@@ -244,7 +246,9 @@ def analyze_page(req: AnalyzePageRequest) -> Dict[str, Any]:
                 allow_manga_ocr_ja=allow_ja,
             )
 
-        ocr_workers = max(1, int(spec.get("ocr_workers", 2)))
+        # DirectML/CUDA ONNX sessions are NOT thread-safe under concurrent run() calls!
+        # Force sequential OCR on GPU to prevent native crashes (exit code 1, no traceback).
+        ocr_workers = 1 if not det.force_cpu else max(1, int(spec.get("ocr_workers", 2)))
         if len(raw_blocks) > 1 and ocr_workers > 1:
             with ThreadPoolExecutor(max_workers=min(ocr_workers, len(raw_blocks))) as pool:
                 texts = list(pool.map(_ocr_one, raw_blocks))

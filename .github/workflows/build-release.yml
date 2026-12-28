@@ -29,7 +29,7 @@ jobs:
       - name: Build ComicTranslatorHub.exe
         run: pyinstaller build_windows.spec --clean --noconfirm
 
-      - name: Package Windows App & Chrome Extension with version suffix
+      - name: Package Windows App, Chrome Extension & Local AI 3 Editions
         shell: pwsh
         run: |
           $ver = "${{ github.ref_name }}"
@@ -38,6 +38,7 @@ jobs:
           $extZip = "ComicTranslator-ChromeExtension-$ver.zip"
           Compress-Archive -Path dist/ComicTranslatorHub.exe -DestinationPath $winZip -Force
           Compress-Archive -Path chrome_extension/* -DestinationPath $extZip -Force
+          ./build_local_ai_addon.ps1
           "WIN_ZIP=$winZip" >> $env:GITHUB_ENV
           "EXT_ZIP=$extZip" >> $env:GITHUB_ENV
 
@@ -48,6 +49,7 @@ jobs:
           files: |
             ${{ env.EXT_ZIP }}
             ${{ env.WIN_ZIP }}
+            dist/ComicTranslator-LocalAI-*.zip
           generate_release_notes: true
 
       - name: Upload Artifacts (manual run)
@@ -58,3 +60,4 @@ jobs:
           path: |
             ${{ env.EXT_ZIP }}
             ${{ env.WIN_ZIP }}
+            dist/ComicTranslator-LocalAI-*.zip

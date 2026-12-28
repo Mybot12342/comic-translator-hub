@@ -2335,13 +2335,23 @@
         }
       };
 
+      const hasOversizedVerticalStripAll = validLoaded.some(
+        (it) => it?.im && it.im.naturalHeight > 3200 && it.im.naturalHeight / Math.max(1, it.im.naturalWidth) > 3.2
+      );
+      const preLocalAiHealth =
+        state.settings.useLocalAi !== false && !hasOversizedVerticalStripAll
+          ? await sendBg({ type: "CHECK_LOCAL_AI_HEALTH" }).catch(() => ({ online: false }))
+          : { online: false };
+      const useHybridLocalColorScan = Boolean(preLocalAiHealth?.online);
+
       const toTranslate = [];
       for (const it of validLoaded) {
         if (it.isBlank) {
           blankSkippedCount++;
           continue;
         }
-        if (state.chapterIsGrayscale && it.isColor && !it.hasDialogueBubble) {
+        // In Hybrid Local AI mode, let Local AI scan color pages at 0 Cloud cost (translate if text found, skip if empty!)
+        if (!useHybridLocalColorScan && state.chapterIsGrayscale && it.isColor && !it.hasDialogueBubble) {
           skippedCount++;
           continue;
         }
@@ -2451,12 +2461,17 @@
 
       // STEP 4A: Hybrid Local AI mode (RTX GPU neural detector + multi-lang OCR + surgical OpenCV Inpaint -> batched Text-Only Gemini/Gemma!)
       let localAiHandledAll = false;
+      let localAiDeviceUsed = "";
+      let localBatchCount = 0;
+      let localRetriedPages = 0;
+      const localTimingsSum = { detect: 0, ocr: 0, inpaint: 0, total: 0, pages: 0 };
       const hasOversizedVerticalStrip = toTranslate.some(
         (it) => it?.im && it.im.naturalHeight > 3200 && it.im.naturalHeight / Math.max(1, it.im.naturalWidth) > 3.2
       );
       if (state.settings.useLocalAi !== false && !hasOversizedVerticalStrip) {
-        const health = await sendBg({ type: "CHECK_LOCAL_AI_HEALTH" }).catch(() => ({ online: false }));
+        const health = preLocalAiHealth;
         if (health?.online) {
+          localAiDeviceUsed = String(health.device || "");
           stepTrans.status = "running";
           stepTrans.startAt = Date.now();
           stepTrans.label = `Local AI (${health.device || "GPU"}) + Dịch text-only`;
@@ -2465,77 +2480,44 @@
           setStatus(`🚀 Local AI (${health.device || "RTX GPU"}): Đang dò bóng thoại, OCR & xóa chữ sạch ${toTranslate.length} trang...`);
           emitPipeline(pipe, true);
 
-          // Phase 1: Analyze & clean all uncached pages locally on GPU (2 workers)
+          // Pipelined Producer-Consumer with adaptive batching & end-of-chapter auto-retry!
+          const MAX_BATCH_PAGES = 3;
+          const MAX_BATCH_BLOCKS = 24;
           const analyzedPages = new Array(toTranslate.length);
           const analyzeQueue = toTranslate.map((it, qIdx) => ({ it, qIdx }));
+          const localRetryBatches = [];
           let analyzedDone = 0;
-          const localWorkers = Array.from({ length: Math.min(2, analyzeQueue.length) }, async () => {
-            while (analyzeQueue.length > 0 && !state.cancelRequested) {
-              const { it, qIdx } = analyzeQueue.shift();
-              const rec = ensureCanvasForPage(it.p.img, it.p.url);
-              if (it.p.slotEl && !rec.slotEl) rec.slotEl = it.p.slotEl;
-              rec.sourceDataUrl = it.dataUrl;
-              rec.imageHash = it.imageHash || "";
-              rec.imageAspect = it.imageAspect || 0;
-              setPageBadge(rec, "🔍 Local AI đang quét...");
-              try {
-                const locRes = await sendBg({
-                  type: "LOCAL_AI_ANALYZE_PAGE",
-                  imageDataUrl: it.dataUrl,
-                  comicType: state.settings.comicType || "manga",
-                  sourceLang: state.settings.sourceLang || "Tự động",
-                  readingOrder: curReadingOrder,
-                  cleanImage: true,
-                  profile: state.settings.localAiProfile || ""
-                });
-                analyzedPages[qIdx] = {
-                  it,
-                  rec,
-                  blocks: Array.isArray(locRes?.blocks) ? locRes.blocks : [],
-                  cleanedImageDataUrl: String(locRes?.cleanedImageDataUrl || "")
-                };
-                setPageBadge(
-                  rec,
-                  analyzedPages[qIdx].blocks.length > 0
-                    ? `✓ ${analyzedPages[qIdx].blocks.length} vùng chữ (chờ dịch)`
-                    : ""
-                );
-              } catch (locErr) {
-                console.warn("[CTH][LocalAI] Lỗi trang", it.idx + 1, locErr);
-                analyzedPages[qIdx] = { it, rec, blocks: [], cleanedImageDataUrl: "", error: locErr?.message || String(locErr) };
-                chapterFailedMap.set(it.idx, locErr?.message || String(locErr));
-                setPageBadge(rec, "⚠ Lỗi Local AI");
-              }
-              analyzedDone++;
-              stepTrans.detail = `Local AI quét & xóa chữ ${analyzedDone}/${toTranslate.length} trang`;
-              stepTrans.pct = Math.round((analyzedDone / Math.max(1, toTranslate.length)) * 55);
-              stepTrans.sec = Math.max(1, Math.round((Date.now() - stepTrans.startAt) / 1000));
-              setStatus(`🚀 Local AI: đã quét & xóa chữ ${analyzedDone}/${toTranslate.length} trang...`);
-              emitPipeline(pipe);
-            }
-          });
-          await Promise.all(localWorkers);
-
-          // Phase 2: Batch every 4 pages of OCR text into ONE lightweight Text-Only Gemini/Gemma call!
-          const BATCH_SIZE = 4;
-          const nonEmptyAnalyzed = analyzedPages.filter((a) => a && a.blocks && a.blocks.length > 0);
-          for (const a of analyzedPages) {
-            if (!a || a.error) continue;
-            if (!a.blocks || a.blocks.length === 0) {
-              completedPageIndices.add(a.it.idx);
-              a.rec.bubbles = [];
-              translatedCount++;
-              renderedCount++;
-            }
-          }
-
+          let nextEmitIdx = 0;
+          let pendingNonEmpty = [];
+          let pendingBlockCount = 0;
+          let nonEmptyQueued = 0;
           let batchedDone = 0;
-          for (let bi = 0; bi < nonEmptyAnalyzed.length && !state.cancelRequested && !limitHit; bi += BATCH_SIZE) {
-            const batch = nonEmptyAnalyzed.slice(bi, bi + BATCH_SIZE);
+          let batchChain = Promise.resolve();
+
+          const updateLocalProgress = () => {
+            const totalPagesLocal = Math.max(1, toTranslate.length);
+            const scanRatio = analyzedDone / totalPagesLocal;
+            const transRatio = nonEmptyQueued > 0 ? batchedDone / Math.max(1, nonEmptyQueued) : 0;
+            stepTrans.pct = Math.min(100, Math.round(scanRatio * 55 + transRatio * 45));
+            stepTrans.sec = Math.max(1, Math.round((Date.now() - stepTrans.startAt) / 1000));
+            const bubTag = totalBubbles > 0 ? ` • ${totalBubbles} vùng chữ` : "";
+            if (analyzedDone < toTranslate.length) {
+              stepTrans.detail = `Quét ${analyzedDone}/${toTranslate.length} • Dịch gối đầu ${batchedDone} trang${bubTag}`;
+              setStatus(`🚀 Local AI: quét ${analyzedDone}/${toTranslate.length} • dịch text ${batchedDone} trang${bubTag}...`);
+            } else {
+              stepTrans.detail = `Dịch text-only ${batchedDone}/${Math.max(batchedDone, nonEmptyQueued)} trang${bubTag}`;
+              setStatus(`⚡ Local AI + Text-Only: đã dịch ${batchedDone}/${Math.max(batchedDone, nonEmptyQueued)} trang${bubTag}...`);
+            }
+            emitPipeline(pipe);
+          };
+
+          const runBatchTranslate = async (batch, { isRetry = false } = {}) => {
+            if (!batch || !batch.length || state.cancelRequested || limitHit) return;
             for (const entry of batch) {
-              setPageBadge(entry.rec, "🌐 Đang dịch text...");
+              setPageBadge(entry.rec, isRetry ? "🔄 Đang dịch bù text..." : "🌐 Đang dịch text...");
             }
             try {
+              localBatchCount++;
               const batchResp = await sendBg({
                 type: "TRANSLATE_LOCAL_BATCH",
                 pagesPayload: batch.map((e) => ({
@@ -2548,7 +2530,7 @@
               });
               if (batchResp?.limitReached) {
                 limitHit = true;
-                break;
+                return;
               }
               state.quota = batchResp.quota || state.quota;
               if (batchResp.context_summary) prevContext = batchResp.context_summary;
@@ -2608,18 +2590,138 @@
               }
             } catch (bErr) {
               console.warn("[CTH][LocalAI] Lỗi dịch batch text-only:", bErr);
+              if (!isRetry && !state.cancelRequested && !limitHit) {
+                localRetryBatches.push(batch);
+                for (const entry of batch) {
+                  setPageBadge(entry.rec, "⏳ Sẽ tự dịch bù...");
+                }
+                return;
+              }
               for (const entry of batch) {
                 chapterFailedMap.set(entry.it.idx, bErr?.message || String(bErr));
                 setPageBadge(entry.rec, "⚠ Lỗi dịch text");
-                logPageError(entry.it.idx + 1, bErr?.message || String(bErr), "local+text");
+                logPageError(entry.it.idx + 1, bErr?.message || String(bErr), "local+text", {
+                  attemptDurationMs: Number(bErr?.attemptDurationMs || 0),
+                  triedModels: Array.isArray(bErr?.triedModels) ? bErr.triedModels : []
+                });
               }
             }
             batchedDone += batch.length;
-            stepTrans.detail = `Dịch text-only ${batchedDone}/${nonEmptyAnalyzed.length} trang (${totalBubbles} vùng chữ)`;
-            stepTrans.pct = 55 + Math.round((batchedDone / Math.max(1, nonEmptyAnalyzed.length)) * 45);
-            stepTrans.sec = Math.max(1, Math.round((Date.now() - stepTrans.startAt) / 1000));
-            setStatus(`⚡ Local AI + Text-Only: đã dịch ${batchedDone}/${nonEmptyAnalyzed.length} trang (${totalBubbles} vùng chữ)...`);
-            emitPipeline(pipe);
+            updateLocalProgress();
+          };
+
+          const flushReadyBatches = (isFinal = false) => {
+            while (nextEmitIdx < analyzedPages.length && analyzedPages[nextEmitIdx]) {
+              const entry = analyzedPages[nextEmitIdx++];
+              if (entry.error) continue;
+              if (!entry.blocks || entry.blocks.length === 0) {
+                completedPageIndices.add(entry.it.idx);
+                entry.rec.bubbles = [];
+                translatedCount++;
+                renderedCount++;
+              } else {
+                pendingNonEmpty.push(entry);
+                pendingBlockCount += entry.blocks.length;
+              }
+              while (pendingNonEmpty.length >= MAX_BATCH_PAGES || pendingBlockCount >= MAX_BATCH_BLOCKS) {
+                const batch = [];
+                let batchBlocks = 0;
+                while (pendingNonEmpty.length > 0 && batch.length < MAX_BATCH_PAGES) {
+                  const next = pendingNonEmpty[0];
+                  if (batch.length > 0 && batchBlocks + next.blocks.length > MAX_BATCH_BLOCKS) break;
+                  pendingNonEmpty.shift();
+                  pendingBlockCount -= next.blocks.length;
+                  batchBlocks += next.blocks.length;
+                  batch.push(next);
+                }
+                if (batch.length > 0) {
+                  nonEmptyQueued += batch.length;
+                  batchChain = batchChain.then(() => runBatchTranslate(batch));
+                } else {
+                  break;
+                }
+              }
+            }
+            if (isFinal && pendingNonEmpty.length > 0) {
+              const tail = pendingNonEmpty.splice(0, pendingNonEmpty.length);
+              pendingBlockCount = 0;
+              nonEmptyQueued += tail.length;
+              batchChain = batchChain.then(() => runBatchTranslate(tail));
+            }
+          };
+
+          const localWorkers = Array.from({ length: Math.min(2, analyzeQueue.length) }, async () => {
+            while (analyzeQueue.length > 0 && !state.cancelRequested) {
+              const { it, qIdx } = analyzeQueue.shift();
+              const rec = ensureCanvasForPage(it.p.img, it.p.url);
+              if (it.p.slotEl && !rec.slotEl) rec.slotEl = it.p.slotEl;
+              rec.sourceDataUrl = it.dataUrl;
+              rec.imageHash = it.imageHash || "";
+              rec.imageAspect = it.imageAspect || 0;
+              setPageBadge(rec, "🔍 Local AI đang quét...");
+              try {
+                const locRes = await sendBg({
+                  type: "LOCAL_AI_ANALYZE_PAGE",
+                  imageDataUrl: it.dataUrl,
+                  comicType: state.settings.comicType || "manga",
+                  sourceLang: state.settings.sourceLang || "Tự động",
+                  readingOrder: curReadingOrder,
+                  cleanImage: true,
+                  profile: state.settings.localAiProfile || ""
+                });
+                if (locRes?.timingsMs) {
+                  localTimingsSum.detect += Number(locRes.timingsMs.detect || 0);
+                  localTimingsSum.ocr += Number(locRes.timingsMs.ocr || 0);
+                  localTimingsSum.inpaint += Number(locRes.timingsMs.inpaint || 0);
+                  localTimingsSum.total += Number(locRes.timingsMs.total || 0);
+                  localTimingsSum.pages++;
+                }
+                analyzedPages[qIdx] = {
+                  it,
+                  rec,
+                  blocks: Array.isArray(locRes?.blocks) ? locRes.blocks : [],
+                  cleanedImageDataUrl: String(locRes?.cleanedImageDataUrl || "")
+                };
+                setPageBadge(
+                  rec,
+                  analyzedPages[qIdx].blocks.length > 0
+                    ? `✓ ${analyzedPages[qIdx].blocks.length} vùng chữ (chờ dịch)`
+                    : ""
+                );
+              } catch (locErr) {
+                console.warn("[CTH][LocalAI] Lỗi trang", it.idx + 1, locErr);
+                analyzedPages[qIdx] = { it, rec, blocks: [], cleanedImageDataUrl: "", error: locErr?.message || String(locErr) };
+                chapterFailedMap.set(it.idx, locErr?.message || String(locErr));
+                setPageBadge(rec, "⚠ Lỗi Local AI");
+              }
+              analyzedDone++;
+              flushReadyBatches(false);
+              updateLocalProgress();
+            }
+          });
+          await Promise.all(localWorkers);
+          flushReadyBatches(true);
+          await batchChain;
+
+          // Automatic end-of-chapter retry queue for any batches hit by transient 503/timeout (split into smaller 1-2 page chunks!)
+          if (localRetryBatches.length > 0 && !state.cancelRequested && !limitHit) {
+            const retryPages = localRetryBatches.flat();
+            setStatus(`⏳ Chờ 4s rồi tự dịch bù ${retryPages.length} trang gặp lỗi 503/timeout...`, "warn");
+            await new Promise((r) => setTimeout(r, 4000));
+            let rIdx = 0;
+            while (rIdx < retryPages.length && !state.cancelRequested && !limitHit) {
+              const chunk = [];
+              let cBlocks = 0;
+              while (rIdx < retryPages.length && chunk.length < 2) {
+                const cand = retryPages[rIdx];
+                if (chunk.length > 0 && cBlocks + cand.blocks.length > 16) break;
+                chunk.push(cand);
+                cBlocks += cand.blocks.length;
+                rIdx++;
+              }
+              localRetriedPages += chunk.length;
+              await runBatchTranslate(chunk, { isRetry: true });
+            }
           }
           localAiHandledAll = true;
         } else {
@@ -3393,9 +3495,23 @@
           skippedColorPages: skippedCount,
           blankSkippedPages: blankSkippedCount,
           emptyPages: chapterEmptySet.size,
-          retriedPages: manhwaRetriedSet.size,
+          retriedPages: manhwaRetriedSet.size + localRetriedPages,
           failedPages: failedPageNumbers.length,
           failedPageNumbers,
+          usedLocalAi: Boolean(localAiHandledAll),
+          localAiProfile: localAiHandledAll ? String(state.settings.localAiProfile || "") : "",
+          localAiDevice: localAiHandledAll ? localAiDeviceUsed : "",
+          localBatchCount: localAiHandledAll ? localBatchCount : 0,
+          localTimingAvgMs: localTimingsSum.pages > 0
+            ? {
+                detect: Math.round(localTimingsSum.detect / localTimingsSum.pages),
+                ocr: Math.round(localTimingsSum.ocr / localTimingsSum.pages),
+                inpaint: Math.round(localTimingsSum.inpaint / localTimingsSum.pages),
+                total: Math.round(localTimingsSum.total / localTimingsSum.pages)
+              }
+            : null,
+          totalBubbles,
+          totalDurationSec: Math.max(1, Math.round((Date.now() - (pipe?.startedAt || Date.now())) / 1000)),
           pageUrl: window.location.href,
           updatedAt: new Date().toISOString()
         };

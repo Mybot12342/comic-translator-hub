@@ -1342,7 +1342,7 @@ async function callGeminiSingle(
     if (
       thinkMode === "level_minimal" &&
       !retriedCaps.has("thinkingLevel") &&
-      /thinkingLevel|thinking_level|thinkingConfig|thinking_config|thinking is not supported/i.test(text)
+      /thinkingLevel|thinking_level|thinking\s+level|thinkingConfig|thinking_config|thinking is not supported/i.test(text)
     ) {
       _modelThinkingMode.set(model, isGemma ? "none" : "budget_zero");
       persistModelCapabilities();
@@ -1692,24 +1692,38 @@ async function callGeminiTextOnly(
     throw new TranslationError("Chưa nhập Gemini API Key.");
   }
 
-  const preferredOrder = [
+  const highQuotaOrder = [
     "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.1-flash-lite-preview",
     "gemma-4-26b-a4b-it",
-    "gemma-4-31b-it",
-    "gemini-3.1-flash-lite"
+    "gemma-4-31b-it"
   ];
-  const enabledSet = new Set(
+  const highQuotaSet = new Set(highQuotaOrder);
+  const enabledList =
     Array.isArray(settings?.enabledModels) && settings.enabledModels.length > 0
       ? settings.enabledModels
-      : preferredOrder
-  );
-  const chain = preferredOrder.filter(
+      : highQuotaOrder;
+  const enabledSet = new Set(enabledList);
+  const orderList =
+    Array.isArray(settings?.modelOrder) && settings.modelOrder.length > 0
+      ? settings.modelOrder
+      : enabledList;
+  const highQuotaChain = highQuotaOrder.filter(
     (m) => enabledSet.has(m) && !exhaustedModels.has(m)
   );
-  if (!chain.length) {
-    throw new QuotaExceededError("Không có model rảnh để chưng cất trí nhớ bộ truyện.");
+  const lowQuotaChain = [];
+  for (const m of [...orderList, ...enabledList]) {
+    if (m && enabledSet.has(m) && !highQuotaSet.has(m) && !exhaustedModels.has(m) && !lowQuotaChain.includes(m)) {
+      lowQuotaChain.push(m);
+    }
+  }
+  if (!highQuotaChain.length && !lowQuotaChain.length) {
+    throw new QuotaExceededError("Tất cả model text-only đều đã hết lượt hoặc đang bị khóa tạm thời.");
   }
 
+  const startedAt = Date.now();
+  const triedModels = [];
   const dailyExhausted = [];
   let lastError = null;
 
@@ -1721,7 +1735,7 @@ async function callGeminiTextOnly(
 
     const generationConfig = {
       temperature: 0.15,
-      maxOutputTokens: isGemma ? 2400 : 2200
+      maxOutputTokens: isGemma ? 3200 : 3000
     };
     if (useJsonMime) generationConfig.responseMimeType = "application/json";
     if (thinkMode === "level_minimal") {
@@ -1731,7 +1745,7 @@ async function callGeminiTextOnly(
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 25000);
+    const timer = setTimeout(() => controller.abort(), 40000);
     if (retriedCaps.size === 0 && typeof onRequestAttempt === "function") {
       try {
         await onRequestAttempt({ model });
@@ -1753,9 +1767,11 @@ async function callGeminiTextOnly(
       });
     } catch (fetchErr) {
       if (fetchErr?.name === "AbortError") {
-        _modelCooldownUntil.set(modelRateKey(apiKey, model), Date.now() + 15000);
-        const tErr = new TranslationError(`Model ${model} phản hồi quá chậm khi chưng cất trí nhớ (>25s).`);
+        const backoffMs = 14000 + Math.floor(Math.random() * 5000);
+        _modelCooldownUntil.set(modelRateKey(apiKey, model), Date.now() + backoffMs);
+        const tErr = new TranslationError(`Model ${model} phản hồi quá chậm (>40s).`);
         tErr.isTimeout = true;
+        tErr.isOverloaded = true;
         throw tErr;
       }
       throw fetchErr;
@@ -1831,11 +1847,16 @@ async function callGeminiTextOnly(
           reason: isZeroQuota ? "Quota 0/0 (không có gói miễn phí)" : `Chạm RPD Google${valueMatch ? ` (${valueMatch[1]}/ngày)` : ""}`
         });
       }
-      throw new QuotaExceededError(`Model ${model} chạm giới hạn khi chưng cất trí nhớ.`);
+      throw new QuotaExceededError(`Model ${model} chạm giới hạn (429) khi gọi text-only.`);
     }
     if (!res.ok) {
       if (res.status === 503 || res.status === 500 || text.includes("UNAVAILABLE")) {
-        _modelCooldownUntil.set(modelRateKey(apiKey, model), Date.now() + 30000);
+        const backoffMs = 14000 + Math.floor(Math.random() * 5000);
+        _modelCooldownUntil.set(modelRateKey(apiKey, model), Date.now() + backoffMs);
+        const ovErr = new TranslationError(`Gemini text-only lỗi (${res.status}): ${text.slice(0, 180)}`);
+        ovErr.isOverloaded = true;
+        ovErr.httpStatus = res.status || 503;
+        throw ovErr;
       }
       throw new TranslationError(`Gemini text-only lỗi (${res.status}): ${text.slice(0, 180)}`);
     }
@@ -1912,19 +1933,86 @@ async function callGeminiTextOnly(
     };
   };
 
-  for (const model of chain) {
+  // Pass 1: try all non-cooling-down, non-RPM-capped high-quota models
+  for (const model of highQuotaChain) {
     if (isModelCoolingDown(apiKey, model) || isModelNearRpmCap(apiKey, model)) continue;
+    triedModels.push(model);
     try {
       await paceModelRequest(apiKey, model);
       recordModelRequest(apiKey, model);
-      return await sendTextOnlyOnce(model);
+      const res = await sendTextOnlyOnce(model);
+      return { ...res, triedModels, attemptDurationMs: Date.now() - startedAt };
     } catch (err) {
       lastError = err;
-      if (err?.isGlobalBadRequest) throw err;
+      if (err?.isGlobalBadRequest) {
+        err.triedModels = triedModels;
+        err.attemptDurationMs = Date.now() - startedAt;
+        throw err;
+      }
     }
   }
 
-  const finalErr = lastError || new QuotaExceededError("Không có model rảnh để chưng cất trí nhớ.");
+  // Pass 2: wait up to 22s for soonest-recovering high-quota model(s) before falling back
+  const maxPass2Wait = 22000;
+  const sortedByCooldown = [...highQuotaChain].sort(
+    (a, b) =>
+      (_modelCooldownUntil.get(modelRateKey(apiKey, a)) || 0) -
+      (_modelCooldownUntil.get(modelRateKey(apiKey, b)) || 0)
+  );
+  for (const cand of sortedByCooldown.slice(0, 2)) {
+    const rk = modelRateKey(apiKey, cand);
+    const waitMs = (_modelCooldownUntil.get(rk) || 0) - Date.now();
+    if (waitMs > maxPass2Wait) break;
+    if (waitMs > 0) {
+      const jitter = 800 + Math.floor(Math.random() * 1000);
+      await sleep(Math.min(maxPass2Wait, Math.max(1500, waitMs + jitter)));
+    }
+    if (isModelNearRpmCap(apiKey, cand)) continue;
+    triedModels.push(cand);
+    try {
+      await paceModelRequest(apiKey, cand);
+      recordModelRequest(apiKey, cand);
+      const res = await sendTextOnlyOnce(cand);
+      return { ...res, triedModels, attemptDurationMs: Date.now() - startedAt };
+    } catch (err) {
+      lastError = err;
+      if (err?.isGlobalBadRequest) {
+        err.triedModels = triedModels;
+        err.attemptDurationMs = Date.now() - startedAt;
+        throw err;
+      }
+    }
+  }
+
+  // Pass 3: last-resort 20-RPD fallback models (max 2 attempts) only when all high-quota models failed
+  let lowTries = 0;
+  for (const model of lowQuotaChain) {
+    if (lowTries >= 2) break;
+    if (isModelCoolingDown(apiKey, model) || isModelNearRpmCap(apiKey, model)) continue;
+    lowTries++;
+    triedModels.push(model);
+    try {
+      await paceModelRequest(apiKey, model);
+      recordModelRequest(apiKey, model);
+      const res = await sendTextOnlyOnce(model);
+      return { ...res, triedModels, attemptDurationMs: Date.now() - startedAt };
+    } catch (err) {
+      lastError = err;
+      if (err?.isGlobalBadRequest) {
+        err.triedModels = triedModels;
+        err.attemptDurationMs = Date.now() - startedAt;
+        throw err;
+      }
+    }
+  }
+
+  const listStr = triedModels.join(", ") || highQuotaChain.join(", ");
+  const lastMsg = lastError?.message ? ` (${lastError.message.slice(0, 120)})` : "";
+  const finalErr = new QuotaExceededError(
+    `Tất cả model text-only đang quá tải (503) hoặc tạm nghỉ [${listStr}]${lastMsg}`
+  );
+  finalErr.triedModels = triedModels;
+  finalErr.attemptDurationMs = Date.now() - startedAt;
   if (dailyExhausted.length) finalErr.dailyExhausted = dailyExhausted;
   throw finalErr;
 }
@@ -2200,6 +2288,34 @@ ${linesText}`;
     if (val) translations[it.key] = val;
   }
 
+  let totalTokens = Number(res.tokensUsed || 0);
+  // Auto-repair any keys dropped by the model or echoed back in raw English
+  const missingItems = flatItems.filter(
+    (it) => !translations[it.key] || isUntranslatedEnglish(translations[it.key])
+  );
+  if (missingItems.length > 0 && missingItems.length < flatItems.length) {
+    const repairLines = missingItems.map((it) => `${it.key}: ${it.text_orig}`).join("\n");
+    const repairPrompt = `Dịch BỔ SUNG đúng ${missingItems.length} khóa còn sót sau sang TIẾNG VIỆT tự nhiên, súc tích (cấm giữ tiếng Anh gốc; ${pronounHint}).
+${pRules ? `Xưng hô cố định: ${pRules}\n` : ""}${glossaryLines ? `Từ điển: ${glossaryLines}\n` : ""}CHỈ trả JSON hợp lệ: {"t":{"key":"bản dịch",...}}
+
+DANH SÁCH CẦN DỊCH:
+${repairLines}`;
+    try {
+      const repRes = await callGeminiTextOnly(settings, repairPrompt, exhaustedModels, onRawUsage, onRequestAttempt);
+      totalTokens += Number(repRes.tokensUsed || 0);
+      const repParsed = extractJson(repRes.rawText);
+      const repMap = repParsed?.t && typeof repParsed.t === "object" ? repParsed.t : repParsed && typeof repParsed === "object" ? repParsed : {};
+      for (const it of missingItems) {
+        const repVal = String(repMap[it.key] ?? repMap[it.id] ?? "").trim();
+        if (repVal && !isUntranslatedEnglish(repVal)) {
+          translations[it.key] = repVal;
+        }
+      }
+    } catch (repErr) {
+      console.warn("[CTH][LocalAI] Repair missing/English keys skipped:", repErr?.message || repErr);
+    }
+  }
+
   const rawGlossary = Array.isArray(parsed?.u)
     ? parsed.u
         .map((pair) =>
@@ -2214,8 +2330,10 @@ ${linesText}`;
     translations,
     context_summary: String(parsed?.c || prevContext || "").trim(),
     glossary_updates: rawGlossary,
-    tokensUsed: Number(res.tokensUsed || 0),
+    tokensUsed: totalTokens,
     usageMeta: res.usageMeta || null,
-    usedModel: res.usedModel || ""
+    usedModel: res.usedModel || "",
+    triedModels: Array.isArray(res.triedModels) ? res.triedModels : [],
+    attemptDurationMs: Number(res.attemptDurationMs || 0)
   };
 }

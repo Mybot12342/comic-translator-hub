@@ -472,6 +472,30 @@ const COMIC_TYPE_STAT_LABELS = {
   comic: "Comic"
 };
 
+let _latestErrorLogs = [];
+let _activeLogFilter = "all";
+
+function classifyErrorLog(l) {
+  const hay = `${l?.reason || ""} ${l?.blockReason || ""} ${l?.finishReason || ""} ${(l?.triedModels || []).join(" ")} ${l?.model || ""}`;
+  if (/local\+|Local AI|127\.0\.0\.1:8765|LOCAL_AI/i.test(hay)) {
+    return { cat: "local", tag: "LOCAL AI", color: "#38bdf8", border: "#0369a1" };
+  }
+  if (/503|UNAVAILABLE|quá tải|timeout|quá chậm|AbortError/i.test(hay)) {
+    const isTo = /timeout|quá chậm|AbortError/i.test(hay);
+    return { cat: "503", tag: isTo ? "TIMEOUT" : "503", color: "#fb923c", border: "#9a3412" };
+  }
+  if (/429|RESOURCE_EXHAUSTED|giới hạn|RPD|TPM/i.test(hay)) {
+    return { cat: "429", tag: "429", color: "#facc15", border: "#854d0e" };
+  }
+  if (Boolean(l?.blockReason) || /SAFETY|PROHIBITED|BLOCKLIST|IMAGE_SAFETY/i.test(hay)) {
+    return { cat: "other", tag: "SAFETY", color: "#f472b6", border: "#9d174d" };
+  }
+  if (Boolean(l?.parseFailed) || /json|rỗng|trống|bad_schema|MAX_TOKENS/i.test(hay)) {
+    return { cat: "other", tag: "JSON/RỖNG", color: "#c084fc", border: "#6b21a8" };
+  }
+  return { cat: "other", tag: "LỖI", color: "#fca5a5", border: "#7f1d1d" };
+}
+
 function renderChapterStats(stats) {
   const bar = document.getElementById("manhwa-stats-bar");
   const txt = document.getElementById("manhwa-stats-text");
@@ -483,11 +507,19 @@ function renderChapterStats(stats) {
   }
   bar.style.display = "flex";
   const label = COMIC_TYPE_STAT_LABELS[stats.comicType] || (stats.comicType ? stats.comicType.toUpperCase() : "Manhwa");
+  const modeTag = stats.usedLocalAi
+    ? ` • Local AI [${stats.localAiProfile || "auto"}]`
+    : " • Cloud Vision";
   const failList = Array.isArray(stats.failedPageNumbers) && stats.failedPageNumbers.length
     ? ` [${stats.failedPageNumbers.slice(0, 15).join(", ")}${stats.failedPageNumbers.length > 15 ? "..." : ""}]`
     : "";
   const extraSkip = stats.skippedColorPages ? ` • bỏ màu ${stats.skippedColorPages}` : "";
-  txt.textContent = `${label}: tổng ${stats.totalPages} → hàng đợi ${stats.queuedPages} → đã dịch ${stats.translatedPages} • trống ${stats.emptyPages || 0} • dịch bù ${stats.retriedPages || 0} • lỗi ${stats.failedPages || 0}${failList}${extraSkip}`;
+  const bubPart = typeof stats.totalBubbles === "number" ? ` • ${stats.totalBubbles} vùng chữ` : "";
+  const durPart = stats.totalDurationSec ? ` • ${stats.totalDurationSec}s` : "";
+  const timingPart = stats.localTimingAvgMs?.total
+    ? ` • ~${stats.localTimingAvgMs.total}ms/trang (det ${stats.localTimingAvgMs.detect} + ocr ${stats.localTimingAvgMs.ocr})`
+    : "";
+  txt.textContent = `${label}${modeTag}: tổng ${stats.totalPages} → hàng đợi ${stats.queuedPages} → đã dịch ${stats.translatedPages}${bubPart}${durPart} • trống ${stats.emptyPages || 0} • dịch bù ${stats.retriedPages || 0} • lỗi ${stats.failedPages || 0}${failList}${extraSkip}${timingPart}`;
   if (stats.failedPages > 0) {
     btn.style.display = "inline-flex";
     btn.textContent = `Dịch bù các trang lỗi (${stats.failedPages})`;
@@ -497,22 +529,81 @@ function renderChapterStats(stats) {
 }
 
 function renderErrorLogs(errorLogs) {
+  _latestErrorLogs = Array.isArray(errorLogs) ? errorLogs : [];
   const list = document.getElementById("error-log-list");
+  const summaryEl = document.getElementById("error-log-summary");
+  const filtersEl = document.getElementById("error-log-filters");
   if (!list) return;
   list.innerHTML = "";
-  if (!errorLogs || !errorLogs.length) {
+  if (!_latestErrorLogs.length) {
+    if (summaryEl) summaryEl.style.display = "none";
+    if (filtersEl) filtersEl.style.display = "none";
     list.innerHTML = `<div class="hint">Chưa có lỗi nào được ghi nhận.</div>`;
     return;
   }
-  for (const l of errorLogs.slice(0, 30)) {
+
+  const counts = { all: _latestErrorLogs.length, 503: 0, 429: 0, local: 0, other: 0 };
+  const classified = _latestErrorLogs.map((l) => {
+    const info = classifyErrorLog(l);
+    counts[info.cat] = (counts[info.cat] || 0) + 1;
+    return { l, info };
+  });
+
+  if (summaryEl) {
+    summaryEl.style.display = "flex";
+    summaryEl.innerHTML = "";
+    const pills = [
+      { label: `Tổng ${counts.all}`, color: "#cbd5e1", bg: "#1e293b" },
+      counts["503"] > 0 && { label: `503/Timeout: ${counts["503"]}`, color: "#fdba74", bg: "rgba(154,52,18,0.35)" },
+      counts["429"] > 0 && { label: `429: ${counts["429"]}`, color: "#fde047", bg: "rgba(133,77,14,0.35)" },
+      counts.local > 0 && { label: `Local AI: ${counts.local}`, color: "#7dd3fc", bg: "rgba(3,105,161,0.35)" },
+      counts.other > 0 && { label: `Khác: ${counts.other}`, color: "#e9d5ff", bg: "rgba(107,33,168,0.35)" }
+    ].filter(Boolean);
+    for (const p of pills) {
+      const span = document.createElement("span");
+      span.textContent = p.label;
+      span.style.cssText = `font-size:10px;font-weight:700;padding:2px 7px;border-radius:999px;color:${p.color};background:${p.bg};`;
+      summaryEl.appendChild(span);
+    }
+  }
+
+  if (filtersEl) {
+    filtersEl.style.display = "flex";
+    filtersEl.innerHTML = "";
+    const filterDefs = [
+      { id: "all", label: `Tất cả (${counts.all})` },
+      { id: "503", label: `503/Timeout (${counts["503"]})` },
+      { id: "429", label: `429 (${counts["429"]})` },
+      { id: "local", label: `Local AI (${counts.local})` },
+      { id: "other", label: `Khác (${counts.other})` }
+    ];
+    for (const f of filterDefs) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-small";
+      btn.dataset.logFilter = f.id;
+      btn.textContent = f.label;
+      const active = _activeLogFilter === f.id;
+      btn.style.cssText = `padding:2px 7px;font-size:10px;border-radius:999px;background:${active ? "#2563eb" : "#0f172a"};color:${active ? "#fff" : "#cbd5e1"};border:1px solid ${active ? "#60a5fa" : "#334155"};font-weight:${active ? "700" : "500"};`;
+      filtersEl.appendChild(btn);
+    }
+  }
+
+  const shown = (_activeLogFilter === "all"
+    ? classified
+    : classified.filter((x) => x.info.cat === _activeLogFilter)
+  ).slice(0, 40);
+
+  if (!shown.length) {
+    list.innerHTML = `<div class="hint">Không có lỗi nào thuộc nhóm đã chọn.</div>`;
+    return;
+  }
+
+  for (const { l, info } of shown) {
     const card = document.createElement("div");
     card.className = "card";
-    card.style.borderColor = "#7f1d1d";
+    card.style.borderColor = info.border;
     const pagePart = l.pageIndex ? ` • Trang ${l.pageIndex}` : "";
-    card.innerHTML = `
-      <div class="card-title" style="color:#fca5a5;"></div>
-      <div class="card-meta"></div>
-    `;
     const durPart = l.attemptDurationMs ? ` • ${(l.attemptDurationMs / 1000).toFixed(1)}s` : "";
     const triedPart = Array.isArray(l.triedModels) && l.triedModels.length ? ` • [${l.triedModels.join(", ")}]` : "";
     const diagTags = [
@@ -522,8 +613,24 @@ function renderErrorLogs(errorLogs) {
       typeof l.parsedCount === "number" ? `parsed=${l.parsedCount}/filt=${l.filteredCount || 0}` : ""
     ].filter(Boolean).join(" ");
     const diagPart = diagTags ? ` • {${diagTags}}` : "";
-    card.querySelector(".card-title").textContent = `${l.seriesTitle}${pagePart}${durPart}`;
-    card.querySelector(".card-meta").textContent = `${l.reason}${diagPart}${triedPart} (${l.time})`;
+
+    const titleEl = document.createElement("div");
+    titleEl.className = "card-title";
+    titleEl.style.cssText = `color:${info.color};display:flex;align-items:center;gap:6px;flex-wrap:wrap;`;
+    const badge = document.createElement("span");
+    badge.textContent = info.tag;
+    badge.style.cssText = `font-size:9.5px;font-weight:800;padding:1px 5px;border-radius:4px;border:1px solid ${info.border};color:${info.color};background:rgba(15,23,42,0.75);`;
+    const titleText = document.createElement("span");
+    titleText.textContent = `${l.seriesTitle}${pagePart}${durPart}`;
+    titleEl.appendChild(badge);
+    titleEl.appendChild(titleText);
+
+    const metaEl = document.createElement("div");
+    metaEl.className = "card-meta";
+    metaEl.textContent = `${l.reason}${diagPart}${triedPart} (${l.time})`;
+
+    card.appendChild(titleEl);
+    card.appendChild(metaEl);
     list.appendChild(card);
   }
 }
@@ -1608,6 +1715,26 @@ document.getElementById("btn-retry-failed")?.addEventListener("click", async () 
   } catch {}
 });
 
+document.getElementById("error-log-filters")?.addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-log-filter]");
+  if (!btn) return;
+  _activeLogFilter = btn.dataset.logFilter || "all";
+  renderErrorLogs(_latestErrorLogs);
+});
+
+function downloadDiagnosticJsonFile(text) {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+  const blob = new Blob([text], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `cth-diagnostic-${stamp}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
 document.getElementById("btn-export-diag").addEventListener("click", async (e) => {
   const btn = e.currentTarget;
   const old = btn.textContent;
@@ -1618,15 +1745,25 @@ document.getElementById("btn-export-diag").addEventListener("click", async (e) =
       await navigator.clipboard.writeText(text);
       btn.textContent = "Đã sao chép!";
     } catch (_) {
-      const blob = new Blob([text], { type: "application/json" });
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = "cth-diagnostic.json";
-      a.click();
+      downloadDiagnosticJsonFile(text);
       btn.textContent = "Đã tải file";
     }
   } catch (err) {
     btn.textContent = "Lỗi xuất";
+  }
+  setTimeout(() => (btn.textContent = old), 2000);
+});
+
+document.getElementById("btn-download-diag")?.addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  const old = btn.textContent;
+  try {
+    const resp = await sendBg({ type: "EXPORT_DIAGNOSTIC_REPORT" });
+    const text = JSON.stringify(resp.report, null, 2);
+    downloadDiagnosticJsonFile(text);
+    btn.textContent = "Đã tải!";
+  } catch (err) {
+    btn.textContent = "Lỗi tải";
   }
   setTimeout(() => (btn.textContent = old), 2000);
 });

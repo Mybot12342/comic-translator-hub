@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import urllib.request
 from typing import Dict, List, Optional, Tuple
 
@@ -70,6 +71,7 @@ class MangaOcrOnnx:
         sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         sess_opts.enable_cpu_mem_arena = False
         sess_opts.enable_mem_pattern = False
+        self._lock = threading.Lock()
         self.encoder = ort.InferenceSession(enc_path, sess_options=sess_opts, providers=providers)
         self.decoder = ort.InferenceSession(dec_path, sess_options=sess_opts, providers=providers)
         self.enc_in = self.encoder.get_inputs()[0].name
@@ -82,21 +84,25 @@ class MangaOcrOnnx:
         x = (resized.astype(np.float32) / 255.0 - 0.5) / 0.5
         x = np.transpose(x, (2, 0, 1))[None, ...]
 
-        enc_hidden = self.encoder.run(None, {self.enc_in: x})[0]
-        token_ids = [self.cls_id]
-        for _ in range(max_len):
-            inp_ids = np.array([token_ids], dtype=np.int64)
-            feed: Dict[str, np.ndarray] = {}
-            for name in self.dec_ins:
-                if "input_ids" in name:
-                    feed[name] = inp_ids
-                elif "encoder_hidden" in name:
-                    feed[name] = enc_hidden
-            logits = self.decoder.run(None, feed)[0]
-            next_id = int(np.argmax(logits[0, -1]))
-            if next_id == self.sep_id:
-                break
-            token_ids.append(next_id)
+        with self._lock:
+            enc_hidden = self.encoder.run(None, {self.enc_in: x})[0]
+            token_ids = [self.cls_id]
+            for _ in range(max_len):
+                inp_ids = np.array([token_ids], dtype=np.int64)
+                feed: Dict[str, np.ndarray] = {}
+                for name in self.dec_ins:
+                    if "input_ids" in name:
+                        feed[name] = inp_ids
+                    elif "encoder_hidden" in name:
+                        feed[name] = enc_hidden
+                logits = self.decoder.run(None, feed)[0]
+                next_id = int(np.argmax(logits[0, -1]))
+                if next_id == self.sep_id:
+                    break
+                token_ids.append(next_id)
+                if len(token_ids) >= 24 and len(token_ids) % 8 == 0:
+                    if len(set(token_ids[-24:])) <= 4:
+                        break
 
         pieces = []
         for tid in token_ids[1:]:
@@ -105,7 +111,12 @@ class MangaOcrOnnx:
                 if tok in ("[PAD]", "[UNK]", "[CLS]", "[SEP]"):
                     continue
                 pieces.append(tok[2:] if tok.startswith("##") else tok)
-        return "".join(pieces).strip()
+        out = "".join(pieces).strip()
+        # Trim runaway greedy repetition loops (e.g. giant promo boxes on cover pages)
+        m_rep = re.search(r"(.{3,20}?)\1{3,}", out)
+        if m_rep:
+            out = out[: m_rep.start()].strip()
+        return out
 
 
 class MultiLangComicOCR:
@@ -205,6 +216,22 @@ class MultiLangComicOCR:
     def _is_cjk_jp(text: str) -> bool:
         return bool(re.search(r"[\u3040-\u30ff]", text))
 
+    @staticmethod
+    def _has_cjk(text: str) -> bool:
+        return bool(re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", text))
+
+    @staticmethod
+    def _is_clean_english(text: str) -> bool:
+        s = str(text or "").strip()
+        if not s or re.search(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]", s):
+            return False
+        words = re.findall(r"[A-Za-z]{2,}", s)
+        if not words:
+            return False
+        non_space = re.sub(r"\s+", "", s)
+        alpha_ratio = sum(ch.isalpha() for ch in non_space) / max(1, len(non_space))
+        return alpha_ratio >= 0.55 and (len(words) >= 2 or len(words[0]) >= 3)
+
     def recognize_block(
         self,
         img_bgr: np.ndarray,
@@ -228,6 +255,8 @@ class MultiLangComicOCR:
 
         lang_norm = str(source_lang or "auto").lower()
         ctype = str(comic_type or "manga").lower()
+        is_auto = "tự động" in lang_norm or lang_norm == "auto"
+        is_manga = ctype in ("manga", "4koma")
 
         # 1. Explicit Japanese Raw mode
         if any(k in lang_norm for k in ("nhật", "nhat", "ja", "jp")):
@@ -254,30 +283,56 @@ class MultiLangComicOCR:
             res, _ = self._get_default_ocr()(crop_padded)
             return self._clean_joined_text(res or [])
 
-        # 4. English-first lazily (avoids keeping 2 RapidOCR sessions in RAM on English comics!)
-        if not block.get("is_vertical"):
+        # 4. Auto mode on Japanese-style vertical manga blocks -> go straight to MangaOcrOnnx!
+        # Prevents Chinese/English OCR from mangling JP laughs (ハハハ), kanji-only (絶賛盗掘中), or short kana (いいや).
+        if is_auto and is_manga and allow_manga_ocr_ja and block.get("is_vertical"):
+            try:
+                ja_txt = self._get_japanese_ocr().recognize(crop)
+                if ja_txt:
+                    return ja_txt
+            except Exception as exc:
+                print(f"[CTH-Local][OCR] vertical manga-ocr fallback: {exc}")
+
+        # 5. Non-vertical on non-manga (e.g. Manhwa/Comic) or explicit English -> try English OCR lazily first
+        if not is_manga and not block.get("is_vertical"):
             try:
                 res_en, _ = self._get_english_ocr()(crop_padded)
                 txt_en = self._clean_joined_text(res_en or [])
-                if txt_en and re.search(r"[A-Za-z]{2,}", txt_en):
+                if self._is_clean_english(txt_en):
                     return txt_en
             except Exception as exc:
                 print(f"[CTH-Local][OCR] english-ocr fallback: {exc}")
 
-        # 5. Default RapidOCR (Chinese + English fallback)
+        # 6. Default RapidOCR (bilingual Chinese/Kanji + English)
         res, _ = self._get_default_ocr()(crop_padded)
         txt = self._clean_joined_text(res or [])
 
-        # 6. Auto-language upgrade when source_lang == "Tự động":
-        if "tự động" in lang_norm or lang_norm == "auto":
-            if allow_manga_ocr_ja and ((block.get("is_vertical") and ctype in ("manga", "4koma") and (not txt or self._is_cjk_jp(txt))) or self._is_cjk_jp(txt)):
-                try:
-                    ja_txt = self._get_japanese_ocr().recognize(crop)
-                    if ja_txt:
-                        return ja_txt
-                except Exception:
-                    pass
-            elif ctype == "manhwa" and not re.search(r"[A-Za-z]{3,}", txt):
+        # Pure punctuation/symbols like "!?" or "..." — return right away
+        if txt and re.fullmatch(r"[\s.…!?؟¡¿,\-~—–·•★☆♪♫♡♥*0-9]+", txt):
+            return txt
+
+        # 7. Auto-language upgrade when source_lang == "Tự động"
+        if is_auto:
+            if is_manga and allow_manga_ocr_ja:
+                # If RapidOCR clearly read clean English (e.g. translated MangaDex chapter), refine with English OCR
+                if self._is_clean_english(txt):
+                    try:
+                        res_en, _ = self._get_english_ocr()(crop_padded)
+                        txt_en = self._clean_joined_text(res_en or [])
+                        if self._is_clean_english(txt_en):
+                            return txt_en
+                    except Exception:
+                        pass
+                    return txt
+                # Otherwise (CJK/kana/kanji/empty/garbled square JP bubble) -> route to MangaOcrOnnx!
+                if self._is_cjk_jp(txt) or self._has_cjk(txt) or not txt or len(txt) <= 12:
+                    try:
+                        ja_txt = self._get_japanese_ocr().recognize(crop)
+                        if ja_txt:
+                            return ja_txt
+                    except Exception:
+                        pass
+            elif ctype == "manhwa" and not self._is_clean_english(txt):
                 try:
                     ko_res, _ = self._get_korean_ocr()(crop_padded)
                     ko_txt = self._clean_joined_text(ko_res or [])
@@ -293,7 +348,7 @@ class MultiLangComicOCR:
         s = str(text or "").strip()
         if not s:
             return True
-        if re.fullmatch(r"[\s.…!?؟¡¿,\-~—–·•★☆♪♫♡♥*0-9]+", s):
+        if re.fullmatch(r"[\s.…!?؟¡¿,\-~—–·•★☆♪♫♡♥*<>()\[\]{}0-9]+", s):
             return True
         if len(s) <= 22 and SFX_NOISE_RE.match(s):
             return True

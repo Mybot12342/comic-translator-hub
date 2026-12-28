@@ -66,7 +66,6 @@
     <section id="pipeline-section" class="section pipeline-box" style="display:none;">
       <h2>Sáu bước xử lý</h2>
       <div id="pipeline-steps"></div>
-      <div class="hint" style="margin-top:6px;margin-bottom:0;">Tải &amp; nén ảnh 1-tile Vision (≤ 768px = 258 tok ảnh), sau đó chạy tối đa <b>4 luồng riêng</b> (3 model chính + 3.1-flash-lite nếu bật) với nhịp chống 429 TPM (Gemma 4: 5.2s, Flash Lite: 4.1s) — 30 trang chỉ ~45–70s, không chạm trần 16K TPM.</div>
     </section>
 
     <section class="section">
@@ -152,15 +151,18 @@
     </section>
 
     <section class="section" style="margin-top:16px;">
-      <div class="sec-head">
-        <h2>Nhật ký lỗi (Log)</h2>
-        <button id="btn-export-diag" class="btn btn-small" title="Sao chép báo cáo chẩn đoán (đã ẩn API key)">Xuất báo cáo</button>
+      <div class="sec-head" style="gap:6px;flex-wrap:wrap;">
+        <h2 style="margin-right:auto;">Nhật ký lỗi (Log)</h2>
+        <button id="btn-export-diag" class="btn btn-small" title="Sao chép báo cáo chẩn đoán (đã ẩn API key)">Copy báo cáo</button>
+        <button id="btn-download-diag" class="btn btn-small" title="Tải file JSON báo cáo chẩn đoán (đã ẩn API key)">Tải .json</button>
         <button id="btn-clear-logs" class="btn btn-small">Xóa log</button>
       </div>
       <div id="manhwa-stats-bar" style="display:none;font-size:12px;color:#cbd5e1;margin-bottom:8px;padding:8px 10px;border-radius:8px;background:rgba(15,23,42,0.55);border:1px solid #334155;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
         <span id="manhwa-stats-text"></span>
         <button id="btn-retry-failed" class="btn btn-small" style="display:none;">Dịch bù các trang lỗi (0)</button>
       </div>
+      <div id="error-log-summary" style="display:none;flex-wrap:wrap;gap:5px;margin-bottom:6px;"></div>
+      <div id="error-log-filters" style="display:none;flex-wrap:wrap;gap:4px;margin-bottom:8px;"></div>
       <div id="error-log-list" class="card-list"></div>
     </section>
   </main>

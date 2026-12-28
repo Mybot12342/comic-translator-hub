@@ -526,6 +526,29 @@ async function handleMessage(msg, sender) {
       const isManhwaActive =
         activeChapterStats?.comicType === "manhwa" ||
         (!caps.lastChapterStats && settings.comicType === "manhwa" && Boolean(caps.lastManhwaStats));
+      let localAiHealth = {
+        enabled: settings.useLocalAi !== false,
+        url: String(settings.localAiUrl || "http://127.0.0.1:8765"),
+        savedProfile: String(settings.localAiProfile || ""),
+        online: false
+      };
+      try {
+        const baseUrl = localAiHealth.url.replace(/\/+$/, "");
+        const ctrl = new AbortController();
+        const tmr = setTimeout(() => ctrl.abort(), 1200);
+        const r = await fetch(`${baseUrl}/health`, { method: "GET", signal: ctrl.signal });
+        clearTimeout(tmr);
+        if (r.ok) {
+          const d = await r.json();
+          localAiHealth = {
+            ...localAiHealth,
+            online: Boolean(d?.ok),
+            device: String(d?.device || ""),
+            activeProfile: String(d?.active_profile || ""),
+            modelsLoaded: Boolean(d?.models_loaded)
+          };
+        }
+      } catch {}
       return {
         report: redact({
           generatedAt: new Date().toISOString(),
@@ -533,8 +556,10 @@ async function handleMessage(msg, sender) {
           summary: {
             totalLogs: logs.length,
             count503: logs.filter((l) => /503|UNAVAILABLE/i.test(JSON.stringify(l))).length,
+            countTimeout: logs.filter((l) => /timeout|quá chậm|AbortError/i.test(JSON.stringify(l))).length,
             count429: logs.filter((l) => /429|RESOURCE_EXHAUSTED/i.test(JSON.stringify(l))).length,
             count400: logs.filter((l) => /\b400\b/.test(JSON.stringify(l))).length,
+            countLocalAi: logs.filter((l) => /local\+|Local AI|127\.0\.0\.1:8765|LOCAL_AI/i.test(JSON.stringify(l))).length,
             countSafety: logs.filter((l) =>
               Boolean(l.blockReason) ||
               /SAFETY|PROHIBITED|BLOCKLIST|IMAGE_SAFETY|bộ lọc an toàn/i.test(`${l.finishReason || ""} ${l.reason || ""}`)
@@ -551,6 +576,7 @@ async function handleMessage(msg, sender) {
             avgAttemptMs: durations.length ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length) : 0,
             maxAttemptMs: durations.length ? Math.max(...durations) : 0
           },
+          localAi: localAiHealth,
           settings,
           quota,
           tpmSnapshot: getTpmSnapshot(),
