@@ -1,4 +1,4 @@
-# Comic Translator Hub (v3.0.14 — Chrome Extension + Windows Desktop + Local AI Add-on)
+# Comic Translator Hub (v3.0.15 — Chrome Extension + Windows Desktop + Local AI Add-on)
 
 Công cụ dịch truyện tranh (**Manga, Manga 4-koma, Manhwa, Manhua, Comic**) sang tiếng Việt **đúng ngữ cảnh**, hoàn toàn **miễn phí 100%** qua GitHub Releases.
 
@@ -10,12 +10,12 @@ Công cụ dịch truyện tranh (**Manga, Manga 4-koma, Manhwa, Manhua, Comic**
 👉 **Link tải trực tiếp:** [https://github.com/Mybot12342/comic-translator-hub/releases/latest](https://github.com/Mybot12342/comic-translator-hub/releases/latest)
 
 Mỗi bản phát hành có gắn rõ đuôi phiên bản:
-1. **`ComicTranslator-ChromeExtension-v3.0.14.zip`** — Tiện ích Chrome / Edge / Brave (đọc trực tiếp trên web, không cần cài Python)
-2. **`ComicTranslatorHub-Windows-v3.0.14.zip`** — App Windows `.exe` độc lập (kèm **thanh dịch nổi trên màn hình/web** + tải ảnh truyện lên, không cần cài Python)
+1. **`ComicTranslator-ChromeExtension-v3.0.15.zip`** — Tiện ích Chrome / Edge / Brave (đọc trực tiếp trên web, không cần cài Python)
+2. **`ComicTranslatorHub-Windows-v3.0.15.zip`** — App Windows `.exe` độc lập (kèm **thanh dịch nổi trên màn hình/web** + tải ảnh truyện lên, không cần cài Python)
 3. **Gói mở rộng Local AI (tùy chọn — 3 phiên bản theo cấu hình máy):**
-   - **`ComicTranslator-LocalAI-Yeu-v3.0.14.zip`** — Bản **Yếu (Gaming / CPU)**: `0 MB VRAM`, `~450–700 MB RAM`, tự xả sau `45s`
-   - **`ComicTranslator-LocalAI-Trung-v3.0.14.zip`** — Bản **Trung (Cân bằng)**: `~0.5–0.9 GB VRAM`, `~0.8–1.1 GB RAM`, tự xả sau `90s`
-   - **`ComicTranslator-LocalAI-Manh-v3.0.14.zip`** — Bản **Mạnh (Chi tiết cao)**: `~1.0–1.8 GB VRAM`, `~1.2–1.8 GB RAM`, tự xả sau `180s`
+   - **`ComicTranslator-LocalAI-Yeu-v3.0.15.zip`** — Bản **Yếu (Gaming / CPU)**: `0 MB VRAM`, `~450–700 MB RAM`, tự xả sau `45s`
+   - **`ComicTranslator-LocalAI-Trung-v3.0.15.zip`** — Bản **Trung (Cân bằng)**: `~0.5–0.9 GB VRAM`, `~0.8–1.1 GB RAM`, tự xả sau `90s`
+   - **`ComicTranslator-LocalAI-Manh-v3.0.15.zip`** — Bản **Mạnh (Chi tiết cao)**: `~1.0–1.8 GB VRAM`, `~1.2–1.8 GB RAM`, tự xả sau `180s`
 
 ---
 
@@ -26,13 +26,13 @@ Mỗi bản phát hành có gắn rõ đuôi phiên bản:
 ### Chọn phiên bản phù hợp
 | Phiên bản | File tải trên Releases | Khi dịch (VRAM / RAM) | Khi rảnh | Phù hợp với |
 | --- | --- | --- | --- | --- |
-| **Yếu (Gaming / CPU)** | `ComicTranslator-LocalAI-Yeu-v3.0.14.zip` | `0 MB VRAM` (100% CPU) • `~450–700 MB RAM` | `~70 MB RAM` • `0 VRAM` (xả sau 45s) | Máy không card rời hoặc đang vừa chơi game nặng vừa dịch |
-| **Trung (Cân bằng)** | `ComicTranslator-LocalAI-Trung-v3.0.14.zip` | `~0.5–0.9 GB VRAM` • `~0.8–1.1 GB RAM` | `~70 MB RAM` • `0 VRAM` (xả sau 90s) | Đa số máy Windows có GPU nhẹ (DirectML, tự fallback CPU) |
-| **Mạnh (Chi tiết cao)** | `ComicTranslator-LocalAI-Manh-v3.0.14.zip` | `~1.0–1.8 GB VRAM` • `~1.2–1.8 GB RAM` | `~70 MB RAM` • `0 VRAM` (xả sau 180s) | Manga dày chữ nhỏ, Raw Nhật/Hàn cần độ nét OCR tối đa |
+| **Yếu (Gaming / CPU)** | `ComicTranslator-LocalAI-Yeu-v3.0.15.zip` | `0 MB VRAM` (100% CPU) • `~450–700 MB RAM` | `~70 MB RAM` • `0 VRAM` (xả sau 45s) | Máy không card rời hoặc đang vừa chơi game nặng vừa dịch |
+| **Trung (Cân bằng)** | `ComicTranslator-LocalAI-Trung-v3.0.15.zip` | `~0.5–0.9 GB VRAM` • `~0.8–1.1 GB RAM` | `~70 MB RAM` • `0 VRAM` (xả sau 90s) | Đa số máy Windows có GPU nhẹ (DirectML, tự fallback CPU) |
+| **Mạnh (Chi tiết cao)** | `ComicTranslator-LocalAI-Manh-v3.0.15.zip` | `~1.0–1.8 GB VRAM` • `~1.2–1.8 GB RAM` | `~70 MB RAM` • `0 VRAM` (xả sau 180s) | Manga dày chữ nhỏ, Raw Nhật/Hàn cần độ nét OCR tối đa |
 
 ### Bước 1: Yêu cầu & Tải Local AI
 1. Cài **Python 3.10 trở lên** (Windows 10/11) — **lưu ý tích chọn `"Add Python to PATH"`** lúc cài.
-2. Tải đúng 1 trong 3 file **`ComicTranslator-LocalAI-[Yeu/Trung/Manh]-v3.0.14.zip`** tại [GitHub Releases](https://github.com/Mybot12342/comic-translator-hub/releases/latest) và giải nén ra thư mục riêng (hoặc giải nén chung vào thư mục chứa dự án).
+2. Tải đúng 1 trong 3 file **`ComicTranslator-LocalAI-[Yeu/Trung/Manh]-v3.0.15.zip`** tại [GitHub Releases](https://github.com/Mybot12342/comic-translator-hub/releases/latest) và giải nén ra thư mục riêng (hoặc giải nén chung vào thư mục chứa dự án).
    - *(Cách nhanh khác: nếu bạn đã có sẵn file `start_local_ai.bat`, chỉ cần bấm đúp chạy — script sẽ cho chọn `1 / 2 / 3` và tự tải đúng gói từ Releases.)*
 
 ### Bước 2: Khởi chạy Local AI Server
@@ -48,6 +48,7 @@ Mỗi bản phát hành có gắn rõ đuôi phiên bản:
 3. Khi trạng thái chuyển xanh **Online**, Extension sẽ **tự nhận diện và ghi nhớ phiên bản** (`Yếu` / `Trung` / `Mạnh`) cho các lần sau:
    - Khi bấm **`⚡ 1. Dịch toàn truyện`**, Extension sẽ **quét Local AI song song với dịch Text-Only gối đầu**, tự dịch bù nếu có batch lỗi và tự vá các câu AI bỏ sót.
    - Nếu bạn tắt server hoặc bỏ tích **Local AI**, Extension tự động quay về chế độ **Thuần Cloud AI** bình thường mà không cần cấu hình lại.
+- **Gỡ cài đặt / đổi phiên bản Local AI:** bấm đúp file **`uninstall_local_ai.bat`** đi kèm trong gói để **[1] Gỡ hoàn toàn** (tự dừng server và xóa sạch `local_backend\`, `.venv`, `models` mà không ảnh hưởng Extension) hoặc **[2] Reset** để chọn lại bản `Yếu` / `Trung` / `Mạnh`.
 
 ---
 
@@ -69,7 +70,7 @@ Mỗi bản phát hành có gắn rõ đuôi phiên bản:
 
 ---
 
-## Tính năng chính (v3.0.14)
+## Tính năng chính (v3.0.15)
 - **Skill dịch chuyên biệt theo loại truyện:**
   - **`MANGA_TRANSLATION_SKILL`** (cho `Manga` & `Manga 4-koma`): thích ứng văn phong theo thể loại (Shonen, Fantasy/Isekai, Hài hước, Shoujo, Seinen, Sci-fi), đọc sắc thái viền bóng thoại & biểu cảm, quy tắc đọc 4-koma.
   - **`MANHWA_TRANSLATION_SKILL`** (cho `Manhwa` / Webtoon màu): quy trình đọc 2 bước (bóng thoại trước → môi trường sau), nhận diện màu/viền bóng thoại (gồm cả **Lãng mạn / Tình cảm — Romance / Drama**, Hệ thống, Murim, Rofan), phân biệt kính ngữ Hàn.
@@ -81,7 +82,7 @@ Mỗi bản phát hành có gắn rõ đuôi phiên bản:
 ---
 
 ## Hướng dẫn cài Chrome Extension trong 30 giây
-1. Tải **`ComicTranslator-ChromeExtension-v3.0.14.zip`** tại [Releases](https://github.com/Mybot12342/comic-translator-hub/releases/latest) và giải nén.
+1. Tải **`ComicTranslator-ChromeExtension-v3.0.15.zip`** tại [Releases](https://github.com/Mybot12342/comic-translator-hub/releases/latest) và giải nén.
 2. Mở Chrome (hoặc Edge / Brave) → gõ **`chrome://extensions`**.
 3. Bật **Chế độ dành cho nhà phát triển (Developer mode)** ở góc trên bên phải.
 4. Bấm **Tải tiện ích đã giải nén (Load unpacked)** → chọn thư mục vừa giải nén.

@@ -69,6 +69,7 @@ foreach ($ed in $Editions) {
         New-Item -ItemType Directory -Path $StageBackend -Force | Out-Null
 
         Copy-Item (Join-Path $Root "start_local_ai.bat") (Join-Path $StageDir "start_local_ai.bat") -Force
+        Copy-Item (Join-Path $Root "uninstall_local_ai.bat") (Join-Path $StageDir "uninstall_local_ai.bat") -Force
 
         foreach ($file in $BackendFiles) {
             $src = Join-Path $Root ("local_backend\" + $file)
@@ -106,6 +107,11 @@ HUONG DAN CAI DAT (3 BUOC):
 3. Mo Chrome Extension -> Hub (Side Panel):
    - Tich chon "Local AI" va bam nut kiem tra (↻).
    - Extension se tu nhan dien & luu nho ban $($ed.Name) cho cac lan sau.
+
+GO CAI DAT / DOI BAN:
+- Bam dup chay file: uninstall_local_ai.bat
+  + Chon [1] de go hoan toan Local AI (xoa sach .venv, models, server — khong anh huong Extension).
+  + Chon [2] de reset .venv/models va chon lai ban Yeu / Trung / Manh.
 ====================================================================
 "@
         Set-Content -Path (Join-Path $StageDir "README_LOCAL_AI.txt") -Value $Readme -Encoding UTF8
