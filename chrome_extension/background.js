@@ -466,7 +466,69 @@ async function fetchImageAsBase64(imageUrl, refererUrl = "") {
   };
 }
 
+// Track live Hub views (both Side Panel and fallback Popup window) via runtime port for instant 1-click toggle!
+const _hubPorts = new Set();
+chrome.runtime.onConnect.addListener((port) => {
+  if (port?.name !== "cth-hub-panel") return;
+  _hubPorts.add(port);
+  port.onDisconnect.addListener(() => {
+    _hubPorts.delete(port);
+  });
+});
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  // Handle OPEN_SIDEPANEL synchronously inside onMessage as a true toggle (1st click opens, 2nd click closes).
+  if (message?.type === "OPEN_SIDEPANEL") {
+    if (_hubPorts.size > 0) {
+      for (const p of [..._hubPorts]) {
+        try {
+          p.postMessage({ type: "CLOSE_HUB" });
+        } catch {
+          _hubPorts.delete(p);
+        }
+      }
+      sendResponse({ ok: true, opened: false, toggled: "closed" });
+      return true;
+    }
+
+    const hubUrl = chrome.runtime.getURL("sidepanel/hub.html");
+    const openFallbackWindow = async () => {
+      try {
+        const tabs = await chrome.tabs.query({ url: hubUrl });
+        if (tabs && tabs.length > 0 && tabs[0].windowId) {
+          await chrome.windows.remove(tabs[0].windowId);
+          return { ok: true, opened: false, mode: "closed_window" };
+        }
+        await chrome.windows.create({
+          url: hubUrl,
+          type: "popup",
+          width: 430,
+          height: 820,
+          focused: true
+        });
+        return { ok: true, opened: true, mode: "popup_window" };
+      } catch (winErr) {
+        return { ok: false, error: winErr?.message || String(winErr) };
+      }
+    };
+
+    const target = sender?.tab?.id
+      ? { tabId: sender.tab.id }
+      : sender?.tab?.windowId
+        ? { windowId: sender.tab.windowId }
+        : null;
+
+    if (target && chrome.sidePanel?.open) {
+      chrome.sidePanel
+        .open(target)
+        .then(() => sendResponse({ ok: true, opened: true, mode: "sidepanel" }))
+        .catch(() => openFallbackWindow().then((r) => sendResponse(r)));
+    } else {
+      openFallbackWindow().then((r) => sendResponse(r));
+    }
+    return true;
+  }
+
   handleMessage(message, sender)
     .then((result) => sendResponse({ ok: true, ...result }))
     .catch((err) => {

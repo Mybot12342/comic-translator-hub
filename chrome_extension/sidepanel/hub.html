@@ -12,7 +12,7 @@
       <img src="../assets/icons/icon48.png" alt="Logo" />
       <div>
         <h1>COMIC TRANSLATOR HUB</h1>
-        <span class="subtitle">v3.0.12 • Gemma 4 &amp; Gemini miễn phí xoay vòng</span>
+        <span class="subtitle">v3.0.14 • Gemma 4 &amp; Gemini miễn phí xoay vòng</span>
       </div>
     </div>
   </header>
@@ -193,15 +193,10 @@
         <input id="set-openai-model" type="text" placeholder="gpt-4o-mini" />
       </div>
 
-      <div class="grid-2">
-        <div>
-          <label>Hạn mức token / ngày (hết sẽ khóa dịch)</label>
-          <input id="set-limit" type="number" min="1000" step="10000" max="50000000" />
-        </div>
-        <div>
-          <label>Nhắc sớm khi đạt (%)</label>
-          <input id="set-warn" type="number" min="10" max="99" />
-        </div>
+      <label>Nhắc sớm khi đạt hạn mức RPM / TPM / RPD (%)</label>
+      <input id="set-warn" type="number" min="10" max="99" />
+      <div class="hint" style="margin-top:4px;margin-bottom:8px;">
+        Hệ thống chỉ đo <b>TPM (60 giây)</b> cùng RPM/RPD theo từng model trong tab <b>AI &amp; Hạn mức</b> (không khóa theo tổng token ngày).
       </div>
 
       <label>Cỡ chữ đồng bộ (<span id="font-scale-val">100%</span>)</label>

@@ -1702,6 +1702,8 @@
       const dens = darkPx / area;
       if (darkPx < 30 || dens < 0.015 || dens > 0.38) continue;
       if (Number(m.fillRatio || 0) < 0.34) continue;
+      // Face-guard: reject white character faces/skin/blank panels that have no compact letter/glyph strokes!
+      if (!countTextGlyphComponents(srcData, imgW, imgH, m).hasRealText) continue;
       // Deduplicate against already-found masks
       if (verified.some((v) => masksShareRegion(v.mask, m))) continue;
 
@@ -1836,7 +1838,11 @@
       const darkPx = Number(it.mask.darkInteriorPixels || 0);
       if (darkPx < 25) return false;
       const dens = inkDensity(it.mask);
-      return dens >= 0.01 && dens <= 0.36;
+      if (dens < 0.01 || dens > 0.36) return false;
+      if (Number(it.mask.fillLuma || 255) >= 175) {
+        if (!countTextGlyphComponents(srcData, imgW, imgH, it.mask, it.rawText).hasRealText) return false;
+      }
+      return true;
     };
     const slotCoveredByItem = (slot, it) => {
       if (!it || it.skipPass2) return false;
@@ -1879,16 +1885,26 @@
         const mover = distBtoM >= distAtoM ? b : a;
         const mcx = mover.seedBox.x + mover.seedBox.w / 2;
         const mcy = mover.seedBox.y + mover.seedBox.h / 2;
-        const maxPeelDist = Math.min(imgW * 0.34, Math.max(mover.seedBox.w, mover.seedBox.h) * 2.2);
+        // If BOTH siblings' seed centers lie strictly inside the SAME mask (e.g. "YEEES." + "(Normal voice)" stacked
+        // in one speech bubble), do NOT peel the subtitle out onto a character's face!
+        const moverInsideMask =
+          mcx >= m.x + 4 &&
+          mcx <= m.x + m.w - 4 &&
+          mcy >= m.y + 4 &&
+          mcy <= m.y + m.h - 4;
+        if (moverInsideMask) continue;
+
+        const maxPeelDist = Math.min(imgW * 0.28, Math.max(mover.seedBox.w, mover.seedBox.h) * 1.85);
 
         let bestSlot = null;
         let bestDist = Infinity;
         for (const slot of unclaimedNow) {
           const d = Math.hypot(slot.centroidX - mcx, slot.centroidY - mcy);
-          if (d <= maxPeelDist && d < bestDist) {
-            bestDist = d;
-            bestSlot = slot;
-          }
+          if (d > maxPeelDist || d >= bestDist) continue;
+          if (crossesPanelGutter(srcData, imgW, imgH, mcx, mcy, slot.centroidX, slot.centroidY)) continue;
+          if (!countTextGlyphComponents(srcData, imgW, imgH, slot.mask, mover.rawText).hasRealText) continue;
+          bestDist = d;
+          bestSlot = slot;
         }
         if (bestSlot) {
           mover.mask = bestSlot.mask;
@@ -1935,6 +1951,9 @@
         const slot = unclaimed[ui];
         const dist = Math.hypot(slot.centroidX - acx, slot.centroidY - acy);
         if (dist > maxDist) continue;
+        // Never jump across a dark panel border (e.g. bottom margin "To be continued." jumping into a panel)
+        if (crossesPanelGutter(srcData, imgW, imgH, acx, acy, slot.centroidX, slot.centroidY)) continue;
+        if (!countTextGlyphComponents(srcData, imgW, imgH, slot.mask, it.rawText).hasRealText) continue;
         const slotArea = Math.max(1, slot.box.w * slot.box.h);
         const areaRatio = slotArea / anchorArea;
         if (areaRatio < 0.22 || areaRatio > 6.0) continue;
@@ -2022,9 +2041,149 @@
   }
 
   /**
+   * Count compact letter/glyph-sized dark connected components inside a candidate white mask or box.
+   * Distinguishes real speech bubbles (many small compact ink letters) from white character faces/skin
+   * (sparse thin eyes/nose/mouth curves or blank areas) so BFS never erases a character's face!
+   */
+  function countTextGlyphComponents(srcData, imgW, imgH, maskOrBox, textHint = "") {
+    if (!maskOrBox || !srcData) return { glyphCount: 0, hasRealText: false };
+    const x0 = Math.max(0, Math.floor(maskOrBox.x || 0));
+    const y0 = Math.max(0, Math.floor(maskOrBox.y || 0));
+    const w = Math.max(1, Math.min(imgW - x0, Math.ceil(maskOrBox.w || 0)));
+    const h = Math.max(1, Math.min(imgH - y0, Math.ceil(maskOrBox.h || 0)));
+    if (w < 14 || h < 12) return { glyphCount: 0, hasRealText: false };
+
+    const hasMaskArr = Boolean(maskOrBox.mask && maskOrBox.mask.length >= w * h);
+    const step = Math.max(1, Math.floor(Math.max(w, h) / 200));
+    const gw = Math.max(1, Math.ceil(w / step));
+    const gh = Math.max(1, Math.ceil(h / step));
+    const grid = new Uint8Array(gw * gh);
+    const rimPx = Math.max(2, Math.round(3 / step));
+
+    for (let gy = rimPx; gy < gh - rimPx; gy++) {
+      const ly = Math.min(h - 1, gy * step);
+      const py = y0 + ly;
+      for (let gx = rimPx; gx < gw - rimPx; gx++) {
+        const lx = Math.min(w - 1, gx * step);
+        if (hasMaskArr) {
+          // Ensure pixel is strictly inside the bubble mask (not touching the ink outline rim)
+          const mIdx = ly * w + lx;
+          if (
+            maskOrBox.mask[mIdx] !== 1 ||
+            maskOrBox.mask[Math.max(0, ly - 2) * w + lx] !== 1 ||
+            maskOrBox.mask[Math.min(h - 1, ly + 2) * w + lx] !== 1 ||
+            maskOrBox.mask[ly * w + Math.max(0, lx - 2)] !== 1 ||
+            maskOrBox.mask[ly * w + Math.min(w - 1, lx + 2)] !== 1
+          ) {
+            continue;
+          }
+        }
+        const px = x0 + lx;
+        const off = (py * imgW + px) * 4;
+        const luma = 0.299 * srcData[off] + 0.587 * srcData[off + 1] + 0.114 * srcData[off + 2];
+        if (luma < 148) {
+          grid[gy * gw + gx] = 1;
+        }
+      }
+    }
+
+    const visited = new Uint8Array(gw * gh);
+    const q = new Int32Array(gw * gh);
+    const maxGlyphFull = Math.max(40, Math.round(imgW * 0.055));
+    let glyphCount = 0;
+
+    for (let i = 0; i < grid.length; i++) {
+      if (grid[i] !== 1 || visited[i]) continue;
+      let head = 0;
+      let tail = 0;
+      q[tail++] = i;
+      visited[i] = 1;
+      let minX = gw, maxX = 0, minY = gh, maxY = 0;
+      let count = 0;
+      while (head < tail) {
+        const cur = q[head++];
+        const cx = cur % gw;
+        const cy = (cur / gw) | 0;
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+        count++;
+        if (cx > 0 && grid[cur - 1] === 1 && !visited[cur - 1]) { visited[cur - 1] = 1; q[tail++] = cur - 1; }
+        if (cx + 1 < gw && grid[cur + 1] === 1 && !visited[cur + 1]) { visited[cur + 1] = 1; q[tail++] = cur + 1; }
+        if (cy > 0 && grid[cur - gw] === 1 && !visited[cur - gw]) { visited[cur - gw] = 1; q[tail++] = cur - gw; }
+        if (cy + 1 < gh && grid[cur + gw] === 1 && !visited[cur + gw]) { visited[cur + gw] = 1; q[tail++] = cur + gw; }
+      }
+      const bwFull = (maxX - minX + 1) * step;
+      const bhFull = (maxY - minY + 1) * step;
+      const maxDim = Math.max(bwFull, bhFull);
+      const minDim = Math.min(bwFull, bhFull);
+      const aspect = maxDim / Math.max(1, minDim);
+      const bboxCells = Math.max(1, (maxX - minX + 1) * (maxY - minY + 1));
+      const fillRatio = count / bboxCells;
+      // Compact letter-sized stroke: excludes huge black eyes/hair, single-px dust, and long thin facial curves
+      if (
+        count >= 3 &&
+        maxDim >= 5 &&
+        maxDim <= maxGlyphFull &&
+        aspect <= 4.8 &&
+        fillRatio >= 0.14
+      ) {
+        glyphCount++;
+      }
+    }
+
+    const cleanHintLen = String(textHint || "").replace(/\s+/g, "").length;
+    const minNeeded = cleanHintLen > 0 && cleanHintLen <= 6 ? 2 : 3;
+    return { glyphCount, hasRealText: glyphCount >= minNeeded };
+  }
+
+  /**
+   * Detect whether the straight line from (x1,y1) to (x2,y2) crosses a solid manga panel border/gutter.
+   * Prevents displaced boxes from jumping across panels into an unrelated panel!
+   */
+  function crossesPanelGutter(srcData, imgW, imgH, x1, y1, x2, y2) {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 16) return false;
+    const steps = Math.min(180, Math.max(12, Math.round(dist / 3)));
+    const isMostlyHorizontal = Math.abs(dx) >= Math.abs(dy);
+    const probeHalf = Math.max(24, Math.round(Math.min(imgW, imgH) * 0.032));
+
+    for (let s = 2; s < steps - 2; s++) {
+      const t = s / steps;
+      const px = Math.round(x1 + dx * t);
+      const py = Math.round(y1 + dy * t);
+      if (px < 1 || px >= imgW - 1 || py < 1 || py >= imgH - 1) continue;
+      const off = (py * imgW + px) * 4;
+      const luma = 0.299 * srcData[off] + 0.587 * srcData[off + 1] + 0.114 * srcData[off + 2];
+      if (luma >= 85) continue;
+
+      // Check if this dark pixel belongs to a long straight panel border perpendicular to travel direction
+      let darkSpan = 1;
+      for (const dir of [-1, 1]) {
+        for (let k = 1; k <= probeHalf; k++) {
+          const nx = isMostlyHorizontal ? px : px + dir * k;
+          const ny = isMostlyHorizontal ? py + dir * k : py;
+          if (nx < 0 || nx >= imgW || ny < 0 || ny >= imgH) break;
+          const noff = (ny * imgW + nx) * 4;
+          const nluma = 0.299 * srcData[noff] + 0.587 * srcData[noff + 1] + 0.114 * srcData[noff + 2];
+          if (nluma < 105) darkSpan++;
+          else break;
+        }
+      }
+      if (darkSpan >= probeHalf * 1.45) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * Snap displaced translations (whose AI box_2d missed the bubble and landed on hair/chin/open gap
    * with no mask or very few dark interior text pixels) onto the nearest unclaimed white speech bubble
-   * that actually contains dark text strokes.
+   * that actually contains dark text strokes (strictly within the same panel, never erasing faces).
    */
   function snapDisplacedItemsToUnclaimedBubbles(items, srcData, imgW, imgH) {
     const inkDensity = (m) => {
@@ -2039,6 +2198,11 @@
       // Real speech bubbles have moderate ink density (text strokes on white).
       // Extremely sparse (<0.008) = blank face/white gap; extremely heavy (>0.34) = hair/screentone.
       if (dens < 0.008 || dens > 0.34) return false;
+      // Face-guard: white/light regions must contain actual compact letter/glyph strokes, not facial outlines!
+      if (Number(it.mask.fillLuma || 255) >= 175) {
+        const glyphInfo = countTextGlyphComponents(srcData, imgW, imgH, it.mask, it.rawText);
+        if (!glyphInfo.hasRealText) return false;
+      }
       return true;
     };
 
@@ -2095,18 +2259,24 @@
         if (snappedDark) continue;
       }
 
+      let snappedWhite = false;
       const snap = findUnclaimedCavityByShape(srcData, imgW, imgH, anchor, false, claimed);
       if (snap && Number(snap.darkInteriorPixels || 0) >= 28 && Number(snap.fillLuma || 0) >= 215) {
         const sdens = inkDensity(snap);
         const anchorArea = Math.max(1, anchor.w * anchor.h);
         const areaRatio = Number(snap.filledArea || 0) / anchorArea;
         if (sdens >= 0.012 && sdens <= 0.30 && areaRatio >= 0.35 && areaRatio <= 3.8) {
-          // Strict local snap cap (<= 22% of width, <= 1.45x anchor size) so drifted boxes recover without jumping across panels!
+          // Strict same-panel local snap cap (<= 22% of width, <= 1.45x anchor size) & block crossing panel borders!
           const acx = anchor.x + anchor.w / 2;
           const acy = anchor.y + anchor.h / 2;
           const dist = Math.hypot(snap.centroidX - acx, snap.centroidY - acy);
           const maxSnapDist = Math.min(imgW * 0.22, Math.max(anchor.w, anchor.h) * 1.45);
-          if (dist <= maxSnapDist) {
+          const snapGlyphs = countTextGlyphComponents(srcData, imgW, imgH, snap, it.rawText);
+          if (
+            dist <= maxSnapDist &&
+            snapGlyphs.hasRealText &&
+            !crossesPanelGutter(srcData, imgW, imgH, acx, acy, snap.centroidX, snap.centroidY)
+          ) {
             it.bgType = "solid_bubble";
             it.mask = snap;
             it.box = { x: snap.x, y: snap.y, w: snap.w, h: snap.h };
@@ -2115,8 +2285,19 @@
             it.softEdge = false;
             it._snapped = true;
             claimed.push(it);
+            snappedWhite = true;
           }
         }
+      }
+
+      // CRITICAL FACE GUARD: if a white mask failed glyph validation (landed on a face/forehead/blank area)
+      // and no valid text-bearing bubble was found in the same panel, NEVER erase the face/background!
+      if (!snappedWhite && it.mask && Number(it.mask.fillLuma || 255) >= 175) {
+        it.mask = null;
+        it.bgType = "action_overlay";
+        it.useEllipseOverride = false;
+        it.softEdge = false;
+        it._maskType = "face_guard_no_erase";
       }
     }
   }
@@ -4467,7 +4648,11 @@
 
     for (let bIdx = 0; bIdx < bubbleList.length; bIdx++) {
       const b = bubbleList[bIdx];
-      const rawText = String(b.text_vi || "").trim();
+      const rawText = String(b.text_vi || "")
+        .replace(/\\r\\n/g, "\n")
+        .replace(/\\n/g, "\n")
+        .replace(/\r\n/g, "\n")
+        .trim();
       if (!rawText || !Array.isArray(b.box_2d)) continue;
       try {
         const de = document.documentElement;

@@ -2812,22 +2812,35 @@
         }
       }
 
-      // Put fastest high-quota (flash-lite) models first, then Gemma 4 models (up to 4 pinned workers — 0 TPM stalls!)
+      // Pure Cloud Vision quality & rate-limit optimization:
+      // Always prefer gemini-3.1-flash-lite & gemini-3.1-flash-lite-preview with 2 gentle staggered workers
+      // (even in Fast Mode) to eliminate 429/503 storms and prevent spilling onto gemini-3.5-flash-lite.
+      const enabled31List = (state.settings.enabledModels || []).filter((m) =>
+        m === "gemini-3.1-flash-lite" || m === "gemini-3.1-flash-lite-preview"
+      );
       const rawSlots = workerModels.length
         ? workerModels.slice(0, 4)
-        : ["gemma-4-26b-a4b-it", "gemma-4-31b-it", "gemini-3.5-flash-lite"];
-      const workerSlots = [
-        ...rawSlots.filter((m) => m.includes("flash-lite")),
-        ...rawSlots.filter((m) => !m.includes("flash-lite"))
-      ].slice(0, 4);
-      const concurrency = Math.min(4, Math.max(1, workerSlots.length), workQueue.length);
-      stepTrans.label = `Dịch nội dung (${concurrency} luồng free)`;
+        : ["gemma-4-26b-a4b-it", "gemma-4-31b-it", "gemini-3.1-flash-lite"];
+      let workerSlots;
+      if (enabled31List.length > 0) {
+        workerSlots = [
+          ...(enabled31List.includes("gemini-3.1-flash-lite") ? ["gemini-3.1-flash-lite"] : []),
+          ...(enabled31List.includes("gemini-3.1-flash-lite-preview") ? ["gemini-3.1-flash-lite-preview"] : [])
+        ];
+      } else {
+        workerSlots = [
+          ...rawSlots.filter((m) => m.startsWith("gemini-3.1-flash-lite")),
+          ...rawSlots.filter((m) => !m.includes("flash-lite")),
+          ...rawSlots.filter((m) => m === "gemini-3.5-flash-lite")
+        ].slice(0, 2);
+      }
+      const concurrency = Math.min(2, Math.max(1, workerSlots.length), workQueue.length);
+      stepTrans.label = `Dịch nội dung (${concurrency} luồng chuẩn xác)`;
       emitPipeline(pipe, true);
 
       const transWorkers = Array.from({ length: concurrency }, async (_, workerIdx) => {
         if (workerIdx > 0) {
-          const staggerMs = state.runFastMode === true ? 150 : 350;
-          await new Promise((r) => setTimeout(r, workerIdx * staggerMs));
+          await new Promise((r) => setTimeout(r, workerIdx * 1600));
         }
         const pinnedModel = workerSlots[workerIdx];
 
@@ -3155,43 +3168,90 @@
                 const nextBubbles = Array.isArray(resp.bubbles) ? resp.bubbles : [];
                 if (!resp.fromCache && nextBubbles.length === 0) {
                   const safetyBlocked = isSafetyBlockResponse(resp);
-                  if (pageAttempt === 0 && !safetyBlocked && !state.cancelRequested) {
-                    setPageBadge(rec, "⏳ AI trả trống, đang thử lại...");
-                    await new Promise((r) => setTimeout(r, 1500));
-                    continue;
-                  }
-                  // Still 0 bubbles on a non-blank page (or blocked by safety filter): DO NOT cache silently!
-                  chapterEmptySet.add(it.idx);
-                  chapterFailedMap.delete(it.idx);
-                  failedOrEmptyCount++;
-                  rec.bubbles = [];
-                  setPageBadge(
-                    rec,
-                    safetyBlocked ? "⚠ AI chặn an toàn (SAFETY)" : "⚠ Không thấy chữ (thử dịch lại)"
-                  );
-                  const emptyReason = describeEmptyAiReason(resp, pageAttempt > 0);
-                  logPageError(
-                    it.idx + 1,
-                    emptyReason,
-                    resp.finalModel || resp.usedModel || preferredModel,
-                    {
-                      attemptDurationMs: resp.attemptDurationMs,
-                      triedModels: resp.triedModels,
-                      finishReason: resp.finishReason,
-                      blockReason: resp.blockReason,
-                      rawPreview: resp.rawPreview,
-                      partsCount: resp.partsCount,
-                      thoughtParts: resp.thoughtParts,
-                      parseFailed: resp.parseFailed,
-                      parsedCount: resp.parsedCount,
-                      filteredCount: resp.filteredCount,
-                      failureNotes: resp.failureNotes
+                  // Local 0-token verification: check whether the page actually contains real speech bubbles
+                  // before trusting an empty [] response from Cloud AI!
+                  let localBubbleCount = 0;
+                  try {
+                    if (window.CTHRenderer?.detectPageSpeechBubbles) {
+                      let probeImg = p.img;
+                      if (it.dataUrl && it.dataUrl.startsWith("data:image/")) {
+                        probeImg = await new Promise((resolve) => {
+                          const im = new Image();
+                          im.onload = () => resolve(im);
+                          im.onerror = () => resolve(p.img);
+                          im.src = it.dataUrl;
+                        });
+                      }
+                      const localDetected = window.CTHRenderer.detectPageSpeechBubbles(
+                        probeImg,
+                        state.settings.readingOrder || "RTL"
+                      );
+                      localBubbleCount = Array.isArray(localDetected?.slots) ? localDetected.slots.length : 0;
                     }
-                  );
-                  pageCompleted = true;
-                  renderedCount++;
-                  stepTrans.detail = `Đã dịch ${totalBubbles} vùng chữ (${translatedCount}/${toTranslate.length} trang mới • ⚠ ${failedOrEmptyCount} trống)`;
-                  emitPipeline(pipe);
+                  } catch {
+                    localBubbleCount = 0;
+                  }
+                  const cleanNoText =
+                    localBubbleCount === 0 &&
+                    !safetyBlocked &&
+                    !resp.parseFailed &&
+                    String(resp.finishReason || "STOP").toUpperCase() === "STOP" &&
+                    !(Number(resp.partsCount || 0) > 0 && Number(resp.thoughtParts || 0) >= Number(resp.partsCount || 0));
+
+                  if (cleanNoText) {
+                    // Genuinely textless page (0 AI bubbles AND 0 local detected speech bubbles): skip cleanly!
+                    chapterEmptySet.add(it.idx);
+                    chapterFailedMap.delete(it.idx);
+                    rec.bubbles = [];
+                    setPageBadge(rec, "— Trang không chữ (bỏ qua)");
+                    pageCompleted = true;
+                    renderedCount++;
+                    stepTrans.detail = `Đã dịch ${totalBubbles} vùng chữ (${translatedCount}/${toTranslate.length} trang mới • ${chapterEmptySet.size} không chữ)`;
+                    emitPipeline(pipe);
+                  } else {
+                    if (pageAttempt === 0 && !safetyBlocked && !state.cancelRequested) {
+                      setPageBadge(
+                        rec,
+                        localBubbleCount > 0
+                          ? `⏳ Phát hiện ${localBubbleCount} bóng thoại, đang dịch lại...`
+                          : "⏳ AI trả trống/lỗi JSON, đang thử lại..."
+                      );
+                      await new Promise((r) => setTimeout(r, 1500));
+                      continue;
+                    }
+                    // Blocked by safety filter or malformed/truncated response: keep visible error log
+                    chapterEmptySet.add(it.idx);
+                    chapterFailedMap.delete(it.idx);
+                    failedOrEmptyCount++;
+                    rec.bubbles = [];
+                    setPageBadge(
+                      rec,
+                      safetyBlocked ? "⚠ AI chặn an toàn (SAFETY)" : "⚠ Lỗi cấu trúc / Không thấy chữ"
+                    );
+                    const emptyReason = describeEmptyAiReason(resp, pageAttempt > 0);
+                    logPageError(
+                      it.idx + 1,
+                      emptyReason,
+                      resp.finalModel || resp.usedModel || preferredModel,
+                      {
+                        attemptDurationMs: resp.attemptDurationMs,
+                        triedModels: resp.triedModels,
+                        finishReason: resp.finishReason,
+                        blockReason: resp.blockReason,
+                        rawPreview: resp.rawPreview,
+                        partsCount: resp.partsCount,
+                        thoughtParts: resp.thoughtParts,
+                        parseFailed: resp.parseFailed,
+                        parsedCount: resp.parsedCount,
+                        filteredCount: resp.filteredCount,
+                        failureNotes: resp.failureNotes
+                      }
+                    );
+                    pageCompleted = true;
+                    renderedCount++;
+                    stepTrans.detail = `Đã dịch ${totalBubbles} vùng chữ (${translatedCount}/${toTranslate.length} trang mới • ⚠ ${failedOrEmptyCount} trống)`;
+                    emitPipeline(pipe);
+                  }
                 } else {
                   rec.bubbles = cloneBubbles(nextBubbles);
                   rec.context_summary = resp.context_summary || forwardContext || prevContext;
@@ -3584,7 +3644,7 @@
 
       if (!state.cancelRequested && !limitHit) {
         const q = state.quota;
-        const qText = q ? ` • Token: ${q.usedTokens.toLocaleString("vi-VN")}/${q.dailyTokenLimit.toLocaleString("vi-VN")}` : "";
+        const qText = "";
         const cacheNote = cachedCount > 0 ? ` • Tái sử dụng ${cachedCount}${hashCachedCount ? ` (${hashCachedCount} dHash)` : ""} (0 tok)` : "";
         const modeNote = fastModeUsedAny
           ? " • ⚡ Dịch Nhanh (đã nhớ hồ sơ bộ)"
@@ -4495,8 +4555,7 @@
 
       const q = state.quota;
       setStatus(
-        `✓ Đã dịch khung (${resp.tokensUsed || 0} token) • Còn kéo khung khác hoặc bấm Esc để tắt` +
-          (q ? ` • Hôm nay: ${q.usedTokens.toLocaleString("vi-VN")}/${q.dailyTokenLimit.toLocaleString("vi-VN")}` : "")
+        `✓ Đã dịch khung (${resp.tokensUsed || 0} token) • Còn kéo khung khác hoặc bấm Esc để tắt`
       );
     } catch (err) {
       setPageBadge(rec, "");

@@ -497,6 +497,11 @@ function normalizeBubbles(rawBubbles, somSlots = []) {
           : style === "narration"
             ? "narration_box"
             : "solid_bubble";
+      const cleanTxt = String(txt || "")
+        .replace(/\\r\\n/g, "\n")
+        .replace(/\\n/g, "\n")
+        .replace(/\r\n/g, "\n")
+        .trim();
       return {
         id: String(raw.id || `b${idx + 1}`),
         order: idx + 1,
@@ -507,7 +512,7 @@ function normalizeBubbles(rawBubbles, somSlots = []) {
         style,
         bg_type: bgType,
         text_orig: String(raw.text_orig || raw.orig || raw.source || "").trim(),
-        text_vi: txt,
+        text_vi: cleanTxt,
         uppercase: Boolean(raw.uppercase || style === "action" || style === "dialogue"),
         font_scale: 1.0
       };
@@ -803,18 +808,31 @@ function buildModelChain(settings, preferredModel = "", exhaustedModels = new Se
       highQuotaTier.push(extraHigh);
     }
   }
+  // Pure Cloud Vision accuracy guard:
+  // gemini-3.1-flash-lite has crisp bounding-box alignment & ~3-5s latency, whereas
+  // gemini-3.5-flash-lite systematically drifts box_2d horizontally in Vision mode (best kept for Text-Only).
+  if (highQuotaTier.length > 1) {
+    const visionRank = (m) => {
+      if (m === "gemini-3.1-flash-lite") return 0;
+      if (m === "gemini-3.1-flash-lite-preview") return 1;
+      if (m === "gemini-3.5-flash-lite") return 9;
+      return 4;
+    };
+    highQuotaTier = [...highQuotaTier].sort((a, b) => visionRank(a) - visionRank(b));
+  }
   const highQuotaSet = new Set(highQuotaTier);
   const lowQuotaFallbackTier = orderedEnabled.filter((m) => !highQuotaSet.has(m));
-  const preferred = (preferredModel || top3[0] || settings.geminiModel || "").trim();
+  const preferred = (preferredModel || highQuotaTier[0] || settings.geminiModel || "").trim();
 
   if (fastMode && highQuotaTier.length > 1) {
     const scoreFast = (m) => {
-      const isFlashLite = m.includes("flash-lite");
+      const is31FlashLite = m.startsWith("gemini-3.1-flash-lite");
+      const is35FlashLite = m === "gemini-3.5-flash-lite";
       const isGemmaSlow = /^gemma-/i.test(m) && _modelThinkingMode.get(m) === "none";
       const lastSent = _modelLastSentAt.get(modelRateKey(apiKey, m)) || 0;
       const gap = getModelMinGapMs(m, true);
       const nextReadyAt = Math.max(Date.now(), lastSent + gap);
-      return (isGemmaSlow ? 1e12 : 0) + (isFlashLite ? 0 : 12000) + nextReadyAt;
+      return (isGemmaSlow ? 1e12 : 0) + (is31FlashLite ? 0 : is35FlashLite ? 25000 : 12000) + nextReadyAt;
     };
     highQuotaTier = [...highQuotaTier].sort((a, b) => scoreFast(a) - scoreFast(b));
   }
@@ -827,14 +845,15 @@ function buildModelChain(settings, preferredModel = "", exhaustedModels = new Se
   };
 
   const primaryChain = [];
-  const hasReadyFlashLite = highQuotaTier.some(
-    (m) => m.includes("flash-lite") && !exhaustedModels.has(m)
+  const hasReady31FlashLite = highQuotaTier.some(
+    (m) => m.startsWith("gemini-3.1-flash-lite") && !exhaustedModels.has(m)
   );
   const isPreferredGemmaSlow =
     /^gemma-/i.test(preferred) && _modelThinkingMode.get(preferred) === "none";
+  const isPreferred35Drift = preferred === "gemini-3.5-flash-lite" && hasReady31FlashLite;
   const allowPreferredFirst =
-    !fastMode ||
-    (!isPreferredGemmaSlow && (preferred.includes("flash-lite") || !hasReadyFlashLite));
+    !isPreferred35Drift &&
+    (!fastMode || (!isPreferredGemmaSlow && (preferred.includes("flash-lite") || !hasReady31FlashLite)));
   if (preferred && highQuotaSet.has(preferred) && allowPreferredFirst) {
     addUnique(primaryChain, preferred);
   }
@@ -852,26 +871,26 @@ function buildModelChain(settings, preferredModel = "", exhaustedModels = new Se
 }
 
 function getModelRpmCap(model) {
-  // Safe steady caps tuned to actual AI Studio TPM/RPM limits:
-  // Gemma 4 has a strict 16K TPM cap (~2.1K-2.6K tok/page => max ~5-6 req/min before 429!)
-  if (/^gemma-4-31b/i.test(model)) return 5;
-  if (/^gemma-4-/i.test(model)) return 6;
-  if (model.includes("flash-lite")) return 13; // AI Studio cap: 15 RPM, 250K TPM
+  // Safe steady caps tuned below AI Studio RPM/TPM limits to prevent 429 storms:
+  // Gemma 4 has a strict 16K TPM cap (~2.1K-2.6K tok/page => max ~5 req/min before 429!)
+  if (/^gemma-4-31b/i.test(model)) return 4;
+  if (/^gemma-4-/i.test(model)) return 5;
+  if (model.includes("flash-lite")) return 11; // AI Studio cap: 15 RPM — stay safely below at 11 RPM
   return 4; // AI Studio cap: 5 RPM
 }
 
 function getModelMinGapMs(model, fastMode = false) {
-  // Honest pacing for Gemma 4 16K TPM cap prevents constant 429 thrashing & 0-token attempt inflation
+  // Gentle pacing prioritizes zero 429/503 and crisp box accuracy over raw burst speed
   if (fastMode) {
-    if (/^gemma-4-31b/i.test(model)) return 7500;
-    if (/^gemma-4-/i.test(model)) return 6200;
-    if (model.includes("flash-lite")) return 2800; // giữ nguyên safety check 13 RPM/phút hiện có
-    return 11500;
+    if (/^gemma-4-31b/i.test(model)) return 9000;
+    if (/^gemma-4-/i.test(model)) return 7500;
+    if (model.includes("flash-lite")) return 4800; // ~12 RPM max, prevents 429 bursts even in Fast Mode
+    return 12500;
   }
-  if (/^gemma-4-31b/i.test(model)) return 9200;
-  if (/^gemma-4-/i.test(model)) return 7800;
-  if (model.includes("flash-lite")) return 4100;
-  return 12500;
+  if (/^gemma-4-31b/i.test(model)) return 10500;
+  if (/^gemma-4-/i.test(model)) return 9000;
+  if (model.includes("flash-lite")) return 5400; // ~11 RPM max, eliminates burst 429s
+  return 13500;
 }
 
 async function paceModelRequest(apiKey, model, fastMode = false) {
@@ -985,8 +1004,61 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
     });
   };
 
-  // Pass 1: try every model that isn't cooling down or at RPM cap for THIS API key
-  for (const model of chain) {
+  // Pass 1: try every accurate Vision model that isn't cooling down or at RPM cap for THIS API key.
+  // Before spilling onto gemini-3.5-flash-lite (which drifts box_2d), wait briefly for 3.1-flash-lite to recover if it's only paused briefly.
+  const accurate31Models = chain.filter((m) => m.startsWith("gemini-3.1-flash-lite"));
+  const orderedPass1 = [
+    ...chain.filter((m) => m !== "gemini-3.5-flash-lite"),
+    ...chain.filter((m) => m === "gemini-3.5-flash-lite")
+  ];
+  let didWaitFor31 = false;
+  for (const model of orderedPass1) {
+    if (model === "gemini-3.5-flash-lite" && !didWaitFor31 && accurate31Models.length > 0) {
+      didWaitFor31 = true;
+      const maxWaitFor31 = fastMode ? 18000 : 28000;
+      const soonest31 = [...accurate31Models]
+        .filter((m) => !exhaustedModels.has(m))
+        .sort(
+          (a, b) =>
+            (_modelCooldownUntil.get(modelRateKey(apiKey, a)) || 0) -
+            (_modelCooldownUntil.get(modelRateKey(apiKey, b)) || 0)
+        )[0];
+      if (soonest31) {
+        const waitMs = (_modelCooldownUntil.get(modelRateKey(apiKey, soonest31)) || 0) - Date.now();
+        if (waitMs > 0 && waitMs <= maxWaitFor31) {
+          await sleep(waitMs + 1000 + Math.floor(Math.random() * 1000));
+          if (!isModelCoolingDown(apiKey, soonest31) && !isModelNearRpmCap(apiKey, soonest31)) {
+            triedModels.push(soonest31);
+            const rk31 = modelRateKey(apiKey, soonest31);
+            const attemptStart31 = Date.now();
+            try {
+              await paceModelRequest(apiKey, soonest31, fastMode);
+              recordModelRequest(apiKey, soonest31);
+              const res31 = await callGeminiSingle(apiKey, soonest31, prompt, mimeType, base64Data, singleBubble, onRawUsage, onRequestAttempt, new Set(), fastMode, systemInstruction);
+              return {
+                ...res31,
+                attemptDurationMs: Date.now() - startedAt,
+                triedModels,
+                finalModel: res31.usedModel || soonest31,
+                failureNotes,
+                attemptErrors
+              };
+            } catch (err31) {
+              lastError = err31;
+              pushAttemptError(soonest31, err31, attemptStart31);
+              if (err31 instanceof QuotaExceededError) {
+                _modelCooldownUntil.set(rk31, Date.now() + (err31.retrySeconds || 65) * 1000);
+                if (err31.isDailyQuota) {
+                  dailyExhausted.push({ model: soonest31, reason: err31.dailyReason || "Chạm RPD Google AI Studio" });
+                }
+              } else if (err31?.isOverloaded) {
+                _modelCooldownUntil.set(rk31, Date.now() + 18000);
+              }
+            }
+          }
+        }
+      }
+    }
     if (isModelCoolingDown(apiKey, model) || isModelNearRpmCap(apiKey, model)) {
       continue;
     }
@@ -1041,8 +1113,12 @@ async function callGeminiWithRetryAndFallback(settings, prompt, mimeType, base64
         continue;
       }
       if (err?.isOverloaded) {
-        // Rotate on 503/500/timeout with 14–19s jittered cooldown so Pass 2 doesn't immediately hammer the same model
-        const backoffMs = (err?.isTimeout ? 15000 : 14000) + Math.floor(Math.random() * 5000);
+        // Park struggling Gemma 4 models longer (90s) on 503 so chapters don't waste 20+ retries on an overloaded model.
+        // Keep short jittered backoff (16-22s) for Flash Lite.
+        const isGemmaOverloaded = /^gemma-/i.test(model) && !err?.isTimeout;
+        const backoffMs = isGemmaOverloaded
+          ? 90000 + Math.floor(Math.random() * 10000)
+          : (err?.isTimeout ? 16000 : 14000) + Math.floor(Math.random() * 6000);
         _modelCooldownUntil.set(rk, Date.now() + backoffMs);
         continue;
       }
@@ -1255,12 +1331,12 @@ async function callGeminiSingle(
   // Realistic timeout for dense gemma-4-31b-it (28s/24s) vs MoE 26b (22s/20s) so we don't abort right before HTTP 200
   const isGemma31b = /^gemma-4-31b/i.test(model);
   const timeoutMs = singleBubble
-    ? 14000
+    ? 16000
     : fastMode
       ? (isManhwaSkill
-          ? (isGemma31b ? 26000 : isGemma ? 22000 : 22000)
-          : (isGemma31b ? 24000 : isGemma ? 20000 : 15000))
-      : (isGemma31b ? 28000 : isGemma ? 22000 : 25000);
+          ? (isGemma31b ? 28000 : isGemma ? 24000 : 26000)
+          : (isGemma31b ? 26000 : isGemma ? 22000 : 26000))
+      : (isGemma31b ? 28000 : isGemma ? 24000 : 28000);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 

@@ -1,3 +1,15 @@
+// Register this Hub view with background.js so clicking the overlay "Hub" button toggles it open/closed cleanly
+try {
+  const _hubPort = chrome.runtime.connect({ name: "cth-hub-panel" });
+  _hubPort.onMessage.addListener((msg) => {
+    if (msg?.type === "CLOSE_HUB") {
+      window.close();
+    }
+  });
+} catch {
+  // non-fatal
+}
+
 function sendBg(payload) {
   return new Promise((resolve, reject) => {
     chrome.runtime.sendMessage(payload, (resp) => {
@@ -713,7 +725,8 @@ function populateSettings(s) {
   document.getElementById("set-openai-key").value = s.openaiApiKey || "";
   document.getElementById("set-openai-base").value = s.openaiBaseUrl || "https://api.openai.com/v1";
   document.getElementById("set-openai-model").value = s.openaiModel || "gpt-4o-mini";
-  document.getElementById("set-limit").value = s.dailyTokenLimit || 250000;
+  const limitEl = document.getElementById("set-limit");
+  if (limitEl) limitEl.value = s.dailyTokenLimit || 250000;
   document.getElementById("set-warn").value = s.warnThresholdPercent || 80;
   const qType = document.getElementById("quick-comic-type");
   if (qType) qType.value = s.comicType || "manga";
@@ -1347,7 +1360,10 @@ document.getElementById("btn-save-settings").addEventListener("click", async () 
     openaiApiKey: document.getElementById("set-openai-key").value.trim(),
     openaiBaseUrl: document.getElementById("set-openai-base").value.trim() || "https://api.openai.com/v1",
     openaiModel: document.getElementById("set-openai-model").value.trim() || "gpt-4o-mini",
-    dailyTokenLimit: Math.max(1000, Number(document.getElementById("set-limit").value) || 250000),
+    dailyTokenLimit: Math.max(
+      1000,
+      Number(document.getElementById("set-limit")?.value) || currentSettings.dailyTokenLimit || 250000
+    ),
     warnThresholdPercent: Number(document.getElementById("set-warn").value) || 80,
     comicType: currentSettings.comicType || "manga",
     readingOrder: currentSettings.readingOrder || "RTL",
